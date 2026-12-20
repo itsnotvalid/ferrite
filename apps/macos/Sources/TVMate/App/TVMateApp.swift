@@ -1,0 +1,70 @@
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Copyright (c) 2026 James Ng
+
+import SwiftUI
+
+@main
+struct TVMateApp: App {
+    @State private var viewModel = AppViewModel()
+
+    var body: some Scene {
+        WindowGroup("TVMate") {
+            MainWorkspaceView(viewModel: viewModel)
+                .frame(minWidth: 1040, minHeight: 620)
+        }
+        .commands {
+            CommandGroup(after: .newItem) {
+                Button("Add IPTV Source…") {
+                    viewModel.isShowingImportSheet = true
+                }
+                .keyboardShortcut("o", modifiers: [.command])
+            }
+
+            CommandMenu("Playback") {
+                Button(viewModel.player.isPlaying ? "Pause" : "Play") {
+                    viewModel.player.togglePlayPause()
+                }
+                .keyboardShortcut(.space, modifiers: [])
+
+                Button("Previous Channel") {
+                    viewModel.zapRelative(delta: -1)
+                }
+                .keyboardShortcut(.upArrow, modifiers: [])
+
+                Button("Next Channel") {
+                    viewModel.zapRelative(delta: 1)
+                }
+                .keyboardShortcut(.downArrow, modifiers: [])
+
+                if viewModel.player.activeCatchup != nil {
+                    Button("Return to Live Broadcast") {
+                        viewModel.player.returnToLive()
+                    }
+                    .keyboardShortcut("l", modifiers: [.command])
+                }
+
+                Divider()
+
+                Button(viewModel.isMultiViewEnabled ? "Exit Multi-View Grid" : "Enter Multi-View Grid (4 Streams)") {
+                    viewModel.toggleMultiView()
+                }
+                .keyboardShortcut("m", modifiers: [.command])
+
+                Button("Toggle Programme Guide & Catch-up") {
+                    viewModel.isShowingEPGInspector.toggle()
+                }
+                .keyboardShortcut("g", modifiers: [.command])
+
+                Button("Toggle Picture in Picture") {
+                    viewModel.player.togglePiP()
+                }
+                .keyboardShortcut("p", modifiers: [.command, .shift])
+
+                Button("Toggle Diagnostics HUD") {
+                    viewModel.player.showDiagnosticsHUD.toggle()
+                }
+                .keyboardShortcut("i", modifiers: [.command])
+            }
+        }
+    }
+}

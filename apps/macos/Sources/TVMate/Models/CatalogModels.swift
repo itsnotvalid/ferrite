@@ -1,0 +1,182 @@
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Copyright (c) 2026 James Ng
+
+import Foundation
+
+public struct PlaylistSummary: Codable, Identifiable, Hashable, Sendable {
+    public let id: Int64
+    public let name: String
+    public let sourceKind: String
+    public let sourceUrl: String?
+    public let epgUrl: String?
+    public let maxConnections: Int
+    public let channelCount: Int
+    public let updatedAt: Int64
+}
+
+public struct GroupSummary: Codable, Identifiable, Hashable, Sendable {
+    public var id: String { name }
+    public let name: String
+    public let channelCount: Int
+}
+
+public struct ChannelRecord: Codable, Identifiable, Hashable, Sendable {
+    public let id: Int64
+    public let playlistId: Int64
+    public let name: String
+    public let groupName: String
+    public let tvgId: String?
+    public let matchedEpgId: String?
+    public let logoUrl: String?
+    public let hasCatchup: Bool
+    public let catchupDays: Int
+    public var isFavorite: Bool
+    public var preferredStreamIdx: Int
+    public var activeUrl: String
+    public let activeUserAgent: String?
+    public let activeReferer: String?
+    public let streamCount: Int
+}
+
+public struct StreamRoute: Codable, Identifiable, Hashable, Sendable {
+    public var id: Int { index }
+    public let index: Int
+    public let url: String
+    public let label: String?
+    public let userAgent: String?
+    public let referer: String?
+
+    public var displayTitle: String {
+        if let label, !label.isEmpty {
+            return label
+        }
+        return "Line \(index + 1)"
+    }
+}
+
+public struct XtreamApiUrls: Decodable, Sendable {
+    public let authUrl: String
+    public let categoriesUrl: String
+    public let liveStreamsUrl: String
+    public let xmltvUrl: String
+}
+
+public struct EpgImportSummary: Decodable, Sendable {
+    public let channelsParsed: Int
+    public let programmesImported: Int
+    public let matchedChannels: Int
+}
+
+public struct NowPlayingItem: Codable, Identifiable, Hashable, Sendable {
+    public var id: Int64 { channelId }
+    public let channelId: Int64
+    public let title: String
+    public let subtitle: String?
+    public let startTs: Int64
+    public let stopTs: Int64
+    public let nextTitle: String?
+    public let nextStartTs: Int64?
+
+    public func progress(at nowTs: Int64) -> Double {
+        let span = Double(stopTs - startTs)
+        guard span > 0 else { return 0 }
+        return min(1.0, max(0.0, Double(nowTs - startTs) / span))
+    }
+}
+
+public struct ChannelProgrammeRecord: Codable, Identifiable, Hashable, Sendable {
+    public let id: Int64
+    public let startTs: Int64
+    public let stopTs: Int64
+    public let title: String
+    public let subtitle: String?
+    public let description: String?
+    public let category: String?
+    public let isLive: Bool
+    public let catchupUrl: String?
+
+    public var startDate: Date { Date(timeIntervalSince1970: TimeInterval(startTs)) }
+    public var stopDate: Date { Date(timeIntervalSince1970: TimeInterval(stopTs)) }
+}
+
+public struct ProgrammeSearchHit: Codable, Identifiable, Hashable, Sendable {
+    public var id: Int64 { programmeId }
+    public let programmeId: Int64
+    public let channelId: Int64
+    public let channelName: String
+    public let groupName: String
+    public let startTs: Int64
+    public let stopTs: Int64
+    public let title: String
+    public let subtitle: String?
+    public let category: String?
+    public let isLive: Bool
+    public let catchupUrl: String?
+
+    public var startDate: Date { Date(timeIntervalSince1970: TimeInterval(startTs)) }
+    public var stopDate: Date { Date(timeIntervalSince1970: TimeInterval(stopTs)) }
+}
+
+public struct CatchupPlaybackContext: Equatable, Sendable {
+    public let programmeId: Int64
+    public let title: String
+    public let startTs: Int64
+    public let stopTs: Int64
+    public let catchupUrl: String
+}
+
+public struct HlsSegmentItem: Decodable, Sendable {
+    public let sequence: UInt64
+    public let uri: String
+    public let duration: Double
+    public let discontinuity: Bool
+}
+
+public struct HlsIngestResponse: Decodable, Sendable {
+    public let kind: String
+    public let uri: String?
+    public let bandwidth: UInt64?
+    public let reason: String?
+    public let targetDuration: Double?
+    public let isEndlist: Bool?
+    public let segments: [HlsSegmentItem]?
+}
+
+public enum EnginePreference: String, CaseIterable, Identifiable, Sendable {
+    case autoHybrid = "Auto (Hybrid)"
+    case forceRust = "Force Rust Core"
+    case forceAVPlayer = "Force AVPlayer"
+
+    public var id: String { rawValue }
+}
+
+public enum ActiveEngineKind: String, Sendable {
+    case idle = "IDLE"
+    case rustSampleBuffer = "RUST CORE"
+    case avPlayer = "AVPLAYER"
+}
+
+public struct PlaybackDiagnostics: Sendable {
+    public var activeEngine: ActiveEngineKind = .idle
+    public var fallbackReason: String?
+    public var videoCodec: String = "—"
+    public var width: UInt32 = 0
+    public var height: UInt32 = 0
+    public var bitDepth: UInt8 = 0
+    public var isInterlaced: Bool = false
+    public var usingMetalDeinterlacer: Bool = false
+    public var audioSummary: String = "—"
+    public var playbackRate: Float = 1.0
+    public var bufferedMs: Double = 0
+    public var bitrateMbps: Double = 0
+    public var tsPackets: UInt64 = 0
+    public var ccDiscontinuities: UInt64 = 0
+    public var startupLatencyMs: Double?
+
+    public var resolutionSummary: String {
+        guard width > 0 && height > 0 else { return "—" }
+        let scan = isInterlaced ? (usingMetalDeinterlacer ? "i→p Metal" : "i") : "p"
+        let depth = bitDepth > 8 ? " · \(bitDepth)-bit HDR" : ""
+        return "\(width)×\(height)\(scan)\(depth)"
+    }
+}

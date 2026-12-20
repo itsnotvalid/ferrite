@@ -1,0 +1,71 @@
+# SPDX-License-Identifier: LicenseRef-MITNC-1.0
+# Copyright (c) 2026 James Ng
+
+name: CI
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      universal_dmg:
+        description: "Build Universal (arm64 + x86_64) DMG"
+        required: false
+        default: true
+        type: boolean
+
+jobs:
+  rust-core:
+    name: Rust Core & C-ABI Verification (Linux)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install libsqlite3-dev and zlib1g-dev
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq libsqlite3-dev zlib1g-dev clang
+      - name: Run Rust workspace unit tests
+        run: cargo test --workspace
+      - name: Build release FFI library & verify C header ABI
+        run: |
+          cargo build --release -p tvmate-ffi
+          clang -Wall -Wextra -Werror \
+            -Iapps/macos/Sources/CTVMate/include \
+            crates/tvmate-ffi/tests/c_abi_smoke.c \
+            -Ltarget/release -ltvmate_ffi -lsqlite3 -lz -lm -ldl -lpthread \
+            -Wl,-rpath,"$PWD/target/release" \
+            -o target/release/c_abi_smoke
+          ./target/release/c_abi_smoke
+
+  macos-app:
+    name: macOS SwiftUI App Build
+    # Quota-safe rule:
+    # - Public repositories get UNLIMITED free macOS minutes -> runs automatically.
+    # - While repository is Private (10x Pro multiplier) -> runs ONLY on manual dispatch or v* release tags!
+    if: >-
+      !github.event.repository.private ||
+      github.event_name == 'workflow_dispatch' ||
+      startsWith(github.ref, 'refs/tags/v')
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+      - name: Build TVMate.app & TVMate.dmg
+        run: |
+          chmod +x ./scripts/build-macos.sh
+          if [[ "${{ github.event_name }}" == "workflow_dispatch" && "${{ inputs.universal_dmg }}" == "true" ]] || [[ "${{ github.ref }}" == refs/tags/v* ]]; then
+            ./scripts/build-macos.sh --universal --dmg
+          else
+            ./scripts/build-macos.sh
+          fi
+      - name: Upload TVMate macOS Artifact
+        if: github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/v')
+        uses: actions/upload-artifact@v4
+        with:
+          name: TVMate-macOS
+          path: |
+            build/TVMate.dmg
+            build/TVMate.app

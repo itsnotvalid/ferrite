@@ -1,0 +1,138 @@
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Copyright (c) 2026 James Ng
+//
+// End-to-end Phase 1–3 C-ABI verification test compiling against
+// apps/macos/Sources/CTVMate/include/CTVMate.h to validate C/Swift umbrella header ABI,
+// SQLite FTS5 catalog, Xtream Codes, XMLTV EPG, Catch-up URLs, HTTP-FLV, and RTP/UDP callbacks.
+
+#include "CTVMate.h"
+#include <assert.h>
+#include <stdio.h>
+#include <string.h>
+
+static int g_audio_formats = 0;
+static int g_audio_samples = 0;
+
+static void on_afmt(
+    void *ctx,
+    uint32_t codec_id,
+    uint32_t sample_rate,
+    uint8_t channels,
+    uint32_t samples_per_frame,
+    const uint8_t *cookie_ptr,
+    size_t cookie_len
+) {
+    (void)ctx;
+    assert(codec_id == TVMATE_AUDIO_CODEC_AAC_LC);
+    assert(sample_rate == 48000 && channels == 2 && samples_per_frame == 1024);
+    assert(cookie_ptr != NULL && cookie_len == 2);
+    g_audio_formats++;
+}
+
+static void on_asample(
+    void *ctx,
+    uint32_t codec_id,
+    const uint8_t *data_ptr,
+    size_t data_len,
+    int64_t pts_90k,
+    uint32_t sample_count
+) {
+    (void)ctx;
+    assert(codec_id == TVMATE_AUDIO_CODEC_AAC_LC);
+    assert(data_ptr != NULL && data_len == 4);
+    assert(pts_90k == 90000 && sample_count == 1024);
+    g_audio_samples++;
+}
+
+int main(void) {
+    // 1. Phase 1 & 2: CatalogStore M3U + Xtream + XMLTV EPG + Catch-up C-ABI
+    TvmateStoreHandle *store = tvmate_store_open_in_memory();
+    assert(store != NULL);
+
+    char *xt_urls = tvmate_xtream_api_urls_json("panel.hk:8080/", "bob", "s3cr3t");
+    assert(xt_urls != NULL && strstr(xt_urls, "get_live_streams") != NULL);
+    tvmate_string_free(xt_urls);
+
+    const char *auth_json = "{\"user_info\":{\"auth\":1,\"status\":\"Active\",\"max_connections\":\"2\"}}";
+    const char *cats_json = "[{\"category_id\":\"1\",\"category_name\":\"Sports\"}]";
+    const char *streams_json =
+        "[{\"stream_id\":101,\"name\":\"Now Sports 1 UHD\",\"category_id\":\"1\","
+        "\"epg_channel_id\":\"now.sports1\",\"tv_archive\":1,\"tv_archive_duration\":7}]";
+
+    char *xt_imp = tvmate_store_import_xtream_json(
+        store, 0, "HK Sports", "http://panel.hk:8080", "bob", "s3cr3t",
+        auth_json, cats_json, streams_json
+    );
+    assert(xt_imp != NULL && strstr(xt_imp, "\"maxConnections\":2") != NULL);
+    tvmate_string_free(xt_imp);
+
+    const char *xmltv =
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>"
+        "<tv>"
+        "<channel id=\"now.sports1\"><display-name>Now Sports 1</display-name></channel>"
+        "<programme start=\"20261220140000 +0800\" stop=\"20261220160000 +0800\" channel=\"now.sports1\">"
+        "<title>Premier League Pre-Match</title>"
+        "</programme>"
+        "<programme start=\"20261220160000 +0800\" stop=\"20261220180000 +0800\" channel=\"now.sports1\">"
+        "<title>Premier League Live</title>"
+        "</programme>"
+        "</tv>";
+
+    int64_t now_ts = 1797755400; // 2026-12-20 16:30:00 +0800
+    char *epg_imp = tvmate_store_import_epg_bytes_json(
+        store, (const uint8_t *)xmltv, strlen(xmltv), 0
+    );
+    assert(epg_imp != NULL && strstr(epg_imp, "\"matchedChannels\":1") != NULL);
+    tvmate_string_free(epg_imp);
+
+    char *now_json = tvmate_store_list_now_playing_json(store, 0, now_ts);
+    assert(now_json != NULL && strstr(now_json, "Premier League Live") != NULL);
+    tvmate_string_free(now_json);
+
+    char *cu_url = tvmate_store_resolve_catchup_url(
+        store, 1, now_ts - 7200, now_ts - 3600, now_ts
+    );
+    assert(cu_url != NULL && strstr(cu_url, "/timeshift/bob/s3cr3t/60/") != NULL);
+    tvmate_string_free(cu_url);
+
+    tvmate_store_free(store);
+
+    // 2. Phase 3: Probe Routing (MPEG-TS, HLS, HTTP-FLV, UDP/RTP)
+    assert(tvmate_probe_stream("http://x.test/live.ts", NULL, NULL, 0) == TVMATE_ROUTE_RUST_MPEG_TS);
+    assert(tvmate_probe_stream("https://x.test/live.m3u8", NULL, NULL, 0) == TVMATE_ROUTE_RUST_HLS);
+    assert(tvmate_probe_stream("https://x.test/live.flv", NULL, NULL, 0) == TVMATE_ROUTE_RUST_FLV);
+    assert(tvmate_probe_stream("rtp://@239.255.0.1:5000", NULL, NULL, 0) == TVMATE_ROUTE_RUST_UDP_RTP);
+
+    // 3. Phase 3: HTTP-FLV Push Session -> Zero-Copy Audio Format + Sample Callbacks
+    TvmateMediaCallbacks cbs;
+    memset(&cbs, 0, sizeof(cbs));
+    cbs.on_audio_format = on_afmt;
+    cbs.on_audio_sample = on_asample;
+
+    TvmateMediaSessionHandle *ms = tvmate_media_session_new("https://x.test/live.flv", 500.0, cbs);
+    assert(ms != NULL);
+
+    // Minimal FLV stream: 9B header + 4B PrevTagSize0 + Audio AAC SeqHdr tag + Audio AAC Raw tag @ 1000ms
+    const uint8_t flv_bytes[] = {
+        'F', 'L', 'V', 0x01, 0x04, 0, 0, 0, 9,
+        0, 0, 0, 0,
+        // Tag 1: Audio(8), DataSize=4, TS=0ms, StreamID=0, Payload=[0xAF, 0x00, 0x11, 0x90], PrevSize=15
+        8, 0, 0, 4, 0, 0, 0, 0, 0, 0, 0,
+        0xAF, 0x00, 0x11, 0x90,
+        0, 0, 0, 15,
+        // Tag 2: Audio(8), DataSize=6, TS=1000ms (0x0003E8), StreamID=0, Payload=[0xAF, 0x01, 1, 2, 3, 4], PrevSize=17
+        8, 0, 0, 6, 0x00, 0x03, 0xE8, 0x00, 0, 0, 0,
+        0xAF, 0x01, 0x01, 0x02, 0x03, 0x04,
+        0, 0, 0, 17
+    };
+
+    assert(tvmate_media_session_push(ms, flv_bytes, sizeof(flv_bytes)) == 0);
+    assert(g_audio_formats == 1 && g_audio_samples == 1);
+
+    TvmateDemuxStats st = tvmate_media_session_stats(ms);
+    assert(st.audio_frames == 1 && st.ts_packets == 2);
+    tvmate_media_session_free(ms);
+
+    printf("All Phase 1, Phase 2, and Phase 3 C-ABI verifications passed!\n");
+    return 0;
+}

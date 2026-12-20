@@ -1,0 +1,12 @@
+[package]
+name = "tvmate-media"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license-file.workspace = true
+repository.workspace = true
+description = "Clean-room low-latency IPTV media engine: stream prober, HLS tracker, MPEG-TS demuxer, and AVC/HEVC/AAC bitstream normalizer"
+
+[lib]
+name = "tvmate_media"
+path = "src/lib.rs"

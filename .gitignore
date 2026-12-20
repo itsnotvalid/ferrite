@@ -1,0 +1,17 @@
+# Rust
+/target/
+**/*.rs.bk
+
+# macOS / Xcode / SwiftPM
+.DS_Store
+apps/macos/.build/
+apps/macos/build/
+apps/macos/DerivedData/
+apps/macos/*.xcodeproj/xcuserdata/
+apps/macos/*.xcodeproj/project.xcworkspace/xcuserdata/
+apps/macos/Vendor/
+
+# Local SQLite / test artifacts
+*.db
+*.db-shm
+*.db-wal

@@ -1,0 +1,20 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/tvmate-core",
+    "crates/tvmate-media",
+    "crates/tvmate-ffi",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+authors = ["James Ng"]
+license-file = "LICENSE"
+repository = "https://github.com/ngjames/tvmate"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
