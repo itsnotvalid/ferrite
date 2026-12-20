@@ -228,6 +228,7 @@ EOF
         cp "$OUT_DIR/io.ngjames.ferrite.png" "$APPDIR/.DirIcon"
         cp "$OUT_DIR/io.ngjames.ferrite.png" "$APPDIR/usr/share/icons/hicolor/256x256/apps/"
         cp "$ROOT_DIR/apps/linux/io.ngjames.ferrite.metainfo.xml" "$APPDIR/usr/share/metainfo/"
+        cp "$ROOT_DIR/apps/linux/io.ngjames.ferrite.metainfo.xml" "$APPDIR/usr/share/metainfo/io.ngjames.ferrite.appdata.xml"
 
         cat > "$APPDIR/AppRun" <<'EOF'
 #!/usr/bin/env bash

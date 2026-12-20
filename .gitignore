@@ -9,6 +9,7 @@
 apps/apple/.build/
 apps/apple/build/
 apps/apple/DerivedData/
+apps/apple/build-plists/
 apps/apple/*.xcodeproj/
 apps/apple/Vendor/
 

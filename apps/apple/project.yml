@@ -2,8 +2,6 @@
 # Copyright (c) 2026 James Ng
 #
 # Multi-platform XcodeGen specification for Ferrite across macOS 14+, iOS/iPadOS 17+, and Apple TV (tvOS 17+).
-# Compiles Sources/Ferrite + Sources/FerriteAppMain directly against build/FerriteFFI.xcframework
-# (avoiding Xcode's restriction on SwiftPM targets that declare unsafeFlags).
 
 name: Ferrite
 options:
@@ -15,6 +13,7 @@ options:
 
 settings:
   base:
+    SWIFT_VERSION: "5.10"
     HEADER_SEARCH_PATHS:
       - $(inherited)
       - $(PROJECT_DIR)/../../crates/ferrite-ffi/include
@@ -30,12 +29,19 @@ targets:
       - path: Sources/Ferrite
       - path: Sources/FerriteAppMain
     info:
-      path: Info.plist
+      path: build-plists/Info-macOS.plist
+      properties:
+        CFBundleDisplayName: Ferrite
+        LSMinimumSystemVersion: "14.0"
+        NSHighResolutionCapable: true
+        NSAppTransportSecurity:
+          NSAllowsArbitraryLoads: true
     settings:
       base:
         PRODUCT_NAME: Ferrite
         PRODUCT_BUNDLE_IDENTIFIER: io.ngjames.ferrite
-        SWIFT_VERSION: "5.10"
+        MARKETING_VERSION: "0.2.0"
+        CURRENT_PROJECT_VERSION: "2"
         OTHER_LDFLAGS:
           - $(inherited)
           - -lsqlite3
@@ -51,9 +57,15 @@ targets:
       - path: Sources/Ferrite
       - path: Sources/FerriteAppMain
     info:
-      path: Info.plist
+      path: build-plists/Info-iOS.plist
       properties:
+        CFBundleDisplayName: Ferrite
         UILaunchScreen: {}
+        UIBackgroundModes:
+          - audio
+        NSLocalNetworkUsageDescription: "Ferrite uses your local network for UDP/RTP multicast streams and LAN playlist import."
+        NSAppTransportSecurity:
+          NSAllowsArbitraryLoads: true
         UISupportedInterfaceOrientations:
           - UIInterfaceOrientationPortrait
           - UIInterfaceOrientationLandscapeLeft
@@ -67,8 +79,10 @@ targets:
       base:
         PRODUCT_NAME: Ferrite
         PRODUCT_BUNDLE_IDENTIFIER: io.ngjames.ferrite
-        SWIFT_VERSION: "5.10"
+        MARKETING_VERSION: "0.2.0"
+        CURRENT_PROJECT_VERSION: "2"
         TARGETED_DEVICE_FAMILY: "1,2"
+        SUPPORTS_MAC_DESIGNED_FOR_IPHONE_IPAD: NO
         OTHER_LDFLAGS:
           - $(inherited)
           - -lsqlite3
@@ -84,14 +98,21 @@ targets:
       - path: Sources/Ferrite
       - path: Sources/FerriteAppMain
     info:
-      path: Info.plist
+      path: build-plists/Info-tvOS.plist
       properties:
+        CFBundleDisplayName: Ferrite
         UILaunchScreen: {}
+        UIBackgroundModes:
+          - audio
+        NSLocalNetworkUsageDescription: "Ferrite uses your local network for UDP/RTP multicast streams and the Apple TV LAN playlist importer."
+        NSAppTransportSecurity:
+          NSAllowsArbitraryLoads: true
     settings:
       base:
         PRODUCT_NAME: Ferrite
         PRODUCT_BUNDLE_IDENTIFIER: io.ngjames.ferrite
-        SWIFT_VERSION: "5.10"
+        MARKETING_VERSION: "0.2.0"
+        CURRENT_PROJECT_VERSION: "2"
         TARGETED_DEVICE_FAMILY: "3"
         OTHER_LDFLAGS:
           - $(inherited)

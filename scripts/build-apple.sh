@@ -12,11 +12,6 @@
 #   - iOS/iPadOS 17+ & Apple TV (tvOS 17+) Unsigned Sideloadable .ipa Packages (with --ipa):
 #       dist/Ferrite-<ver>-ios-arm64.ipa
 #       dist/Ferrite-<ver>-tvos-arm64.ipa
-#
-# Usage:
-#   ./scripts/build-apple.sh                         # Fast host-arch build -> build/Ferrite.app
-#   ./scripts/build-apple.sh --all-macos-dmgs        # Builds arm64, x86_64, and universal DMGs in dist/
-#   ./scripts/build-apple.sh --xcframework --ipa     # Builds XCFramework + iOS & tvOS .ipa packages in dist/
 
 set -euo pipefail
 
@@ -59,7 +54,6 @@ generate_macos_icns() {
     rm -rf "$work_dir"
     mkdir -p "$iconset"
 
-    # Render clean-room 1024x1024 master PNG directly via macOS CoreGraphics
     swift - "$work_dir/master_1024.png" <<'SWIFT'
 import AppKit
 import CoreGraphics
@@ -89,13 +83,11 @@ ctx.setStrokeColor(red: 0.145, green: 0.20, blue: 0.31, alpha: 1.0)
 ctx.setLineWidth(20)
 ctx.strokePath()
 
-// Ferrite 'F' glyph (#2563EB) — CoreGraphics Y=0 is bottom
 ctx.setFillColor(red: 0.145, green: 0.388, blue: 0.922, alpha: 1.0)
 ctx.fill(CGRect(x: 260, y: 244, width: 124, height: 536))
 ctx.fill(CGRect(x: 260, y: 664, width: 344, height: 116))
 ctx.fill(CGRect(x: 260, y: 458, width: 292, height: 108))
 
-// Cyan broadcast play prism (#38BDF8)
 ctx.setFillColor(red: 0.220, green: 0.741, blue: 0.973, alpha: 1.0)
 ctx.beginPath()
 ctx.move(to: CGPoint(x: 616, y: 340))
@@ -137,6 +129,7 @@ package_macos_app_and_dmg() {
     printf "APPL????" > "$app_dir/Contents/PkgInfo"
 
     codesign --force --deep --sign - "$app_dir"
+    rm -rf "$ROOT_DIR/build/Ferrite.app"
     cp -R "$app_dir" "$ROOT_DIR/build/Ferrite.app"
 
     if [[ "$emit_dmg" -eq 1 ]]; then
@@ -159,8 +152,42 @@ build_universal_rust_macos_lib() {
         -output "$UNIV_LIB_DIR/libferrite_ffi.a"
 }
 
-if [[ "$BUILD_XCFRAMEWORK" -eq 1 ]]; then
+# 1. Build macOS arm64, x86_64, and Universal DMGs first via SwiftPM
+if [[ "$ALL_MACOS_DMGS" -eq 1 ]]; then
     build_universal_rust_macos_lib
+
+    echo "==> Building macOS arm64 SwiftUI binary..."
+    swift build -c release --package-path "$ROOT_DIR/apps/apple" --product Ferrite --arch arm64
+    ARM_BIN="$(swift build -c release --package-path "$ROOT_DIR/apps/apple" --arch arm64 --show-bin-path)/Ferrite"
+    package_macos_app_and_dmg "$ARM_BIN" "arm64" 1
+
+    echo "==> Building macOS x86_64 SwiftUI binary..."
+    swift build -c release --package-path "$ROOT_DIR/apps/apple" --product Ferrite --arch x86_64
+    X64_BIN="$(swift build -c release --package-path "$ROOT_DIR/apps/apple" --arch x86_64 --show-bin-path)/Ferrite"
+    package_macos_app_and_dmg "$X64_BIN" "x86_64" 1
+
+    echo "==> Building macOS Universal (arm64 + x86_64) SwiftUI binary..."
+    lipo -create "$ARM_BIN" "$X64_BIN" -output "$ROOT_DIR/build/Ferrite-universal-bin"
+    package_macos_app_and_dmg "$ROOT_DIR/build/Ferrite-universal-bin" "universal" 1
+elif [[ "$UNIVERSAL" -eq 1 ]]; then
+    build_universal_rust_macos_lib
+    swift build -c release --package-path "$ROOT_DIR/apps/apple" --product Ferrite --arch arm64 --arch x86_64
+    SWIFT_BIN="$ROOT_DIR/apps/apple/.build/apple/Products/Release/Ferrite"
+    package_macos_app_and_dmg "$SWIFT_BIN" "universal" "$BUILD_DMG"
+elif [[ "$BUILD_XCFRAMEWORK" -eq 0 ]]; then
+    cargo build --release -p ferrite-ffi
+    cp "$ROOT_DIR/target/release/libferrite_ffi.a" "$UNIV_LIB_DIR/libferrite_ffi.a"
+    swift build -c release --package-path "$ROOT_DIR/apps/apple" --product Ferrite
+    SWIFT_BIN="$(swift build -c release --package-path "$ROOT_DIR/apps/apple" --show-bin-path)/Ferrite"
+    HOST_ARCH="$(uname -m)"
+    package_macos_app_and_dmg "$SWIFT_BIN" "$HOST_ARCH" "$BUILD_DMG"
+fi
+
+# 2. Build Multi-Platform FerriteFFI.xcframework & Sideloadable iOS / tvOS .ipa Packages
+if [[ "$BUILD_XCFRAMEWORK" -eq 1 ]]; then
+    if [[ ! -f "$UNIV_LIB_DIR/libferrite_ffi.a" ]]; then
+        build_universal_rust_macos_lib
+    fi
     echo "==> Building iOS/iPadOS slices for FerriteFFI.xcframework..."
     rustup target add aarch64-apple-ios aarch64-apple-ios-sim x86_64-apple-ios
     for tgt in aarch64-apple-ios aarch64-apple-ios-sim x86_64-apple-ios; do
@@ -174,10 +201,17 @@ if [[ "$BUILD_XCFRAMEWORK" -eq 1 ]]; then
         "$ROOT_DIR/target/x86_64-apple-ios/release/libferrite_ffi.a" \
         -output "$IOS_SIM_DIR/libferrite_ffi.a"
 
+    # Stage header-only directory WITHOUT module.modulemap for xcframework so Clang never sees
+    # duplicate `module CFerrite` definitions alongside SWIFT_INCLUDE_PATHS!
+    XCF_HDR_DIR="$ROOT_DIR/build/xcf-headers"
+    rm -rf "$XCF_HDR_DIR"
+    mkdir -p "$XCF_HDR_DIR"
+    cp "$ROOT_DIR/crates/ferrite-ffi/include/ferrite.h" "$XCF_HDR_DIR/ferrite.h"
+
     XCF_ARGS=(
-        -library "$UNIV_LIB_DIR/libferrite_ffi.a" -headers "$ROOT_DIR/crates/ferrite-ffi/include"
-        -library "$ROOT_DIR/target/aarch64-apple-ios/release/libferrite_ffi.a" -headers "$ROOT_DIR/crates/ferrite-ffi/include"
-        -library "$IOS_SIM_DIR/libferrite_ffi.a" -headers "$ROOT_DIR/crates/ferrite-ffi/include"
+        -library "$UNIV_LIB_DIR/libferrite_ffi.a" -headers "$XCF_HDR_DIR"
+        -library "$ROOT_DIR/target/aarch64-apple-ios/release/libferrite_ffi.a" -headers "$XCF_HDR_DIR"
+        -library "$IOS_SIM_DIR/libferrite_ffi.a" -headers "$XCF_HDR_DIR"
     )
 
     HAS_TVOS_SLICE=0
@@ -187,8 +221,8 @@ if [[ "$BUILD_XCFRAMEWORK" -eq 1 ]]; then
            cargo +nightly build -Z build-std=std,panic_abort --release -p ferrite-ffi --target aarch64-apple-tvos-sim; then
             HAS_TVOS_SLICE=1
             XCF_ARGS+=(
-                -library "$ROOT_DIR/target/aarch64-apple-tvos/release/libferrite_ffi.a" -headers "$ROOT_DIR/crates/ferrite-ffi/include"
-                -library "$ROOT_DIR/target/aarch64-apple-tvos-sim/release/libferrite_ffi.a" -headers "$ROOT_DIR/crates/ferrite-ffi/include"
+                -library "$ROOT_DIR/target/aarch64-apple-tvos/release/libferrite_ffi.a" -headers "$XCF_HDR_DIR"
+                -library "$ROOT_DIR/target/aarch64-apple-tvos-sim/release/libferrite_ffi.a" -headers "$XCF_HDR_DIR"
             )
         fi
     fi
@@ -205,6 +239,7 @@ if [[ "$BUILD_XCFRAMEWORK" -eq 1 ]]; then
             echo "==> Installing xcodegen via Homebrew..."
             brew install xcodegen
         fi
+        mkdir -p "$ROOT_DIR/apps/apple/build-plists"
         (cd "$ROOT_DIR/apps/apple" && xcodegen generate)
 
         echo "==> Building unsigned sideloadable iOS/iPadOS .ipa (arm64)..."
@@ -213,6 +248,7 @@ if [[ "$BUILD_XCFRAMEWORK" -eq 1 ]]; then
             -sdk iphoneos \
             -configuration Release \
             -derivedDataPath "$ROOT_DIR/build/DerivedData-iOS" \
+            ARCHS=arm64 ONLY_ACTIVE_ARCH=NO \
             CODE_SIGN_IDENTITY="" CODE_SIGNING_REQUIRED=NO CODE_SIGNING_ALLOWED=NO \
             build
         rm -rf "$ROOT_DIR/build/ipa-ios"
@@ -228,6 +264,7 @@ if [[ "$BUILD_XCFRAMEWORK" -eq 1 ]]; then
                 -sdk appletvos \
                 -configuration Release \
                 -derivedDataPath "$ROOT_DIR/build/DerivedData-tvOS" \
+                ARCHS=arm64 ONLY_ACTIVE_ARCH=NO \
                 CODE_SIGN_IDENTITY="" CODE_SIGNING_REQUIRED=NO CODE_SIGNING_ALLOWED=NO \
                 build
             rm -rf "$ROOT_DIR/build/ipa-tvos"
@@ -237,38 +274,4 @@ if [[ "$BUILD_XCFRAMEWORK" -eq 1 ]]; then
             echo "==> Built tvOS IPA: $DIST_DIR/Ferrite-${VERSION}-tvos-arm64.ipa"
         fi
     fi
-fi
-
-if [[ "$ALL_MACOS_DMGS" -eq 1 ]]; then
-    if [[ ! -f "$UNIV_LIB_DIR/libferrite_ffi.a" ]]; then
-        build_universal_rust_macos_lib
-    fi
-
-    echo "==> Building macOS arm64 SwiftUI binary..."
-    swift build -c release --package-path "$ROOT_DIR/apps/apple" --product Ferrite --arch arm64
-    ARM_BIN="$(swift build -c release --package-path "$ROOT_DIR/apps/apple" --arch arm64 --show-bin-path)/Ferrite"
-    package_macos_app_and_dmg "$ARM_BIN" "arm64" 1
-
-    echo "==> Building macOS x86_64 SwiftUI binary..."
-    swift build -c release --package-path "$ROOT_DIR/apps/apple" --product Ferrite --arch x86_64
-    X64_BIN="$(swift build -c release --package-path "$ROOT_DIR/apps/apple" --arch x86_64 --show-bin-path)/Ferrite"
-    package_macos_app_and_dmg "$X64_BIN" "x86_64" 1
-
-    echo "==> Building macOS Universal (arm64 + x86_64) SwiftUI binary..."
-    lipo -create "$ARM_BIN" "$X64_BIN" -output "$ROOT_DIR/build/Ferrite-universal-bin"
-    package_macos_app_and_dmg "$ROOT_DIR/build/Ferrite-universal-bin" "universal" 1
-elif [[ "$UNIVERSAL" -eq 1 ]]; then
-    if [[ ! -f "$UNIV_LIB_DIR/libferrite_ffi.a" ]]; then
-        build_universal_rust_macos_lib
-    fi
-    swift build -c release --package-path "$ROOT_DIR/apps/apple" --product Ferrite --arch arm64 --arch x86_64
-    SWIFT_BIN="$ROOT_DIR/apps/apple/.build/apple/Products/Release/Ferrite"
-    package_macos_app_and_dmg "$SWIFT_BIN" "universal" "$BUILD_DMG"
-elif [[ "$BUILD_XCFRAMEWORK" -eq 0 ]]; then
-    cargo build --release -p ferrite-ffi
-    cp "$ROOT_DIR/target/release/libferrite_ffi.a" "$UNIV_LIB_DIR/libferrite_ffi.a"
-    swift build -c release --package-path "$ROOT_DIR/apps/apple" --product Ferrite
-    SWIFT_BIN="$(swift build -c release --package-path "$ROOT_DIR/apps/apple" --show-bin-path)/Ferrite"
-    HOST_ARCH="$(uname -m)"
-    package_macos_app_and_dmg "$SWIFT_BIN" "$HOST_ARCH" "$BUILD_DMG"
 fi
