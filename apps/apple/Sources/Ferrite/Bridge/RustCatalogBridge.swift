@@ -1,0 +1,362 @@
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Copyright (c) 2026 James Ng
+
+import CFerrite
+import Foundation
+
+public enum CatalogBridgeError: LocalizedError {
+    case openFailed
+    case ffiError(String)
+    case networkError(String)
+
+    public var errorDescription: String? {
+        switch self {
+        case .openFailed:
+            return "Failed to initialize local SQLite FTS5 catalog database."
+        case .ffiError(let msg):
+            return msg
+        case .networkError(let msg):
+            return msg
+        }
+    }
+}
+
+private struct FFIErrorEnvelope: Decodable {
+    let error: String
+}
+
+/// Thread-safe Swift bridge over `FerriteStoreHandle` (Rust SQLite WAL + FTS5 catalog & EPG).
+public final class RustCatalogBridge: @unchecked Sendable {
+    private let lock = NSLock()
+    private var handle: OpaquePointer?
+
+    public init(databaseURL: URL? = nil) throws {
+        if let databaseURL {
+            let dir = databaseURL.deletingLastPathComponent()
+            try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+            self.handle = databaseURL.path.withCString { ptr in
+                ferrite_store_open(ptr)
+            }
+        } else {
+            self.handle = ferrite_store_open_in_memory()
+        }
+        guard self.handle != nil else {
+            throw CatalogBridgeError.openFailed
+        }
+    }
+
+    public static func openDefault() throws -> RustCatalogBridge {
+        let appSupport = try FileManager.default.url(
+            for: .applicationSupportDirectory,
+            in: .userDomainMask,
+            appropriateFor: nil,
+            create: true
+        )
+        let dbURL = appSupport
+            .appendingPathComponent("Ferrite", isDirectory: true)
+            .appendingPathComponent("catalog.db", isDirectory: false)
+        return try RustCatalogBridge(databaseURL: dbURL)
+    }
+
+    deinit {
+        lock.lock()
+        if let h = handle {
+            ferrite_store_free(h)
+            handle = nil
+        }
+        lock.unlock()
+    }
+
+    // MARK: - M3U & Xtream Playlist Imports
+
+    public func importPlaylistText(
+        existingId: Int64? = nil,
+        name: String,
+        sourceURL: String? = nil,
+        rawText: String
+    ) throws -> PlaylistSummary {
+        try withHandle { h in
+            let ptr = name.withCString { nameCStr in
+                rawText.withCString { bodyCStr in
+                    if let sourceURL {
+                        return sourceURL.withCString { srcCStr in
+                            ferrite_store_import_playlist_json(
+                                h,
+                                existingId ?? 0,
+                                nameCStr,
+                                srcCStr,
+                                bodyCStr
+                            )
+                        }
+                    } else {
+                        return ferrite_store_import_playlist_json(
+                            h,
+                            existingId ?? 0,
+                            nameCStr,
+                            nil,
+                            bodyCStr
+                        )
+                    }
+                }
+            }
+            return try decodeFFIJSON(ptr)
+        }
+    }
+
+    public func importPlaylistFromURL(
+        existingId: Int64? = nil,
+        name: String,
+        url: URL
+    ) async throws -> PlaylistSummary {
+        let text = try await fetchUTF8Text(from: url, timeout: 25)
+        return try importPlaylistText(
+            existingId: existingId,
+            name: name,
+            sourceURL: url.absoluteString,
+            rawText: text
+        )
+    }
+
+    public func importXtreamAccount(
+        existingId: Int64? = nil,
+        name: String,
+        serverURL: String,
+        username: String,
+        password: String
+    ) async throws -> PlaylistSummary {
+        let urlsPtr = serverURL.withCString { sCStr in
+            username.withCString { uCStr in
+                password.withCString { pCStr in
+                    ferrite_xtream_api_urls_json(sCStr, uCStr, pCStr)
+                }
+            }
+        }
+        let apiUrls: XtreamApiUrls = try decodeFFIJSON(urlsPtr)
+
+        guard let authURL = URL(string: apiUrls.authUrl),
+              let catsURL = URL(string: apiUrls.categoriesUrl),
+              let streamsURL = URL(string: apiUrls.liveStreamsUrl)
+        else {
+            throw CatalogBridgeError.networkError("Invalid Xtream Codes API URL")
+        }
+
+        async let authText = fetchUTF8Text(from: authURL, timeout: 20)
+        async let catsText = fetchUTF8Text(from: catsURL, timeout: 25)
+        async let streamsText = fetchUTF8Text(from: streamsURL, timeout: 35)
+
+        let (authJSON, catsJSON, streamsJSON) = try await (authText, catsText, streamsText)
+
+        return try withHandle { h in
+            let ptr = name.withCString { nCStr in
+                serverURL.withCString { sCStr in
+                    username.withCString { uCStr in
+                        password.withCString { pCStr in
+                            authJSON.withCString { aCStr in
+                                catsJSON.withCString { cCStr in
+                                    streamsJSON.withCString { lCStr in
+                                        ferrite_store_import_xtream_json(
+                                            h,
+                                            existingId ?? 0,
+                                            nCStr,
+                                            sCStr,
+                                            uCStr,
+                                            pCStr,
+                                            aCStr,
+                                            cCStr,
+                                            lCStr
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            return try decodeFFIJSON(ptr)
+        }
+    }
+
+    // MARK: - Streaming XMLTV (.xml / .xml.gz) EPG Sync
+
+    public func importEPGBytes(_ data: Data, retainHours: Int = 168) throws -> EpgImportSummary {
+        let nowTs = Int64(Date().timeIntervalSince1970)
+        let retainFromTs = nowTs - Int64(max(1, retainHours)) * 3600
+
+        return try withHandle { h in
+            let ptr: UnsafeMutablePointer<CChar>? = data.withUnsafeBytes { rawBuf in
+                guard let base = rawBuf.bindMemory(to: UInt8.self).baseAddress else {
+                    return nil
+                }
+                return ferrite_store_import_epg_bytes_json(h, base, rawBuf.count, retainFromTs)
+            }
+            return try decodeFFIJSON(ptr)
+        }
+    }
+
+    public func syncEPGFromURL(_ url: URL, retainHours: Int = 168) async throws -> EpgImportSummary {
+        var req = URLRequest(url: url)
+        req.timeoutInterval = 45
+        req.setValue(FerritePlatform.defaultUserAgent, forHTTPHeaderField: "User-Agent")
+        let (data, response) = try await URLSession.shared.data(for: req)
+        if let http = response as? HTTPURLResponse, !(200..<300).contains(http.statusCode) {
+            throw CatalogBridgeError.networkError("EPG server returned HTTP \(http.statusCode)")
+        }
+        return try importEPGBytes(data, retainHours: retainHours)
+    }
+
+    // MARK: - Catalog & EPG Queries
+
+    public func listPlaylists() throws -> [PlaylistSummary] {
+        try withHandle { h in
+            try decodeFFIJSON(ferrite_store_list_playlists_json(h))
+        }
+    }
+
+    public func listGroups(playlistId: Int64? = nil) throws -> [GroupSummary] {
+        try withHandle { h in
+            try decodeFFIJSON(ferrite_store_list_groups_json(h, playlistId ?? 0))
+        }
+    }
+
+    public func listChannels(
+        playlistId: Int64? = nil,
+        groupName: String? = nil,
+        favoritesOnly: Bool = false
+    ) throws -> [ChannelRecord] {
+        try withHandle { h in
+            let ptr: UnsafeMutablePointer<CChar>?
+            if let groupName, !groupName.isEmpty {
+                ptr = groupName.withCString { gCStr in
+                    ferrite_store_list_channels_json(h, playlistId ?? 0, gCStr, favoritesOnly)
+                }
+            } else {
+                ptr = ferrite_store_list_channels_json(h, playlistId ?? 0, nil, favoritesOnly)
+            }
+            return try decodeFFIJSON(ptr)
+        }
+    }
+
+    public func searchChannels(query: String, limit: Int = 200) throws -> [ChannelRecord] {
+        try withHandle { h in
+            let ptr = query.withCString { qCStr in
+                ferrite_store_search_channels_json(h, qCStr, limit)
+            }
+            return try decodeFFIJSON(ptr)
+        }
+    }
+
+    public func getStreams(channelId: Int64) throws -> [StreamRoute] {
+        try withHandle { h in
+            try decodeFFIJSON(ferrite_store_get_streams_json(h, channelId))
+        }
+    }
+
+    public func listNowPlaying(playlistId: Int64? = nil, nowTs: Int64? = nil) throws -> [NowPlayingItem] {
+        let ts = nowTs ?? Int64(Date().timeIntervalSince1970)
+        return try withHandle { h in
+            try decodeFFIJSON(ferrite_store_list_now_playing_json(h, playlistId ?? 0, ts))
+        }
+    }
+
+    public func listChannelProgrammes(
+        channelId: Int64,
+        fromTs: Int64,
+        toTs: Int64,
+        nowTs: Int64? = nil
+    ) throws -> [ChannelProgrammeRecord] {
+        let ts = nowTs ?? Int64(Date().timeIntervalSince1970)
+        return try withHandle { h in
+            try decodeFFIJSON(
+                ferrite_store_list_channel_programmes_json(h, channelId, fromTs, toTs, ts)
+            )
+        }
+    }
+
+    public func searchProgrammes(
+        query: String,
+        nowTs: Int64? = nil,
+        limit: Int = 100
+    ) throws -> [ProgrammeSearchHit] {
+        let ts = nowTs ?? Int64(Date().timeIntervalSince1970)
+        return try withHandle { h in
+            let ptr = query.withCString { qCStr in
+                ferrite_store_search_programmes_json(h, qCStr, ts, limit)
+            }
+            return try decodeFFIJSON(ptr)
+        }
+    }
+
+    public func resolveCatchupURL(
+        channelId: Int64,
+        startTs: Int64,
+        stopTs: Int64,
+        nowTs: Int64? = nil
+    ) -> String? {
+        let ts = nowTs ?? Int64(Date().timeIntervalSince1970)
+        return try? withHandle { h in
+            guard let ptr = ferrite_store_resolve_catchup_url(h, channelId, startTs, stopTs, ts) else {
+                return nil
+            }
+            defer { ferrite_string_free(ptr) }
+            return String(cString: ptr)
+        }
+    }
+
+    public func setFavorite(channelId: Int64, isFavorite: Bool) {
+        _ = try? withHandle { h in
+            ferrite_store_set_favorite(h, channelId, isFavorite)
+        }
+    }
+
+    public func setPreferredStream(channelId: Int64, streamIndex: Int) {
+        _ = try? withHandle { h in
+            ferrite_store_set_preferred_stream(h, channelId, max(0, streamIndex))
+        }
+    }
+
+    public func deletePlaylist(playlistId: Int64) {
+        _ = try? withHandle { h in
+            ferrite_store_delete_playlist(h, playlistId)
+        }
+    }
+
+    // MARK: - Private Helpers
+
+    private func fetchUTF8Text(from url: URL, timeout: TimeInterval) async throws -> String {
+        var req = URLRequest(url: url)
+        req.timeoutInterval = timeout
+        req.setValue(FerritePlatform.defaultUserAgent, forHTTPHeaderField: "User-Agent")
+        let (data, response) = try await URLSession.shared.data(for: req)
+        if let http = response as? HTTPURLResponse, !(200..<300).contains(http.statusCode) {
+            throw CatalogBridgeError.networkError("Server returned HTTP \(http.statusCode)")
+        }
+        guard let text = String(data: data, encoding: .utf8) ?? String(data: data, encoding: .isoLatin1) else {
+            throw CatalogBridgeError.networkError("Unable to decode response as text")
+        }
+        return text
+    }
+
+    private func withHandle<T>(_ body: (OpaquePointer) throws -> T) throws -> T {
+        lock.lock()
+        defer { lock.unlock() }
+        guard let h = handle else {
+            throw CatalogBridgeError.openFailed
+        }
+        return try body(h)
+    }
+
+    private func decodeFFIJSON<T: Decodable>(_ rawPtr: UnsafeMutablePointer<CChar>?) throws -> T {
+        guard let rawPtr else {
+            throw CatalogBridgeError.ffiError("Null JSON response from Rust core")
+        }
+        defer { ferrite_string_free(rawPtr) }
+        let jsonStr = String(cString: rawPtr)
+        let data = Data(jsonStr.utf8)
+        if jsonStr.hasPrefix("{\"error\":") {
+            if let env = try? JSONDecoder().decode(FFIErrorEnvelope.self, from: data) {
+                throw CatalogBridgeError.ffiError(env.error)
+            }
+        }
+        return try JSONDecoder().decode(T.self, from: data)
+    }
+}

@@ -10,62 +10,136 @@ on:
   pull_request:
   workflow_dispatch:
     inputs:
-      universal_dmg:
-        description: "Build Universal (arm64 + x86_64) DMG"
+      build_all_os:
+        description: "Build release artifacts for Apple (macOS/iOS/tvOS), Android/TV, Windows, and Linux"
         required: false
         default: true
         type: boolean
 
 jobs:
-  rust-core:
-    name: Rust Core & C-ABI Verification (Linux)
+  linux-core-and-desktop:
+    name: Rust Core, C/JNI ABI & Linux Desktop (1x Runner)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
-      - name: Install libsqlite3-dev and zlib1g-dev
-        run: sudo apt-get update -qq && sudo apt-get install -y -qq libsqlite3-dev zlib1g-dev clang
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+      - name: Install system libraries
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq \
+            clang libsqlite3-dev zlib1g-dev \
+            libgtk-4-1 libgstreamer1.0-0 libgstreamer-plugins-base1.0-0 libcurl4
       - name: Run Rust workspace unit tests
         run: cargo test --workspace
-      - name: Build release FFI library & verify C header ABI
+      - name: Verify C-ABI (`ferrite.h`) and Android JVM JNI (`NativeBridge`)
         run: |
-          cargo build --release -p tvmate-ffi
+          cargo build --release -p ferrite-ffi
           clang -Wall -Wextra -Werror \
-            -Iapps/macos/Sources/CTVMate/include \
-            crates/tvmate-ffi/tests/c_abi_smoke.c \
-            -Ltarget/release -ltvmate_ffi -lsqlite3 -lz -lm -ldl -lpthread \
+            -Iapps/apple/Sources/CFerrite/include \
+            crates/ferrite-ffi/tests/c_abi_smoke.c \
+            -Ltarget/release -lferrite_ffi -lsqlite3 -lz -lm -ldl -lpthread \
             -Wl,-rpath,"$PWD/target/release" \
             -o target/release/c_abi_smoke
           ./target/release/c_abi_smoke
 
-  macos-app:
-    name: macOS SwiftUI App Build
-    # Quota-safe rule:
-    # - Public repositories get UNLIMITED free macOS minutes -> runs automatically.
-    # - While repository is Private (10x Pro multiplier) -> runs ONLY on manual dispatch or v* release tags!
+          mkdir -p target/jni-test
+          javac -d target/jni-test crates/ferrite-ffi/tests/NativeBridge.java
+          java -ea -Djava.library.path="$PWD/target/release" -cp target/jni-test io.ngjames.ferrite.NativeBridge
+      - name: Build Ferrite Linux Desktop Client
+        run: ./scripts/build-linux.sh
+      - name: Upload Linux Desktop Artifact
+        if: github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/v')
+        uses: actions/upload-artifact@v4
+        with:
+          name: Ferrite-Linux-x86_64
+          path: build/linux/
+
+  android-apk:
+    name: Android & Android TV APK (1x Linux Runner)
     if: >-
       !github.event.repository.private ||
       github.event_name == 'workflow_dispatch' ||
+      startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android,armv7-linux-androideabi,x86_64-linux-android
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.10.2"
+      - name: Fetch SQLite FTS5 Amalgamation & Cross-Compile Android JNI + APK
+        run: |
+          curl -fsSL https://www.sqlite.org/2024/sqlite-amalgamation-3460100.zip -o /tmp/sqlite.zip
+          unzip -q /tmp/sqlite.zip -d /tmp/sqlite
+          export SQLITE_AMALGAMATION_DIR="/tmp/sqlite/sqlite-amalgamation-3460100"
+          export ANDROID_NDK_HOME="${ANDROID_NDK_LATEST_HOME:-$ANDROID_HOME/ndk-bundle}"
+          ./scripts/build-android.sh
+      - name: Upload Android & Android TV APK
+        if: github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/v')
+        uses: actions/upload-artifact@v4
+        with:
+          name: Ferrite-Android-Universal-APK
+          path: apps/android/app/build/outputs/apk/debug/*.apk
+
+  windows-app:
+    name: Windows Native Rust Client (Win32 + D3D11/MF)
+    # Guarded while repository is Private (2x GitHub Pro multiplier); unlimited free once Public.
+    if: >-
+      !github.event.repository.private ||
+      (github.event_name == 'workflow_dispatch' && inputs.build_all_os) ||
+      startsWith(github.ref, 'refs/tags/v')
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build Ferrite.exe (Zero External Dependencies)
+        shell: pwsh
+        run: ./scripts/build-windows.ps1
+      - name: Upload Windows x86_64 Artifact
+        if: github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/v')
+        uses: actions/upload-artifact@v4
+        with:
+          name: Ferrite-Windows-x86_64
+          path: build/windows-x86_64-pc-windows-msvc/Ferrite.exe
+
+  apple-apps:
+    name: Apple SwiftUI Apps (macOS, iOS, iPadOS & tvOS)
+    # Guarded while repository is Private (10x GitHub Pro multiplier); unlimited free once Public.
+    if: >-
+      !github.event.repository.private ||
+      (github.event_name == 'workflow_dispatch' && inputs.build_all_os) ||
       startsWith(github.ref, 'refs/tags/v')
     runs-on: macos-15
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
         with:
-          targets: aarch64-apple-darwin,x86_64-apple-darwin
-      - name: Build TVMate.app & TVMate.dmg
+          targets: aarch64-apple-darwin,x86_64-apple-darwin,aarch64-apple-ios,aarch64-apple-ios-sim,x86_64-apple-ios
+      - name: Build FerriteFFI.xcframework & Universal macOS Ferrite.dmg
         run: |
-          chmod +x ./scripts/build-macos.sh
-          if [[ "${{ github.event_name }}" == "workflow_dispatch" && "${{ inputs.universal_dmg }}" == "true" ]] || [[ "${{ github.ref }}" == refs/tags/v* ]]; then
-            ./scripts/build-macos.sh --universal --dmg
-          else
-            ./scripts/build-macos.sh
-          fi
-      - name: Upload TVMate macOS Artifact
+          ./scripts/build-apple.sh --xcframework --universal --dmg
+      - name: Verify iOS/iPadOS Xcode Build
+        run: |
+          brew install xcodegen
+          cd apps/apple
+          xcodegen generate
+          xcodebuild -project Ferrite.xcodeproj -scheme Ferrite-iOS -sdk iphonesimulator -configuration Release CODE_SIGNING_ALLOWED=NO build
+      - name: Upload Ferrite macOS & XCFramework Artifacts
         if: github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/v')
         uses: actions/upload-artifact@v4
         with:
-          name: TVMate-macOS
+          name: Ferrite-Apple
           path: |
-            build/TVMate.dmg
-            build/TVMate.app
+            build/Ferrite.dmg
+            build/Ferrite.app
+            build/FerriteFFI.xcframework

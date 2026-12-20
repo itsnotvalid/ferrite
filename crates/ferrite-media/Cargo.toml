@@ -1,0 +1,12 @@
+[package]
+name = "ferrite-media"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license-file.workspace = true
+repository.workspace = true
+description = "Ferrite low-latency IPTV media engine: stream prober, HLS tracker, MPEG-TS/HTTP-FLV/RTP demuxers, and AVC/HEVC/AAC/AC3 bitstream normalizer"
+
+[lib]
+name = "ferrite_media"
+path = "src/lib.rs"

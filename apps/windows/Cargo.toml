@@ -1,0 +1,16 @@
+[package]
+name = "ferrite-windows"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license-file.workspace = true
+repository.workspace = true
+description = "Native zero-dependency Rust Windows client for Ferrite (Win32 + D3D11/Media Foundation + WinHTTP)"
+
+[[bin]]
+name = "ferrite-windows"
+path = "src/main.rs"
+
+[dependencies]
+ferrite-core = { path = "../../crates/ferrite-core" }
+ferrite-media = { path = "../../crates/ferrite-media" }

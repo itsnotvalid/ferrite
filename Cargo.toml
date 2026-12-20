@@ -1,9 +1,11 @@
 [workspace]
 resolver = "2"
 members = [
-    "crates/tvmate-core",
-    "crates/tvmate-media",
-    "crates/tvmate-ffi",
+    "crates/ferrite-core",
+    "crates/ferrite-media",
+    "crates/ferrite-ffi",
+    "apps/windows",
+    "apps/linux",
 ]
 
 [workspace.package]

@@ -1,0 +1,1380 @@
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Copyright (c) 2026 James Ng
+//
+// Zero-dependency JNI bridge for Android & Android TV (`io.ngjames.ferrite.NativeBridge`)
+// and desktop JVM integration tests. Uses standard Java SE / Android ART `JNINativeInterface_`
+// function table offsets directly — no external `jni` crate required — and drains demuxed
+// Annex-B video + multi-codec audio packets into a reusable `DirectByteBuffer` for zero-GC playback.
+
+use std::collections::VecDeque;
+use std::ffi::{c_char, c_void, CStr, CString};
+use std::io::ErrorKind;
+use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::path::Path;
+use std::ptr;
+use std::slice;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread::{self, JoinHandle};
+
+use ferrite_core::json::{push_json_opt_str, push_json_str};
+use ferrite_core::{build_xtream_api_urls, CatalogStore};
+use ferrite_media::{
+    parse_hls_manifest, probe_stream, select_best_variant, ContainerFormat, EngineRoute,
+    HlsLiveTracker, HlsManifest, LiveRateController, PipelineEvent, TsMediaSession, UdpEndpoint,
+    VideoCodec,
+};
+
+use crate::{
+    FERRITE_ROUTE_NATIVE_FALLBACK, FERRITE_ROUTE_RUST_FLV, FERRITE_ROUTE_RUST_HLS,
+    FERRITE_ROUTE_RUST_MPEG_TS, FERRITE_ROUTE_RUST_UDP_RTP, FERRITE_VIDEO_CODEC_H264,
+    FERRITE_VIDEO_CODEC_HEVC,
+};
+
+// Standard JNI primitive & reference types
+pub type JNIEnv = *const *const *const c_void;
+pub type JClass = *mut c_void;
+pub type JObject = *mut c_void;
+pub type JString = *mut c_void;
+pub type JByteArray = *mut c_void;
+pub type JBoolean = u8;
+pub type JByte = i8;
+pub type JInt = i32;
+pub type JLong = i64;
+pub type JFloat = f32;
+pub type JDouble = f64;
+pub type JSize = i32;
+
+const JNI_ABORT: JInt = 2;
+
+// Exact `struct JNINativeInterface_` slot offsets defined by the JVM / Android ART ABI:
+const SLOT_NEW_STRING_UTF: usize = 167;
+const SLOT_GET_STRING_UTF_CHARS: usize = 169;
+const SLOT_RELEASE_STRING_UTF_CHARS: usize = 170;
+const SLOT_GET_ARRAY_LENGTH: usize = 171;
+const SLOT_GET_BYTE_ARRAY_ELEMENTS: usize = 184;
+const SLOT_RELEASE_BYTE_ARRAY_ELEMENTS: usize = 192;
+const SLOT_GET_DIRECT_BUFFER_ADDRESS: usize = 230;
+const SLOT_GET_DIRECT_BUFFER_CAPACITY: usize = 231;
+
+// Binary packet event headers written into `DirectByteBuffer`:
+pub const JNI_EVENT_VIDEO_FORMAT: u32 = 1;
+pub const JNI_EVENT_VIDEO_SAMPLE: u32 = 2;
+pub const JNI_EVENT_AUDIO_FORMAT: u32 = 3;
+pub const JNI_EVENT_AUDIO_SAMPLE: u32 = 4;
+pub const JNI_EVENT_FALLBACK: u32 = 5;
+
+unsafe fn jni_fn(env: JNIEnv, slot: usize) -> *const c_void {
+    let table = *env;
+    *table.add(slot)
+}
+
+unsafe fn jni_get_string(env: JNIEnv, jstr: JString) -> Option<String> {
+    if env.is_null() || jstr.is_null() {
+        return None;
+    }
+    let get_fn: unsafe extern "C" fn(JNIEnv, JString, *mut JBoolean) -> *const c_char =
+        std::mem::transmute(jni_fn(env, SLOT_GET_STRING_UTF_CHARS));
+    let rel_fn: unsafe extern "C" fn(JNIEnv, JString, *const c_char) =
+        std::mem::transmute(jni_fn(env, SLOT_RELEASE_STRING_UTF_CHARS));
+
+    let ptr = get_fn(env, jstr, ptr::null_mut());
+    if ptr.is_null() {
+        return None;
+    }
+    let owned = CStr::from_ptr(ptr).to_string_lossy().into_owned();
+    rel_fn(env, jstr, ptr);
+    Some(owned)
+}
+
+unsafe fn jni_new_string(env: JNIEnv, s: &str) -> JString {
+    if env.is_null() {
+        return ptr::null_mut();
+    }
+    let new_fn: unsafe extern "C" fn(JNIEnv, *const c_char) -> JString =
+        std::mem::transmute(jni_fn(env, SLOT_NEW_STRING_UTF));
+    // Sanitize interior NULs if any so CString never fails
+    let clean = if s.as_bytes().contains(&0) {
+        CString::new(s.replace('\0', "")).unwrap()
+    } else {
+        CString::new(s).unwrap()
+    };
+    new_fn(env, clean.as_ptr())
+}
+
+unsafe fn jni_json_err(env: JNIEnv, msg: &str) -> JString {
+    let mut out = String::from("{\"error\":");
+    push_json_str(&mut out, msg);
+    out.push('}');
+    jni_new_string(env, &out)
+}
+
+unsafe fn jni_with_byte_array<R>(
+    env: JNIEnv,
+    arr: JByteArray,
+    f: impl FnOnce(&[u8]) -> R,
+) -> Option<R> {
+    if env.is_null() || arr.is_null() {
+        return None;
+    }
+    let len_fn: unsafe extern "C" fn(JNIEnv, JByteArray) -> JSize =
+        std::mem::transmute(jni_fn(env, SLOT_GET_ARRAY_LENGTH));
+    let get_fn: unsafe extern "C" fn(JNIEnv, JByteArray, *mut JBoolean) -> *mut JByte =
+        std::mem::transmute(jni_fn(env, SLOT_GET_BYTE_ARRAY_ELEMENTS));
+    let rel_fn: unsafe extern "C" fn(JNIEnv, JByteArray, *mut JByte, JInt) =
+        std::mem::transmute(jni_fn(env, SLOT_RELEASE_BYTE_ARRAY_ELEMENTS));
+
+    let len = len_fn(env, arr);
+    if len <= 0 {
+        return Some(f(&[]));
+    }
+    let ptr = get_fn(env, arr, ptr::null_mut());
+    if ptr.is_null() {
+        return None;
+    }
+    let bytes = slice::from_raw_parts(ptr as *const u8, len as usize);
+    let result = f(bytes);
+    rel_fn(env, arr, ptr, JNI_ABORT);
+    Some(result)
+}
+
+unsafe fn jni_direct_buffer_mut<'a>(env: JNIEnv, buf: JObject) -> Option<&'a mut [u8]> {
+    if env.is_null() || buf.is_null() {
+        return None;
+    }
+    let addr_fn: unsafe extern "C" fn(JNIEnv, JObject) -> *mut u8 =
+        std::mem::transmute(jni_fn(env, SLOT_GET_DIRECT_BUFFER_ADDRESS));
+    let cap_fn: unsafe extern "C" fn(JNIEnv, JObject) -> JLong =
+        std::mem::transmute(jni_fn(env, SLOT_GET_DIRECT_BUFFER_CAPACITY));
+
+    let ptr = addr_fn(env, buf);
+    let cap = cap_fn(env, buf);
+    if ptr.is_null() || cap <= 0 {
+        return None;
+    }
+    Some(slice::from_raw_parts_mut(ptr, cap as usize))
+}
+
+struct JniStoreBox {
+    store: Mutex<CatalogStore>,
+}
+
+struct JniHlsBox {
+    tracker: Mutex<HlsLiveTracker>,
+}
+
+#[derive(Clone, Copy, Default)]
+struct JniStatsSnapshot {
+    bytes_received: u64,
+    ts_packets: u64,
+    transport_errors: u64,
+    cc_discontinuities: u64,
+    video_frames: u64,
+    audio_frames: u64,
+}
+
+enum JniSessionBackend {
+    Push {
+        session: Mutex<TsMediaSession>,
+    },
+    Udp {
+        stop_flag: Arc<AtomicBool>,
+        stats: Arc<Mutex<JniStatsSnapshot>>,
+        rate_ctrl: Mutex<LiveRateController>,
+        worker: Mutex<Option<JoinHandle<()>>>,
+    },
+}
+
+struct JniMediaSessionBox {
+    backend: JniSessionBackend,
+    queue: Arc<Mutex<VecDeque<Vec<u8>>>>,
+}
+
+const MAX_QUEUED_PACKETS: usize = 2_048;
+
+fn pts_90k_to_us(pts_90k: i64) -> i64 {
+    ((pts_90k as i128 * 1_000_000) / 90_000) as i64
+}
+
+/// Converts 4-byte big-endian AVCC/HVCC length-prefixed NAL units into Annex-B (`\x00\x00\x00\x01`)
+/// directly into `out`, matching Android `MediaCodec` input buffer expectations with identical size.
+fn write_avcc_as_annex_b(avcc_hvcc: &[u8], out: &mut Vec<u8>) {
+    let mut pos = 0usize;
+    while pos + 4 <= avcc_hvcc.len() {
+        let nal_len = u32::from_be_bytes([
+            avcc_hvcc[pos],
+            avcc_hvcc[pos + 1],
+            avcc_hvcc[pos + 2],
+            avcc_hvcc[pos + 3],
+        ]) as usize;
+        pos += 4;
+        if nal_len == 0 || pos + nal_len > avcc_hvcc.len() {
+            break;
+        }
+        out.extend_from_slice(&[0x00, 0x00, 0x00, 0x01]);
+        out.extend_from_slice(&avcc_hvcc[pos..pos + nal_len]);
+        pos += nal_len;
+    }
+}
+
+fn serialize_pipeline_events(events: &[PipelineEvent], queue: &Mutex<VecDeque<Vec<u8>>>) {
+    if events.is_empty() {
+        return;
+    }
+    let Ok(mut q) = queue.lock() else {
+        return;
+    };
+
+    for ev in events {
+        match ev {
+            PipelineEvent::VideoFrame(vf) => {
+                let codec_id = match vf.codec {
+                    VideoCodec::H264 => FERRITE_VIDEO_CODEC_H264,
+                    VideoCodec::Hevc => FERRITE_VIDEO_CODEC_HEVC,
+                };
+
+                if let Some(fmt) = &vf.new_format {
+                    // Android MediaCodec CSD conventions:
+                    // - H.264 (`video/avc`): csd-0 = Annex-B SPS, csd-1 = Annex-B PPS
+                    // - HEVC (`video/hevc`): csd-0 = concatenated Annex-B VPS + SPS + PPS, csd-1 = empty
+                    let mut csd0 = Vec::new();
+                    let mut csd1 = Vec::new();
+                    if vf.codec == VideoCodec::H264 {
+                        if let Some(sps) = fmt.parameter_sets.first() {
+                            csd0.extend_from_slice(&[0, 0, 0, 1]);
+                            csd0.extend_from_slice(sps);
+                        }
+                        if let Some(pps) = fmt.parameter_sets.get(1) {
+                            csd1.extend_from_slice(&[0, 0, 0, 1]);
+                            csd1.extend_from_slice(pps);
+                        }
+                    } else {
+                        for ps in &fmt.parameter_sets {
+                            csd0.extend_from_slice(&[0, 0, 0, 1]);
+                            csd0.extend_from_slice(ps);
+                        }
+                    }
+
+                    let flags = (fmt.bit_depth as u32) | (if fmt.is_interlaced { 1 << 8 } else { 0 });
+                    let mut pkt = Vec::with_capacity(28 + csd0.len() + csd1.len());
+                    pkt.extend_from_slice(&JNI_EVENT_VIDEO_FORMAT.to_le_bytes());
+                    pkt.extend_from_slice(&codec_id.to_le_bytes());
+                    pkt.extend_from_slice(&fmt.width.to_le_bytes());
+                    pkt.extend_from_slice(&fmt.height.to_le_bytes());
+                    pkt.extend_from_slice(&flags.to_le_bytes());
+                    pkt.extend_from_slice(&(csd0.len() as u32).to_le_bytes());
+                    pkt.extend_from_slice(&(csd1.len() as u32).to_le_bytes());
+                    pkt.extend_from_slice(&csd0);
+                    pkt.extend_from_slice(&csd1);
+                    push_bounded(&mut q, pkt);
+                }
+
+                let pts_us = pts_90k_to_us(vf.pts_90k);
+                let sample_flags: u32 = if vf.is_keyframe { 1 } else { 0 };
+                let mut pkt = Vec::with_capacity(24 + vf.avcc_hvcc_data.len());
+                pkt.extend_from_slice(&JNI_EVENT_VIDEO_SAMPLE.to_le_bytes());
+                pkt.extend_from_slice(&codec_id.to_le_bytes());
+                pkt.extend_from_slice(&pts_us.to_le_bytes());
+                pkt.extend_from_slice(&sample_flags.to_le_bytes());
+                let len_offset = pkt.len();
+                pkt.extend_from_slice(&0u32.to_le_bytes());
+                let payload_start = pkt.len();
+                write_avcc_as_annex_b(&vf.avcc_hvcc_data, &mut pkt);
+                let payload_len = (pkt.len() - payload_start) as u32;
+                pkt[len_offset..len_offset + 4].copy_from_slice(&payload_len.to_le_bytes());
+                push_bounded(&mut q, pkt);
+            }
+            PipelineEvent::AudioFrame(af) => {
+                let codec_id = af.codec.ffi_id();
+                if let Some(fmt) = &af.new_format {
+                    let csd = &fmt.magic_cookie;
+                    let mut pkt = Vec::with_capacity(24 + csd.len());
+                    pkt.extend_from_slice(&JNI_EVENT_AUDIO_FORMAT.to_le_bytes());
+                    pkt.extend_from_slice(&codec_id.to_le_bytes());
+                    pkt.extend_from_slice(&fmt.sample_rate.to_le_bytes());
+                    pkt.extend_from_slice(&(fmt.channels as u32).to_le_bytes());
+                    pkt.extend_from_slice(&fmt.samples_per_frame.to_le_bytes());
+                    pkt.extend_from_slice(&(csd.len() as u32).to_le_bytes());
+                    pkt.extend_from_slice(csd);
+                    push_bounded(&mut q, pkt);
+                }
+
+                let pts_us = pts_90k_to_us(af.pts_90k);
+                let payload_len = af.data.len() as u32;
+                let mut pkt = Vec::with_capacity(24 + af.data.len());
+                pkt.extend_from_slice(&JNI_EVENT_AUDIO_SAMPLE.to_le_bytes());
+                pkt.extend_from_slice(&codec_id.to_le_bytes());
+                pkt.extend_from_slice(&pts_us.to_le_bytes());
+                pkt.extend_from_slice(&af.sample_count.to_le_bytes());
+                pkt.extend_from_slice(&payload_len.to_le_bytes());
+                pkt.extend_from_slice(&af.data);
+                push_bounded(&mut q, pkt);
+            }
+            PipelineEvent::FallbackToNativePlayer(reason) => {
+                let code = reason.as_code_str().as_bytes();
+                let mut pkt = Vec::with_capacity(8 + code.len());
+                pkt.extend_from_slice(&JNI_EVENT_FALLBACK.to_le_bytes());
+                pkt.extend_from_slice(&(code.len() as u32).to_le_bytes());
+                pkt.extend_from_slice(code);
+                push_bounded(&mut q, pkt);
+            }
+        }
+    }
+}
+
+fn push_bounded(q: &mut VecDeque<Vec<u8>>, pkt: Vec<u8>) {
+    if q.len() >= MAX_QUEUED_PACKETS {
+        q.pop_front();
+    }
+    q.push_back(pkt);
+}
+
+fn snap_stats(session: &TsMediaSession) -> JniStatsSnapshot {
+    let ds = session.demux_stats();
+    JniStatsSnapshot {
+        bytes_received: session.bytes_received(),
+        ts_packets: ds.packets_processed,
+        transport_errors: ds.transport_errors,
+        cc_discontinuities: ds.cc_discontinuities,
+        video_frames: session.video_frames_emitted(),
+        audio_frames: session.audio_frames_emitted(),
+    }
+}
+
+// ============================================================================
+// JNI Exported Entry Points (`io.ngjames.ferrite.NativeBridge`)
+// ============================================================================
+
+#[no_mangle]
+pub unsafe extern "C" fn Java_io_ngjames_ferrite_NativeBridge_nativeProbeStream(
+    env: JNIEnv,
+    _class: JClass,
+    url: JString,
+    content_type: JString,
+    initial_bytes: JByteArray,
+) -> JInt {
+    catch_unwind(AssertUnwindSafe(|| {
+        let url_str = jni_get_string(env, url).unwrap_or_default();
+        let ct_str = jni_get_string(env, content_type);
+        let route = if initial_bytes.is_null() {
+            probe_stream(&url_str, ct_str.as_deref(), &[])
+        } else {
+            jni_with_byte_array(env, initial_bytes, |b| {
+                probe_stream(&url_str, ct_str.as_deref(), b)
+            })
+            .unwrap_or_else(|| probe_stream(&url_str, ct_str.as_deref(), &[]))
+        };
+        match route {
+            EngineRoute::RustPipeline(ContainerFormat::MpegTs { .. }) => FERRITE_ROUTE_RUST_MPEG_TS,
+            EngineRoute::RustPipeline(ContainerFormat::HlsManifest) => FERRITE_ROUTE_RUST_HLS,
+            EngineRoute::RustPipeline(ContainerFormat::Flv) => FERRITE_ROUTE_RUST_FLV,
+            EngineRoute::RustPipeline(ContainerFormat::UdpRtp) => FERRITE_ROUTE_RUST_UDP_RTP,
+            _ => FERRITE_ROUTE_NATIVE_FALLBACK,
+        }
+    }))
+    .unwrap_or(FERRITE_ROUTE_NATIVE_FALLBACK)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn Java_io_ngjames_ferrite_NativeBridge_nativeStoreOpen(
+    env: JNIEnv,
+    _class: JClass,
+    db_path: JString,
+) -> JLong {
+    catch_unwind(AssertUnwindSafe(|| {
+        let path_str = jni_get_string(env, db_path)?;
+        let store = CatalogStore::open(Path::new(&path_str)).ok()?;
+        let boxed = Box::new(JniStoreBox {
+            store: Mutex::new(store),
+        });
+        Some(Box::into_raw(boxed) as JLong)
+    }))
+    .ok()
+    .flatten()
+    .unwrap_or(0)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn Java_io_ngjames_ferrite_NativeBridge_nativeStoreOpenInMemory(
+    _env: JNIEnv,
+    _class: JClass,
+) -> JLong {
+    catch_unwind(|| {
+        let store = CatalogStore::open_in_memory().ok()?;
+        let boxed = Box::new(JniStoreBox {
+            store: Mutex::new(store),
+        });
+        Some(Box::into_raw(boxed) as JLong)
+    })
+    .ok()
+    .flatten()
+    .unwrap_or(0)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn Java_io_ngjames_ferrite_NativeBridge_nativeStoreClose(
+    _env: JNIEnv,
+    _class: JClass,
+    store_handle: JLong,
+) {
+    if store_handle != 0 {
+        let _ = catch_unwind(|| {
+            drop(Box::from_raw(store_handle as *mut JniStoreBox));
+        });
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn Java_io_ngjames_ferrite_NativeBridge_nativeXtreamApiUrlsJson(
+    env: JNIEnv,
+    _class: JClass,
+    server_url: JString,
+    username: JString,
+    password: JString,
+) -> JString {
+    catch_unwind(AssertUnwindSafe(|| {
+        let srv = jni_get_string(env, server_url).unwrap_or_default();
+        let usr = jni_get_string(env, username).unwrap_or_default();
+        let pwd = jni_get_string(env, password).unwrap_or_default();
+        match build_xtream_api_urls(&srv, &usr, &pwd) {
+            Ok((auth, cats, streams, xmltv)) => {
+                let mut out = String::from("{\"authUrl\":");
+                push_json_str(&mut out, &auth);
+                out.push_str(",\"categoriesUrl\":");
+                push_json_str(&mut out, &cats);
+                out.push_str(",\"liveStreamsUrl\":");
+                push_json_str(&mut out, &streams);
+                out.push_str(",\"xmltvUrl\":");
+                push_json_str(&mut out, &xmltv);
+                out.push('}');
+                jni_new_string(env, &out)
+            }
+            Err(e) => jni_json_err(env, &e),
+        }
+    }))
+    .unwrap_or_else(|_| jni_json_err(env, "panic_in_xtream_urls"))
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn Java_io_ngjames_ferrite_NativeBridge_nativeStoreImportPlaylistJson(
+    env: JNIEnv,
+    _class: JClass,
+    store_handle: JLong,
+    existing_id: JLong,
+    name: JString,
+    source_url: JString,
+    raw_text: JString,
+) -> JString {
+    if store_handle == 0 {
+        return jni_json_err(env, "null_store");
+    }
+    catch_unwind(AssertUnwindSafe(|| {
+        let name_str = jni_get_string(env, name).unwrap_or_else(|| "Playlist".to_string());
+        let src_str = jni_get_string(env, source_url).filter(|s| !s.is_empty());
+        let Some(body) = jni_get_string(env, raw_text) else {
+            return jni_json_err(env, "empty_playlist");
+        };
+        let pid = if existing_id > 0 {
+            Some(existing_id)
+        } else {
+            None
+        };
+        let boxed = &*(store_handle as *const JniStoreBox);
+        let Ok(mut store) = boxed.store.lock() else {
+            return jni_json_err(env, "store_poisoned");
+        };
+        match store.import_playlist_text(pid, &name_str, src_str.as_deref(), &body) {
+            Ok(sum) => {
+                let mut out = String::new();
+                sum.to_json(&mut out);
+                jni_new_string(env, &out)
+            }
+            Err(e) => jni_json_err(env, &e.to_string()),
+        }
+    }))
+    .unwrap_or_else(|_| jni_json_err(env, "panic_in_import_playlist"))
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn Java_io_ngjames_ferrite_NativeBridge_nativeStoreImportXtreamJson(
+    env: JNIEnv,
+    _class: JClass,
+    store_handle: JLong,
+    existing_id: JLong,
+    name: JString,
+    server_url: JString,
+    username: JString,
+    password: JString,
+    auth_json: JString,
+    categories_json: JString,
+    live_streams_json: JString,
+) -> JString {
+    if store_handle == 0 {
+        return jni_json_err(env, "null_store");
+    }
+    catch_unwind(AssertUnwindSafe(|| {
+        let name_str = jni_get_string(env, name).unwrap_or_else(|| "Xtream IPTV".to_string());
+        let srv = jni_get_string(env, server_url).unwrap_or_default();
+        let usr = jni_get_string(env, username).unwrap_or_default();
+        let pwd = jni_get_string(env, password).unwrap_or_default();
+        let auth = jni_get_string(env, auth_json).filter(|s| !s.is_empty());
+        let cats = jni_get_string(env, categories_json).unwrap_or_else(|| "[]".to_string());
+        let Some(streams) = jni_get_string(env, live_streams_json) else {
+            return jni_json_err(env, "empty_streams_json");
+        };
+        let pid = if existing_id > 0 {
+            Some(existing_id)
+        } else {
+            None
+        };
+        let boxed = &*(store_handle as *const JniStoreBox);
+        let Ok(mut store) = boxed.store.lock() else {
+            return jni_json_err(env, "store_poisoned");
+        };
+        match store.import_xtream_json(
+            pid,
+            &name_str,
+            &srv,
+            &usr,
+            &pwd,
+            auth.as_deref(),
+            &cats,
+            &streams,
+        ) {
+            Ok(sum) => {
+                let mut out = String::new();
+                sum.to_json(&mut out);
+                jni_new_string(env, &out)
+            }
+            Err(e) => jni_json_err(env, &e.to_string()),
+        }
+    }))
+    .unwrap_or_else(|_| jni_json_err(env, "panic_in_import_xtream"))
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn Java_io_ngjames_ferrite_NativeBridge_nativeStoreImportEpgBytesJson(
+    env: JNIEnv,
+    _class: JClass,
+    store_handle: JLong,
+    epg_bytes: JByteArray,
+    retain_from_ts: JLong,
+) -> JString {
+    if store_handle == 0 {
+        return jni_json_err(env, "null_store");
+    }
+    catch_unwind(AssertUnwindSafe(|| {
+        let boxed = &*(store_handle as *const JniStoreBox);
+        let Ok(mut store) = boxed.store.lock() else {
+            return jni_json_err(env, "store_poisoned");
+        };
+        let Some(res) = jni_with_byte_array(env, epg_bytes, |payload| {
+            store.import_epg_bytes(payload, retain_from_ts)
+        }) else {
+            return jni_json_err(env, "empty_epg_bytes");
+        };
+        match res {
+            Ok(sum) => {
+                let out = format!(
+                    "{{\"channelsParsed\":{},\"programmesImported\":{},\"matchedChannels\":{}}}",
+                    sum.channels_parsed, sum.programmes_imported, sum.matched_channels
+                );
+                jni_new_string(env, &out)
+            }
+            Err(e) => jni_json_err(env, &e.to_string()),
+        }
+    }))
+    .unwrap_or_else(|_| jni_json_err(env, "panic_in_import_epg"))
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn Java_io_ngjames_ferrite_NativeBridge_nativeStoreListPlaylistsJson(
+    env: JNIEnv,
+    _class: JClass,
+    store_handle: JLong,
+) -> JString {
+    if store_handle == 0 {
+        return jni_json_err(env, "null_store");
+    }
+    catch_unwind(AssertUnwindSafe(|| {
+        let boxed = &*(store_handle as *const JniStoreBox);
+        let Ok(store) = boxed.store.lock() else {
+            return jni_json_err(env, "store_poisoned");
+        };
+        match store.list_playlists() {
+            Ok(list) => {
+                let mut out = String::from("[");
+                for (i, p) in list.iter().enumerate() {
+                    if i > 0 {
+                        out.push(',');
+                    }
+                    p.to_json(&mut out);
+                }
+                out.push(']');
+                jni_new_string(env, &out)
+            }
+            Err(e) => jni_json_err(env, &e.to_string()),
+        }
+    }))
+    .unwrap_or_else(|_| jni_json_err(env, "panic_in_list_playlists"))
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn Java_io_ngjames_ferrite_NativeBridge_nativeStoreListGroupsJson(
+    env: JNIEnv,
+    _class: JClass,
+    store_handle: JLong,
+    playlist_id: JLong,
+) -> JString {
+    if store_handle == 0 {
+        return jni_json_err(env, "null_store");
+    }
+    catch_unwind(AssertUnwindSafe(|| {
+        let boxed = &*(store_handle as *const JniStoreBox);
+        let Ok(store) = boxed.store.lock() else {
+            return jni_json_err(env, "store_poisoned");
+        };
+        let pid = if playlist_id > 0 { Some(playlist_id) } else { None };
+        match store.list_groups(pid) {
+            Ok(list) => {
+                let mut out = String::from("[");
+                for (i, g) in list.iter().enumerate() {
+                    if i > 0 {
+                        out.push(',');
+                    }
+                    out.push_str("{\"name\":");
+                    push_json_str(&mut out, &g.name);
+                    out.push_str(",\"channelCount\":");
+                    out.push_str(&g.channel_count.to_string());
+                    out.push('}');
+                }
+                out.push(']');
+                jni_new_string(env, &out)
+            }
+            Err(e) => jni_json_err(env, &e.to_string()),
+        }
+    }))
+    .unwrap_or_else(|_| jni_json_err(env, "panic_in_list_groups"))
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn Java_io_ngjames_ferrite_NativeBridge_nativeStoreListChannelsJson(
+    env: JNIEnv,
+    _class: JClass,
+    store_handle: JLong,
+    playlist_id: JLong,
+    group_name: JString,
+    favorites_only: JBoolean,
+) -> JString {
+    if store_handle == 0 {
+        return jni_json_err(env, "null_store");
+    }
+    catch_unwind(AssertUnwindSafe(|| {
+        let boxed = &*(store_handle as *const JniStoreBox);
+        let Ok(store) = boxed.store.lock() else {
+            return jni_json_err(env, "store_poisoned");
+        };
+        let pid = if playlist_id > 0 { Some(playlist_id) } else { None };
+        let grp = jni_get_string(env, group_name).filter(|s| !s.is_empty());
+        match store.list_channels(pid, grp.as_deref(), favorites_only != 0) {
+            Ok(list) => {
+                let mut out = String::from("[");
+                for (i, ch) in list.iter().enumerate() {
+                    if i > 0 {
+                        out.push(',');
+                    }
+                    ch.to_json(&mut out);
+                }
+                out.push(']');
+                jni_new_string(env, &out)
+            }
+            Err(e) => jni_json_err(env, &e.to_string()),
+        }
+    }))
+    .unwrap_or_else(|_| jni_json_err(env, "panic_in_list_channels"))
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn Java_io_ngjames_ferrite_NativeBridge_nativeStoreSearchChannelsJson(
+    env: JNIEnv,
+    _class: JClass,
+    store_handle: JLong,
+    query: JString,
+    limit: JInt,
+) -> JString {
+    if store_handle == 0 {
+        return jni_json_err(env, "null_store");
+    }
+    catch_unwind(AssertUnwindSafe(|| {
+        let boxed = &*(store_handle as *const JniStoreBox);
+        let Ok(store) = boxed.store.lock() else {
+            return jni_json_err(env, "store_poisoned");
+        };
+        let q = jni_get_string(env, query).unwrap_or_default();
+        match store.search_channels(&q, limit.max(1) as usize) {
+            Ok(list) => {
+                let mut out = String::from("[");
+                for (i, ch) in list.iter().enumerate() {
+                    if i > 0 {
+                        out.push(',');
+                    }
+                    ch.to_json(&mut out);
+                }
+                out.push(']');
+                jni_new_string(env, &out)
+            }
+            Err(e) => jni_json_err(env, &e.to_string()),
+        }
+    }))
+    .unwrap_or_else(|_| jni_json_err(env, "panic_in_search_channels"))
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn Java_io_ngjames_ferrite_NativeBridge_nativeStoreGetStreamsJson(
+    env: JNIEnv,
+    _class: JClass,
+    store_handle: JLong,
+    channel_id: JLong,
+) -> JString {
+    if store_handle == 0 {
+        return jni_json_err(env, "null_store");
+    }
+    catch_unwind(AssertUnwindSafe(|| {
+        let boxed = &*(store_handle as *const JniStoreBox);
+        let Ok(store) = boxed.store.lock() else {
+            return jni_json_err(env, "store_poisoned");
+        };
+        match store.get_channel_streams(channel_id) {
+            Ok(list) => {
+                let mut out = String::from("[");
+                for (i, s) in list.iter().enumerate() {
+                    if i > 0 {
+                        out.push(',');
+                    }
+                    out.push_str("{\"index\":");
+                    out.push_str(&i.to_string());
+                    out.push_str(",\"url\":");
+                    push_json_str(&mut out, &s.url);
+                    out.push_str(",\"label\":");
+                    push_json_opt_str(&mut out, s.label.as_deref());
+                    out.push_str(",\"userAgent\":");
+                    push_json_opt_str(&mut out, s.user_agent.as_deref());
+                    out.push_str(",\"referer\":");
+                    push_json_opt_str(&mut out, s.referer.as_deref());
+                    out.push('}');
+                }
+                out.push(']');
+                jni_new_string(env, &out)
+            }
+            Err(e) => jni_json_err(env, &e.to_string()),
+        }
+    }))
+    .unwrap_or_else(|_| jni_json_err(env, "panic_in_get_streams"))
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn Java_io_ngjames_ferrite_NativeBridge_nativeStoreListNowPlayingJson(
+    env: JNIEnv,
+    _class: JClass,
+    store_handle: JLong,
+    playlist_id: JLong,
+    now_ts: JLong,
+) -> JString {
+    if store_handle == 0 {
+        return jni_json_err(env, "null_store");
+    }
+    catch_unwind(AssertUnwindSafe(|| {
+        let boxed = &*(store_handle as *const JniStoreBox);
+        let Ok(store) = boxed.store.lock() else {
+            return jni_json_err(env, "store_poisoned");
+        };
+        let pid = if playlist_id > 0 { Some(playlist_id) } else { None };
+        match store.list_now_playing(pid, now_ts) {
+            Ok(list) => {
+                let mut out = String::from("[");
+                for (i, item) in list.iter().enumerate() {
+                    if i > 0 {
+                        out.push(',');
+                    }
+                    item.to_json(&mut out);
+                }
+                out.push(']');
+                jni_new_string(env, &out)
+            }
+            Err(e) => jni_json_err(env, &e.to_string()),
+        }
+    }))
+    .unwrap_or_else(|_| jni_json_err(env, "panic_in_now_playing"))
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn Java_io_ngjames_ferrite_NativeBridge_nativeStoreListChannelProgrammesJson(
+    env: JNIEnv,
+    _class: JClass,
+    store_handle: JLong,
+    channel_id: JLong,
+    from_ts: JLong,
+    to_ts: JLong,
+    now_ts: JLong,
+) -> JString {
+    if store_handle == 0 {
+        return jni_json_err(env, "null_store");
+    }
+    catch_unwind(AssertUnwindSafe(|| {
+        let boxed = &*(store_handle as *const JniStoreBox);
+        let Ok(store) = boxed.store.lock() else {
+            return jni_json_err(env, "store_poisoned");
+        };
+        match store.list_channel_programmes(channel_id, from_ts, to_ts, now_ts) {
+            Ok(list) => {
+                let mut out = String::from("[");
+                for (i, item) in list.iter().enumerate() {
+                    if i > 0 {
+                        out.push(',');
+                    }
+                    item.to_json(&mut out);
+                }
+                out.push(']');
+                jni_new_string(env, &out)
+            }
+            Err(e) => jni_json_err(env, &e.to_string()),
+        }
+    }))
+    .unwrap_or_else(|_| jni_json_err(env, "panic_in_channel_programmes"))
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn Java_io_ngjames_ferrite_NativeBridge_nativeStoreSearchProgrammesJson(
+    env: JNIEnv,
+    _class: JClass,
+    store_handle: JLong,
+    query: JString,
+    now_ts: JLong,
+    limit: JInt,
+) -> JString {
+    if store_handle == 0 {
+        return jni_json_err(env, "null_store");
+    }
+    catch_unwind(AssertUnwindSafe(|| {
+        let boxed = &*(store_handle as *const JniStoreBox);
+        let Ok(store) = boxed.store.lock() else {
+            return jni_json_err(env, "store_poisoned");
+        };
+        let q = jni_get_string(env, query).unwrap_or_default();
+        match store.search_programmes(&q, now_ts, limit.max(1) as usize) {
+            Ok(list) => {
+                let mut out = String::from("[");
+                for (i, item) in list.iter().enumerate() {
+                    if i > 0 {
+                        out.push(',');
+                    }
+                    item.to_json(&mut out);
+                }
+                out.push(']');
+                jni_new_string(env, &out)
+            }
+            Err(e) => jni_json_err(env, &e.to_string()),
+        }
+    }))
+    .unwrap_or_else(|_| jni_json_err(env, "panic_in_search_programmes"))
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn Java_io_ngjames_ferrite_NativeBridge_nativeStoreResolveCatchupUrl(
+    env: JNIEnv,
+    _class: JClass,
+    store_handle: JLong,
+    channel_id: JLong,
+    start_ts: JLong,
+    stop_ts: JLong,
+    now_ts: JLong,
+) -> JString {
+    if store_handle == 0 {
+        return ptr::null_mut();
+    }
+    catch_unwind(AssertUnwindSafe(|| {
+        let boxed = &*(store_handle as *const JniStoreBox);
+        let store = boxed.store.lock().ok()?;
+        let url = store
+            .resolve_channel_catchup_url(channel_id, start_ts, stop_ts, now_ts)
+            .ok()??;
+        Some(jni_new_string(env, &url))
+    }))
+    .ok()
+    .flatten()
+    .unwrap_or(ptr::null_mut())
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn Java_io_ngjames_ferrite_NativeBridge_nativeStoreSetFavorite(
+    _env: JNIEnv,
+    _class: JClass,
+    store_handle: JLong,
+    channel_id: JLong,
+    is_favorite: JBoolean,
+) -> JInt {
+    if store_handle == 0 {
+        return -1;
+    }
+    catch_unwind(AssertUnwindSafe(|| {
+        let boxed = &*(store_handle as *const JniStoreBox);
+        let Ok(store) = boxed.store.lock() else {
+            return -2;
+        };
+        if store.set_favorite(channel_id, is_favorite != 0).is_ok() {
+            0
+        } else {
+            -1
+        }
+    }))
+    .unwrap_or(-2)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn Java_io_ngjames_ferrite_NativeBridge_nativeStoreSetPreferredStream(
+    _env: JNIEnv,
+    _class: JClass,
+    store_handle: JLong,
+    channel_id: JLong,
+    stream_idx: JInt,
+) -> JInt {
+    if store_handle == 0 {
+        return -1;
+    }
+    catch_unwind(AssertUnwindSafe(|| {
+        let boxed = &*(store_handle as *const JniStoreBox);
+        let Ok(store) = boxed.store.lock() else {
+            return -2;
+        };
+        if store
+            .set_preferred_stream(channel_id, stream_idx.max(0) as usize)
+            .is_ok()
+        {
+            0
+        } else {
+            -1
+        }
+    }))
+    .unwrap_or(-2)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn Java_io_ngjames_ferrite_NativeBridge_nativeStoreDeletePlaylist(
+    _env: JNIEnv,
+    _class: JClass,
+    store_handle: JLong,
+    playlist_id: JLong,
+) -> JInt {
+    if store_handle == 0 {
+        return -1;
+    }
+    catch_unwind(AssertUnwindSafe(|| {
+        let boxed = &*(store_handle as *const JniStoreBox);
+        let Ok(mut store) = boxed.store.lock() else {
+            return -2;
+        };
+        if store.delete_playlist(playlist_id).is_ok() {
+            0
+        } else {
+            -1
+        }
+    }))
+    .unwrap_or(-2)
+}
+
+// MARK: - HLS Manifest Tracker JNI
+
+#[no_mangle]
+pub unsafe extern "C" fn Java_io_ngjames_ferrite_NativeBridge_nativeHlsCreate(
+    _env: JNIEnv,
+    _class: JClass,
+    live_edge_segments: JInt,
+) -> JLong {
+    catch_unwind(|| {
+        let boxed = Box::new(JniHlsBox {
+            tracker: Mutex::new(HlsLiveTracker::new(live_edge_segments.max(1) as usize)),
+        });
+        Box::into_raw(boxed) as JLong
+    })
+    .unwrap_or(0)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn Java_io_ngjames_ferrite_NativeBridge_nativeHlsIngestJson(
+    env: JNIEnv,
+    _class: JClass,
+    hls_handle: JLong,
+    manifest_url: JString,
+    manifest_text: JString,
+    max_bandwidth_bps: JLong,
+) -> JString {
+    if hls_handle == 0 {
+        return jni_json_err(env, "null_hls");
+    }
+    catch_unwind(AssertUnwindSafe(|| {
+        let Some(base_url) = jni_get_string(env, manifest_url) else {
+            return jni_json_err(env, "invalid_manifest_url");
+        };
+        let Some(body) = jni_get_string(env, manifest_text) else {
+            return jni_json_err(env, "invalid_manifest_text");
+        };
+
+        match parse_hls_manifest(&base_url, &body) {
+            HlsManifest::Master(variants) => {
+                let cap = if max_bandwidth_bps > 0 {
+                    max_bandwidth_bps as u64
+                } else {
+                    0
+                };
+                if let Some(best) = select_best_variant(&variants, cap) {
+                    let mut out = String::from("{\"kind\":\"variant\",\"uri\":");
+                    push_json_str(&mut out, &best.uri);
+                    out.push_str(",\"bandwidth\":");
+                    out.push_str(&best.bandwidth.to_string());
+                    out.push('}');
+                    jni_new_string(env, &out)
+                } else {
+                    jni_new_string(env, "{\"kind\":\"fallback\",\"reason\":\"empty_master\"}")
+                }
+            }
+            HlsManifest::Media(media) => {
+                if media.is_encrypted {
+                    return jni_new_string(
+                        env,
+                        "{\"kind\":\"fallback\",\"reason\":\"encrypted_hls\"}",
+                    );
+                }
+                if media.has_fmp4_init_map {
+                    return jni_new_string(env, "{\"kind\":\"fallback\",\"reason\":\"fmp4_hls\"}");
+                }
+                let boxed = &*(hls_handle as *const JniHlsBox);
+                let Ok(mut tracker) = boxed.tracker.lock() else {
+                    return jni_json_err(env, "hls_poisoned");
+                };
+                tracker.ingest_playlist(&media);
+
+                let mut out = String::from("{\"kind\":\"segments\",\"targetDuration\":");
+                out.push_str(&format!("{:.3}", media.target_duration_secs));
+                out.push_str(",\"isEndlist\":");
+                out.push_str(if media.is_endlist { "true" } else { "false" });
+                out.push_str(",\"segments\":[");
+                let mut first = true;
+                while let Some(seg) = tracker.pop_next_segment() {
+                    if !first {
+                        out.push(',');
+                    }
+                    first = false;
+                    out.push_str("{\"sequence\":");
+                    out.push_str(&seg.sequence.to_string());
+                    out.push_str(",\"uri\":");
+                    push_json_str(&mut out, &seg.uri);
+                    out.push_str(",\"duration\":");
+                    out.push_str(&format!("{:.3}", seg.duration_secs));
+                    out.push_str(",\"discontinuity\":");
+                    out.push_str(if seg.discontinuity { "true" } else { "false" });
+                    out.push('}');
+                }
+                out.push_str("]}");
+                jni_new_string(env, &out)
+            }
+        }
+    }))
+    .unwrap_or_else(|_| jni_json_err(env, "panic_in_hls_ingest"))
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn Java_io_ngjames_ferrite_NativeBridge_nativeHlsDestroy(
+    _env: JNIEnv,
+    _class: JClass,
+    hls_handle: JLong,
+) {
+    if hls_handle != 0 {
+        let _ = catch_unwind(|| {
+            drop(Box::from_raw(hls_handle as *mut JniHlsBox));
+        });
+    }
+}
+
+// MARK: - Media Session (Push HTTP-TS / HLS-TS / HTTP-FLV & Native UDP/RTP Socket) JNI
+
+#[no_mangle]
+pub unsafe extern "C" fn Java_io_ngjames_ferrite_NativeBridge_nativeSessionCreate(
+    env: JNIEnv,
+    _class: JClass,
+    url: JString,
+    target_buffer_ms: JDouble,
+) -> JLong {
+    catch_unwind(AssertUnwindSafe(|| {
+        let url_str = jni_get_string(env, url).unwrap_or_default();
+        let boxed = Box::new(JniMediaSessionBox {
+            backend: JniSessionBackend::Push {
+                session: Mutex::new(TsMediaSession::new(&url_str, target_buffer_ms)),
+            },
+            queue: Arc::new(Mutex::new(VecDeque::with_capacity(256))),
+        });
+        Box::into_raw(boxed) as JLong
+    }))
+    .unwrap_or(0)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn Java_io_ngjames_ferrite_NativeBridge_nativeSessionStartUdp(
+    env: JNIEnv,
+    _class: JClass,
+    udp_or_rtp_url: JString,
+    target_buffer_ms: JDouble,
+) -> JLong {
+    catch_unwind(AssertUnwindSafe(|| {
+        let url_str = jni_get_string(env, udp_or_rtp_url)?;
+        let endpoint = UdpEndpoint::parse(&url_str).ok()?;
+        let sock = endpoint.bind_socket().ok()?;
+
+        let stop_flag = Arc::new(AtomicBool::new(false));
+        let stats = Arc::new(Mutex::new(JniStatsSnapshot::default()));
+        let queue = Arc::new(Mutex::new(VecDeque::with_capacity(256)));
+
+        let w_stop = Arc::clone(&stop_flag);
+        let w_stats = Arc::clone(&stats);
+        let w_queue = Arc::clone(&queue);
+
+        let worker = thread::Builder::new()
+            .name("ferrite-jni-udp".to_string())
+            .spawn(move || {
+                let mut session = TsMediaSession::new(&url_str, target_buffer_ms);
+                let mut recv_buf = [0u8; 65_536];
+                while !w_stop.load(Ordering::Relaxed) {
+                    match sock.recv(&mut recv_buf) {
+                        Ok(n) if n > 0 => {
+                            let events = session.push_udp_datagram(&recv_buf[..n]);
+                            serialize_pipeline_events(&events, &w_queue);
+                            if let Ok(mut st) = w_stats.lock() {
+                                *st = snap_stats(&session);
+                            }
+                        }
+                        Ok(_) => {}
+                        Err(e)
+                            if matches!(
+                                e.kind(),
+                                ErrorKind::WouldBlock | ErrorKind::TimedOut | ErrorKind::Interrupted
+                            ) =>
+                        {
+                            continue;
+                        }
+                        Err(_) => break,
+                    }
+                }
+            })
+            .ok()?;
+
+        let boxed = Box::new(JniMediaSessionBox {
+            backend: JniSessionBackend::Udp {
+                stop_flag,
+                stats,
+                rate_ctrl: Mutex::new(LiveRateController::new(target_buffer_ms)),
+                worker: Mutex::new(Some(worker)),
+            },
+            queue,
+        });
+        Some(Box::into_raw(boxed) as JLong)
+    }))
+    .ok()
+    .flatten()
+    .unwrap_or(0)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn Java_io_ngjames_ferrite_NativeBridge_nativeSessionNotifySegment(
+    _env: JNIEnv,
+    _class: JClass,
+    session_handle: JLong,
+    discontinuity: JBoolean,
+) {
+    if session_handle == 0 {
+        return;
+    }
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        let boxed = &*(session_handle as *const JniMediaSessionBox);
+        if let JniSessionBackend::Push { session } = &boxed.backend {
+            if let Ok(mut s) = session.lock() {
+                s.notify_segment_boundary(discontinuity != 0);
+            }
+        }
+    }));
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn Java_io_ngjames_ferrite_NativeBridge_nativeSessionPush(
+    env: JNIEnv,
+    _class: JClass,
+    session_handle: JLong,
+    chunk: JByteArray,
+    offset: JInt,
+    length: JInt,
+) -> JInt {
+    if session_handle == 0 || length < 0 || offset < 0 {
+        return -1;
+    }
+    catch_unwind(AssertUnwindSafe(|| {
+        let boxed = &*(session_handle as *const JniMediaSessionBox);
+        let JniSessionBackend::Push { session } = &boxed.backend else {
+            return -1;
+        };
+        jni_with_byte_array(env, chunk, |bytes| {
+            let start = offset as usize;
+            let len = length as usize;
+            if start.saturating_add(len) > bytes.len() {
+                return -1;
+            }
+            let Ok(mut s) = session.lock() else {
+                return -2;
+            };
+            let events = s.push_chunk(&bytes[start..start + len]);
+            drop(s);
+            serialize_pipeline_events(&events, &boxed.queue);
+            0
+        })
+        .unwrap_or(-1)
+    }))
+    .unwrap_or(-2)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn Java_io_ngjames_ferrite_NativeBridge_nativeSessionFlush(
+    _env: JNIEnv,
+    _class: JClass,
+    session_handle: JLong,
+) -> JInt {
+    if session_handle == 0 {
+        return -1;
+    }
+    catch_unwind(AssertUnwindSafe(|| {
+        let boxed = &*(session_handle as *const JniMediaSessionBox);
+        let JniSessionBackend::Push { session } = &boxed.backend else {
+            return 0;
+        };
+        let Ok(mut s) = session.lock() else {
+            return -2;
+        };
+        let events = s.flush();
+        drop(s);
+        serialize_pipeline_events(&events, &boxed.queue);
+        0
+    }))
+    .unwrap_or(-2)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn Java_io_ngjames_ferrite_NativeBridge_nativeSessionDrainDirect(
+    env: JNIEnv,
+    _class: JClass,
+    session_handle: JLong,
+    direct_buf: JObject,
+) -> JInt {
+    if session_handle == 0 || direct_buf.is_null() {
+        return -1;
+    }
+    catch_unwind(AssertUnwindSafe(|| {
+        let Some(dst) = jni_direct_buffer_mut(env, direct_buf) else {
+            return -1;
+        };
+        let boxed = &*(session_handle as *const JniMediaSessionBox);
+        let Ok(mut q) = boxed.queue.lock() else {
+            return -2;
+        };
+        let Some(front) = q.front() else {
+            return 0;
+        };
+        if front.len() > dst.len() {
+            return -(front.len() as JInt);
+        }
+        let pkt = q.pop_front().unwrap();
+        dst[..pkt.len()].copy_from_slice(&pkt);
+        pkt.len() as JInt
+    }))
+    .unwrap_or(-2)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn Java_io_ngjames_ferrite_NativeBridge_nativeSessionRecommendedRate(
+    _env: JNIEnv,
+    _class: JClass,
+    session_handle: JLong,
+    buffered_ms: JDouble,
+    dt_secs: JDouble,
+) -> JFloat {
+    if session_handle == 0 {
+        return 1.0;
+    }
+    catch_unwind(AssertUnwindSafe(|| {
+        let boxed = &*(session_handle as *const JniMediaSessionBox);
+        match &boxed.backend {
+            JniSessionBackend::Push { session } => session
+                .lock()
+                .map(|mut s| s.compute_recommended_rate(buffered_ms, dt_secs))
+                .unwrap_or(1.0),
+            JniSessionBackend::Udp { rate_ctrl, .. } => rate_ctrl
+                .lock()
+                .map(|mut rc| rc.compute_rate(buffered_ms, dt_secs))
+                .unwrap_or(1.0),
+        }
+    }))
+    .unwrap_or(1.0)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn Java_io_ngjames_ferrite_NativeBridge_nativeSessionStatsJson(
+    env: JNIEnv,
+    _class: JClass,
+    session_handle: JLong,
+) -> JString {
+    if session_handle == 0 {
+        return jni_json_err(env, "null_session");
+    }
+    catch_unwind(AssertUnwindSafe(|| {
+        let boxed = &*(session_handle as *const JniMediaSessionBox);
+        let st = match &boxed.backend {
+            JniSessionBackend::Push { session } => session
+                .lock()
+                .map(|s| snap_stats(&s))
+                .unwrap_or_default(),
+            JniSessionBackend::Udp { stats, .. } => {
+                stats.lock().map(|g| *g).unwrap_or_default()
+            }
+        };
+        let out = format!(
+            "{{\"bytesReceived\":{},\"tsPackets\":{},\"transportErrors\":{},\"ccDiscontinuities\":{},\"videoFrames\":{},\"audioFrames\":{}}}",
+            st.bytes_received,
+            st.ts_packets,
+            st.transport_errors,
+            st.cc_discontinuities,
+            st.video_frames,
+            st.audio_frames
+        );
+        jni_new_string(env, &out)
+    }))
+    .unwrap_or_else(|_| jni_json_err(env, "panic_in_session_stats"))
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn Java_io_ngjames_ferrite_NativeBridge_nativeSessionDestroy(
+    _env: JNIEnv,
+    _class: JClass,
+    session_handle: JLong,
+) {
+    if session_handle != 0 {
+        let _ = catch_unwind(|| {
+            let boxed = Box::from_raw(session_handle as *mut JniMediaSessionBox);
+            if let JniSessionBackend::Udp {
+                stop_flag, worker, ..
+            } = &boxed.backend
+            {
+                stop_flag.store(true, Ordering::Relaxed);
+                if let Ok(mut w_opt) = worker.lock() {
+                    if let Some(w) = w_opt.take() {
+                        let _ = w.join();
+                    }
+                }
+            }
+        });
+    }
+}

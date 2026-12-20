@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Ferrite
+GenericName=IPTV Player
+Comment=Fast, clean-room IPTV player with low-latency Rust demuxer and VA-API hardware decoding
+Exec=ferrite
+Icon=video-television
+Terminal=false
+Categories=AudioVideo;Video;Player;TV;
+StartupWMClass=io.ngjames.ferrite

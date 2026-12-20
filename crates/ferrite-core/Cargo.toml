@@ -1,0 +1,12 @@
+[package]
+name = "ferrite-core"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license-file.workspace = true
+repository.workspace = true
+description = "Ferrite IPTV domain core: M3U/TXT/Xtream importer, XMLTV EPG engine, catch-up URL resolver, and SQLite FTS5 catalog store"
+
+[lib]
+name = "ferrite_core"
+path = "src/lib.rs"

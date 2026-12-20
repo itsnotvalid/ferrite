@@ -1,0 +1,96 @@
+# SPDX-License-Identifier: LicenseRef-MITNC-1.0
+# Copyright (c) 2026 James Ng
+#
+# Multi-platform XcodeGen specification for Ferrite across macOS 14+, iOS/iPadOS 17+, and Apple TV (tvOS 17+).
+# Run `./scripts/build-apple.sh --xcframework` from the repository root first, then `xcodegen generate` in `apps/apple`.
+
+name: Ferrite
+options:
+  bundleIdPrefix: io.ngjames
+  deploymentTarget:
+    macOS: "14.0"
+    iOS: "17.0"
+    tvOS: "17.0"
+
+packages:
+  FerriteLocal:
+    path: .
+
+targets:
+  Ferrite-macOS:
+    type: application
+    platform: macOS
+    sources:
+      - path: Sources/FerriteAppMain
+    info:
+      path: Info.plist
+    settings:
+      base:
+        PRODUCT_NAME: Ferrite
+        PRODUCT_BUNDLE_IDENTIFIER: io.ngjames.ferrite
+        OTHER_LDFLAGS:
+          - $(inherited)
+          - -lsqlite3
+          - -lz
+    dependencies:
+      - package: FerriteLocal
+        product: FerriteKit
+      - framework: ../../build/FerriteFFI.xcframework
+        embed: false
+
+  Ferrite-iOS:
+    type: application
+    platform: iOS
+    sources:
+      - path: Sources/FerriteAppMain
+    info:
+      path: Info.plist
+      properties:
+        UILaunchScreen: {}
+        UISupportedInterfaceOrientations:
+          - UIInterfaceOrientationPortrait
+          - UIInterfaceOrientationLandscapeLeft
+          - UIInterfaceOrientationLandscapeRight
+        UISupportedInterfaceOrientations~ipad:
+          - UIInterfaceOrientationPortrait
+          - UIInterfaceOrientationPortraitUpsideDown
+          - UIInterfaceOrientationLandscapeLeft
+          - UIInterfaceOrientationLandscapeRight
+    settings:
+      base:
+        PRODUCT_NAME: Ferrite
+        PRODUCT_BUNDLE_IDENTIFIER: io.ngjames.ferrite
+        TARGETED_DEVICE_FAMILY: "1,2"
+        OTHER_LDFLAGS:
+          - $(inherited)
+          - -lsqlite3
+          - -lz
+    dependencies:
+      - package: FerriteLocal
+        product: FerriteKit
+      - framework: ../../build/FerriteFFI.xcframework
+        embed: false
+
+  Ferrite-tvOS:
+    type: application
+    platform: tvOS
+    sources:
+      - path: Sources/FerriteAppMain
+    info:
+      path: Info.plist
+      properties:
+        UILaunchScreen: {}
+    settings:
+      base:
+        PRODUCT_NAME: Ferrite
+        PRODUCT_BUNDLE_IDENTIFIER: io.ngjames.ferrite
+        TARGETED_DEVICE_FAMILY: "3"
+        OTHER_LDFLAGS:
+          - $(inherited)
+          - -lsqlite3
+          - -lz
+    dependencies:
+      - package: FerriteLocal
+        product: FerriteKit
+      - framework: ../../build/FerriteFFI.xcframework
+        embed: false

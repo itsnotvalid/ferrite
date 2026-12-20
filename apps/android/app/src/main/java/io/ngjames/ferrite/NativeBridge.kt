@@ -1,0 +1,128 @@
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Copyright (c) 2026 James Ng
+
+package io.ngjames.ferrite
+
+import java.nio.ByteBuffer
+
+object NativeBridge {
+    init {
+        System.loadLibrary("ferrite_ffi")
+    }
+
+    const val ROUTE_NATIVE_FALLBACK = 0
+    const val ROUTE_RUST_MPEG_TS = 1
+    const val ROUTE_RUST_HLS = 2
+    const val ROUTE_RUST_FLV = 3
+    const val ROUTE_RUST_UDP_RTP = 4
+
+    const val VIDEO_CODEC_H264 = 1
+    const val VIDEO_CODEC_HEVC = 2
+
+    const val AUDIO_CODEC_AAC_LC = 1
+    const val AUDIO_CODEC_MP2 = 2
+    const val AUDIO_CODEC_MP3 = 3
+    const val AUDIO_CODEC_AC3 = 4
+    const val AUDIO_CODEC_EAC3 = 5
+
+    const val EVENT_VIDEO_FORMAT = 1
+    const val EVENT_VIDEO_SAMPLE = 2
+    const val EVENT_AUDIO_FORMAT = 3
+    const val EVENT_AUDIO_SAMPLE = 4
+    const val EVENT_FALLBACK = 5
+
+    @JvmStatic external fun nativeProbeStream(url: String, contentType: String?, initialBytes: ByteArray?): Int
+
+    @JvmStatic external fun nativeStoreOpen(dbPath: String): Long
+    @JvmStatic external fun nativeStoreOpenInMemory(): Long
+    @JvmStatic external fun nativeStoreClose(storeHandle: Long)
+
+    @JvmStatic external fun nativeXtreamApiUrlsJson(serverUrl: String, username: String, password: String): String
+    @JvmStatic external fun nativeStoreImportPlaylistJson(
+        storeHandle: Long,
+        existingId: Long,
+        name: String,
+        sourceUrl: String?,
+        rawText: String
+    ): String
+
+    @JvmStatic external fun nativeStoreImportXtreamJson(
+        storeHandle: Long,
+        existingId: Long,
+        name: String,
+        serverUrl: String,
+        username: String,
+        password: String,
+        authJson: String?,
+        categoriesJson: String,
+        liveStreamsJson: String
+    ): String
+
+    @JvmStatic external fun nativeStoreImportEpgBytesJson(
+        storeHandle: Long,
+        epgBytes: ByteArray,
+        retainFromTs: Long
+    ): String
+
+    @JvmStatic external fun nativeStoreListPlaylistsJson(storeHandle: Long): String
+    @JvmStatic external fun nativeStoreListGroupsJson(storeHandle: Long, playlistId: Long): String
+    @JvmStatic external fun nativeStoreListChannelsJson(
+        storeHandle: Long,
+        playlistId: Long,
+        groupName: String?,
+        favoritesOnly: Boolean
+    ): String
+
+    @JvmStatic external fun nativeStoreSearchChannelsJson(storeHandle: Long, query: String, limit: Int): String
+    @JvmStatic external fun nativeStoreGetStreamsJson(storeHandle: Long, channelId: Long): String
+    @JvmStatic external fun nativeStoreListNowPlayingJson(storeHandle: Long, playlistId: Long, nowTs: Long): String
+    @JvmStatic external fun nativeStoreListChannelProgrammesJson(
+        storeHandle: Long,
+        channelId: Long,
+        fromTs: Long,
+        toTs: Long,
+        nowTs: Long
+    ): String
+
+    @JvmStatic external fun nativeStoreSearchProgrammesJson(
+        storeHandle: Long,
+        query: String,
+        nowTs: Long,
+        limit: Int
+    ): String
+
+    @JvmStatic external fun nativeStoreResolveCatchupUrl(
+        storeHandle: Long,
+        channelId: Long,
+        startTs: Long,
+        stopTs: Long,
+        nowTs: Long
+    ): String?
+
+    @JvmStatic external fun nativeStoreSetFavorite(storeHandle: Long, channelId: Long, isFavorite: Boolean): Int
+    @JvmStatic external fun nativeStoreSetPreferredStream(storeHandle: Long, channelId: Long, streamIdx: Int): Int
+    @JvmStatic external fun nativeStoreDeletePlaylist(storeHandle: Long, playlistId: Long): Int
+
+    @JvmStatic external fun nativeHlsCreate(liveEdgeSegments: Int): Long
+    @JvmStatic external fun nativeHlsIngestJson(
+        hlsHandle: Long,
+        manifestUrl: String,
+        manifestText: String,
+        maxBandwidthBps: Long
+    ): String
+    @JvmStatic external fun nativeHlsDestroy(hlsHandle: Long)
+
+    @JvmStatic external fun nativeSessionCreate(url: String, targetBufferMs: Double): Long
+    @JvmStatic external fun nativeSessionStartUdp(udpOrRtpUrl: String, targetBufferMs: Double): Long
+    @JvmStatic external fun nativeSessionNotifySegment(sessionHandle: Long, discontinuity: Boolean)
+    @JvmStatic external fun nativeSessionPush(sessionHandle: Long, chunk: ByteArray, offset: Int, length: Int): Int
+    @JvmStatic external fun nativeSessionFlush(sessionHandle: Long): Int
+    @JvmStatic external fun nativeSessionDrainDirect(sessionHandle: Long, directBuf: ByteBuffer): Int
+    @JvmStatic external fun nativeSessionRecommendedRate(
+        sessionHandle: Long,
+        bufferedMs: Double,
+        dtSecs: Double
+    ): Float
+    @JvmStatic external fun nativeSessionStatsJson(sessionHandle: Long): String
+    @JvmStatic external fun nativeSessionDestroy(sessionHandle: Long)
+}

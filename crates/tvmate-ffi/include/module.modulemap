@@ -1,4 +1,0 @@
-module CTVMate {
-    header "tvmate.h"
-    export *
-}

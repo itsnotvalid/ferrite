@@ -1,0 +1,16 @@
+[package]
+name = "ferrite-linux"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license-file.workspace = true
+repository.workspace = true
+description = "Native zero-crate-dependency Rust Linux desktop client for Ferrite (GTK4 + GStreamer VA-API + libcurl)"
+
+[[bin]]
+name = "ferrite"
+path = "src/main.rs"
+
+[dependencies]
+ferrite-core = { path = "../../crates/ferrite-core" }
+ferrite-media = { path = "../../crates/ferrite-media" }

@@ -1,0 +1,17 @@
+[package]
+name = "ferrite-ffi"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license-file.workspace = true
+repository.workspace = true
+description = "Panic-guarded zero-copy C-ABI and JNI FFI bridge for Ferrite native frontends"
+
+[lib]
+name = "ferrite_ffi"
+crate-type = ["lib", "staticlib", "cdylib"]
+path = "src/lib.rs"
+
+[dependencies]
+ferrite-core = { path = "../ferrite-core" }
+ferrite-media = { path = "../ferrite-media" }

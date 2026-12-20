@@ -1,0 +1,1318 @@
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Copyright (c) 2026 James Ng
+
+use crate::catchup::build_catchup_url;
+use crate::epg::{canonicalize_channel_keys, parse_xmltv_streaming};
+use crate::json::{push_json_opt_str, push_json_str};
+use crate::playlist::{parse_playlist, ParsedPlaylist, StreamRoute};
+use crate::sqlite::{Connection, Result, SqliteError};
+use crate::xtream::parse_xtream_live_bundle;
+use std::collections::HashMap;
+use std::path::Path;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PlaylistSummary {
+    pub id: i64,
+    pub name: String,
+    pub source_kind: String,
+    pub source_url: Option<String>,
+    pub epg_url: Option<String>,
+    pub max_connections: u32,
+    pub channel_count: usize,
+    pub updated_at: i64,
+}
+
+impl PlaylistSummary {
+    pub fn to_json(&self, out: &mut String) {
+        out.push_str("{\"id\":");
+        out.push_str(&self.id.to_string());
+        out.push_str(",\"name\":");
+        push_json_str(out, &self.name);
+        out.push_str(",\"sourceKind\":");
+        push_json_str(out, &self.source_kind);
+        out.push_str(",\"sourceUrl\":");
+        push_json_opt_str(out, self.source_url.as_deref());
+        out.push_str(",\"epgUrl\":");
+        push_json_opt_str(out, self.epg_url.as_deref());
+        out.push_str(",\"maxConnections\":");
+        out.push_str(&self.max_connections.to_string());
+        out.push_str(",\"channelCount\":");
+        out.push_str(&self.channel_count.to_string());
+        out.push_str(",\"updatedAt\":");
+        out.push_str(&self.updated_at.to_string());
+        out.push('}');
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GroupSummary {
+    pub name: String,
+    pub channel_count: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChannelRecord {
+    pub id: i64,
+    pub playlist_id: i64,
+    pub name: String,
+    pub group_name: String,
+    pub tvg_id: Option<String>,
+    pub matched_epg_id: Option<String>,
+    pub logo_url: Option<String>,
+    pub has_catchup: bool,
+    pub catchup_days: u32,
+    pub is_favorite: bool,
+    pub preferred_stream_idx: usize,
+    pub active_url: String,
+    pub active_user_agent: Option<String>,
+    pub active_referer: Option<String>,
+    pub stream_count: usize,
+}
+
+impl ChannelRecord {
+    pub fn to_json(&self, out: &mut String) {
+        out.push('{');
+        out.push_str("\"id\":");
+        out.push_str(&self.id.to_string());
+        out.push_str(",\"playlistId\":");
+        out.push_str(&self.playlist_id.to_string());
+        out.push_str(",\"name\":");
+        push_json_str(out, &self.name);
+        out.push_str(",\"groupName\":");
+        push_json_str(out, &self.group_name);
+        out.push_str(",\"tvgId\":");
+        push_json_opt_str(out, self.tvg_id.as_deref());
+        out.push_str(",\"matchedEpgId\":");
+        push_json_opt_str(out, self.matched_epg_id.as_deref());
+        out.push_str(",\"logoUrl\":");
+        push_json_opt_str(out, self.logo_url.as_deref());
+        out.push_str(",\"hasCatchup\":");
+        out.push_str(if self.has_catchup { "true" } else { "false" });
+        out.push_str(",\"catchupDays\":");
+        out.push_str(&self.catchup_days.to_string());
+        out.push_str(",\"isFavorite\":");
+        out.push_str(if self.is_favorite { "true" } else { "false" });
+        out.push_str(",\"preferredStreamIdx\":");
+        out.push_str(&self.preferred_stream_idx.to_string());
+        out.push_str(",\"activeUrl\":");
+        push_json_str(out, &self.active_url);
+        out.push_str(",\"activeUserAgent\":");
+        push_json_opt_str(out, self.active_user_agent.as_deref());
+        out.push_str(",\"activeReferer\":");
+        push_json_opt_str(out, self.active_referer.as_deref());
+        out.push_str(",\"streamCount\":");
+        out.push_str(&self.stream_count.to_string());
+        out.push('}');
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EpgImportSummary {
+    pub channels_parsed: usize,
+    pub programmes_imported: usize,
+    pub matched_channels: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NowPlayingItem {
+    pub channel_id: i64,
+    pub title: String,
+    pub subtitle: Option<String>,
+    pub start_ts: i64,
+    pub stop_ts: i64,
+    pub next_title: Option<String>,
+    pub next_start_ts: Option<i64>,
+}
+
+impl NowPlayingItem {
+    pub fn progress(&self, now_ts: i64) -> f64 {
+        let span = (self.stop_ts - self.start_ts) as f64;
+        if span <= 0.0 {
+            0.0
+        } else {
+            ((now_ts - self.start_ts) as f64 / span).clamp(0.0, 1.0)
+        }
+    }
+
+    pub fn to_json(&self, out: &mut String) {
+        out.push_str("{\"channelId\":");
+        out.push_str(&self.channel_id.to_string());
+        out.push_str(",\"title\":");
+        push_json_str(out, &self.title);
+        out.push_str(",\"subtitle\":");
+        push_json_opt_str(out, self.subtitle.as_deref());
+        out.push_str(",\"startTs\":");
+        out.push_str(&self.start_ts.to_string());
+        out.push_str(",\"stopTs\":");
+        out.push_str(&self.stop_ts.to_string());
+        out.push_str(",\"nextTitle\":");
+        push_json_opt_str(out, self.next_title.as_deref());
+        out.push_str(",\"nextStartTs\":");
+        match self.next_start_ts {
+            Some(ts) => out.push_str(&ts.to_string()),
+            None => out.push_str("null"),
+        }
+        out.push('}');
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChannelProgrammeRecord {
+    pub id: i64,
+    pub start_ts: i64,
+    pub stop_ts: i64,
+    pub title: String,
+    pub subtitle: Option<String>,
+    pub description: Option<String>,
+    pub category: Option<String>,
+    pub is_live: bool,
+    pub catchup_url: Option<String>,
+}
+
+impl ChannelProgrammeRecord {
+    pub fn to_json(&self, out: &mut String) {
+        out.push_str("{\"id\":");
+        out.push_str(&self.id.to_string());
+        out.push_str(",\"startTs\":");
+        out.push_str(&self.start_ts.to_string());
+        out.push_str(",\"stopTs\":");
+        out.push_str(&self.stop_ts.to_string());
+        out.push_str(",\"title\":");
+        push_json_str(out, &self.title);
+        out.push_str(",\"subtitle\":");
+        push_json_opt_str(out, self.subtitle.as_deref());
+        out.push_str(",\"description\":");
+        push_json_opt_str(out, self.description.as_deref());
+        out.push_str(",\"category\":");
+        push_json_opt_str(out, self.category.as_deref());
+        out.push_str(",\"isLive\":");
+        out.push_str(if self.is_live { "true" } else { "false" });
+        out.push_str(",\"catchupUrl\":");
+        push_json_opt_str(out, self.catchup_url.as_deref());
+        out.push('}');
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProgrammeSearchHit {
+    pub programme_id: i64,
+    pub channel_id: i64,
+    pub channel_name: String,
+    pub group_name: String,
+    pub start_ts: i64,
+    pub stop_ts: i64,
+    pub title: String,
+    pub subtitle: Option<String>,
+    pub category: Option<String>,
+    pub is_live: bool,
+    pub catchup_url: Option<String>,
+}
+
+impl ProgrammeSearchHit {
+    pub fn to_json(&self, out: &mut String) {
+        out.push_str("{\"programmeId\":");
+        out.push_str(&self.programme_id.to_string());
+        out.push_str(",\"channelId\":");
+        out.push_str(&self.channel_id.to_string());
+        out.push_str(",\"channelName\":");
+        push_json_str(out, &self.channel_name);
+        out.push_str(",\"groupName\":");
+        push_json_str(out, &self.group_name);
+        out.push_str(",\"startTs\":");
+        out.push_str(&self.start_ts.to_string());
+        out.push_str(",\"stopTs\":");
+        out.push_str(&self.stop_ts.to_string());
+        out.push_str(",\"title\":");
+        push_json_str(out, &self.title);
+        out.push_str(",\"subtitle\":");
+        push_json_opt_str(out, self.subtitle.as_deref());
+        out.push_str(",\"category\":");
+        push_json_opt_str(out, self.category.as_deref());
+        out.push_str(",\"isLive\":");
+        out.push_str(if self.is_live { "true" } else { "false" });
+        out.push_str(",\"catchupUrl\":");
+        push_json_opt_str(out, self.catchup_url.as_deref());
+        out.push('}');
+    }
+}
+
+pub struct CatalogStore {
+    conn: Connection,
+}
+
+impl CatalogStore {
+    pub fn open(path: &Path) -> Result<Self> {
+        let conn = Connection::open(path)?;
+        let store = Self { conn };
+        store.init_schema()?;
+        Ok(store)
+    }
+
+    pub fn open_in_memory() -> Result<Self> {
+        let conn = Connection::open_in_memory()?;
+        let store = Self { conn };
+        store.init_schema()?;
+        Ok(store)
+    }
+
+    fn init_schema(&self) -> Result<()> {
+        self.conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS playlists (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                name TEXT NOT NULL,
+                source_kind TEXT NOT NULL DEFAULT 'm3u',
+                source_url TEXT,
+                epg_url TEXT,
+                max_connections INTEGER NOT NULL DEFAULT 1,
+                etag TEXT,
+                content_hash TEXT,
+                updated_at INTEGER NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS channels (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                playlist_id INTEGER NOT NULL REFERENCES playlists(id) ON DELETE CASCADE,
+                group_name TEXT NOT NULL,
+                name TEXT NOT NULL,
+                tvg_id TEXT,
+                tvg_name TEXT,
+                matched_epg_id TEXT,
+                logo_url TEXT,
+                catchup_mode TEXT,
+                catchup_source TEXT,
+                catchup_days INTEGER,
+                is_favorite INTEGER NOT NULL DEFAULT 0,
+                is_hidden INTEGER NOT NULL DEFAULT 0,
+                preferred_stream_idx INTEGER NOT NULL DEFAULT 0,
+                sort_order INTEGER NOT NULL DEFAULT 0
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_channels_playlist_group
+                ON channels(playlist_id, group_name, sort_order);
+            CREATE INDEX IF NOT EXISTS idx_channels_favorite
+                ON channels(is_favorite) WHERE is_favorite = 1;
+
+            CREATE TABLE IF NOT EXISTS channel_streams (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                channel_id INTEGER NOT NULL REFERENCES channels(id) ON DELETE CASCADE,
+                stream_idx INTEGER NOT NULL,
+                label TEXT,
+                url TEXT NOT NULL,
+                user_agent TEXT,
+                referer TEXT,
+                UNIQUE(channel_id, stream_idx)
+            );
+
+            CREATE VIRTUAL TABLE IF NOT EXISTS channels_fts USING fts5(
+                name,
+                group_name,
+                tvg_name,
+                tokenize = 'unicode61 remove_diacritics 2'
+            );
+
+            CREATE TABLE IF NOT EXISTS epg_channels (
+                id TEXT PRIMARY KEY,
+                icon_url TEXT
+            );
+
+            CREATE TABLE IF NOT EXISTS epg_aliases (
+                alias_key TEXT NOT NULL,
+                tier INTEGER NOT NULL,
+                epg_channel_id TEXT NOT NULL,
+                PRIMARY KEY(alias_key, tier)
+            );
+
+            CREATE TABLE IF NOT EXISTS epg_programmes (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                epg_channel_id TEXT NOT NULL,
+                start_ts INTEGER NOT NULL,
+                stop_ts INTEGER NOT NULL,
+                title TEXT NOT NULL,
+                subtitle TEXT,
+                description TEXT,
+                category TEXT,
+                UNIQUE(epg_channel_id, start_ts)
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_epg_prog_chan_time
+                ON epg_programmes(epg_channel_id, stop_ts, start_ts);
+
+            CREATE VIRTUAL TABLE IF NOT EXISTS epg_programmes_fts USING fts5(
+                title,
+                subtitle,
+                category,
+                tokenize = 'unicode61 remove_diacritics 2'
+            );",
+        )?;
+
+        // Idempotent column migrations for Phase 1 -> Phase 2 upgrades
+        let _ = self.conn.execute_batch(
+            "ALTER TABLE playlists ADD COLUMN source_kind TEXT NOT NULL DEFAULT 'm3u';",
+        );
+        let _ = self.conn.execute_batch(
+            "ALTER TABLE playlists ADD COLUMN max_connections INTEGER NOT NULL DEFAULT 1;",
+        );
+        let _ = self
+            .conn
+            .execute_batch("ALTER TABLE channels ADD COLUMN matched_epg_id TEXT;");
+        let _ = self.conn.execute_batch(
+            "CREATE INDEX IF NOT EXISTS idx_channels_matched_epg ON channels(matched_epg_id);",
+        );
+        Ok(())
+    }
+
+    pub fn import_playlist_text(
+        &mut self,
+        existing_playlist_id: Option<i64>,
+        name: &str,
+        source_url: Option<&str>,
+        raw_text: &str,
+    ) -> Result<PlaylistSummary> {
+        let parsed = parse_playlist(raw_text);
+        self.import_parsed_playlist(existing_playlist_id, name, "m3u", source_url, 1, &parsed)
+    }
+
+    pub fn import_xtream_json(
+        &mut self,
+        existing_playlist_id: Option<i64>,
+        name: &str,
+        server_url: &str,
+        username: &str,
+        password: &str,
+        auth_json: Option<&str>,
+        categories_json: &str,
+        live_streams_json: &str,
+    ) -> Result<PlaylistSummary> {
+        let bundle = parse_xtream_live_bundle(
+            server_url,
+            username,
+            password,
+            auth_json,
+            categories_json,
+            live_streams_json,
+        )
+        .map_err(|msg| SqliteError {
+            code: -1,
+            message: msg,
+        })?;
+
+        self.import_parsed_playlist(
+            existing_playlist_id,
+            name,
+            "xtream",
+            Some(&bundle.account.base_url),
+            bundle.account.max_connections,
+            &bundle.playlist,
+        )
+    }
+
+    fn import_parsed_playlist(
+        &mut self,
+        existing_playlist_id: Option<i64>,
+        name: &str,
+        source_kind: &str,
+        source_url: Option<&str>,
+        max_connections: u32,
+        parsed: &ParsedPlaylist,
+    ) -> Result<PlaylistSummary> {
+        let now = unix_now();
+        let epg_joined = if parsed.epg_urls.is_empty() {
+            None
+        } else {
+            Some(parsed.epg_urls.join(","))
+        };
+
+        let mut preserved_state = HashMap::<(String, String), (bool, usize)>::new();
+        if let Some(pid) = existing_playlist_id {
+            let mut stmt = self.conn.prepare(
+                "SELECT group_name, name, is_favorite, preferred_stream_idx
+                 FROM channels WHERE playlist_id = ?1;",
+            )?;
+            stmt.bind_int64(1, pid)?;
+            while stmt.step()? {
+                let g = stmt.column_text(0).to_lowercase();
+                let n = stmt.column_text(1).to_lowercase();
+                let fav = stmt.column_int64(2) != 0;
+                let pref = stmt.column_int64(3).max(0) as usize;
+                if fav || pref > 0 {
+                    preserved_state.insert((g, n), (fav, pref));
+                }
+            }
+        }
+
+        let tx = self.conn.transaction()?;
+        let c = tx.conn();
+
+        let playlist_id = if let Some(pid) = existing_playlist_id {
+            {
+                let mut del_fts = c.prepare(
+                    "DELETE FROM channels_fts WHERE rowid IN (SELECT id FROM channels WHERE playlist_id = ?1);",
+                )?;
+                del_fts.bind_int64(1, pid)?;
+                del_fts.step()?;
+            }
+            {
+                let mut del_ch = c.prepare("DELETE FROM channels WHERE playlist_id = ?1;")?;
+                del_ch.bind_int64(1, pid)?;
+                del_ch.step()?;
+            }
+            {
+                let mut upd = c.prepare(
+                    "UPDATE playlists
+                     SET name = ?1, source_kind = ?2, source_url = ?3,
+                         epg_url = COALESCE(?4, epg_url), max_connections = ?5, updated_at = ?6
+                     WHERE id = ?7;",
+                )?;
+                upd.bind_text(1, name)?;
+                upd.bind_text(2, source_kind)?;
+                upd.bind_opt_text(3, source_url)?;
+                upd.bind_opt_text(4, epg_joined.as_deref())?;
+                upd.bind_int64(5, i64::from(max_connections.max(1)))?;
+                upd.bind_int64(6, now)?;
+                upd.bind_int64(7, pid)?;
+                upd.step()?;
+            }
+            pid
+        } else {
+            let mut ins_pl = c.prepare(
+                "INSERT INTO playlists (name, source_kind, source_url, epg_url, max_connections, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6);",
+            )?;
+            ins_pl.bind_text(1, name)?;
+            ins_pl.bind_text(2, source_kind)?;
+            ins_pl.bind_opt_text(3, source_url)?;
+            ins_pl.bind_opt_text(4, epg_joined.as_deref())?;
+            ins_pl.bind_int64(5, i64::from(max_connections.max(1)))?;
+            ins_pl.bind_int64(6, now)?;
+            ins_pl.step()?;
+            c.last_insert_rowid()
+        };
+
+        let mut ins_ch = c.prepare(
+            "INSERT INTO channels (
+                playlist_id, group_name, name, tvg_id, tvg_name, logo_url,
+                catchup_mode, catchup_source, catchup_days,
+                is_favorite, preferred_stream_idx, sort_order
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12);",
+        )?;
+        let mut ins_stream = c.prepare(
+            "INSERT INTO channel_streams (channel_id, stream_idx, label, url, user_agent, referer)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6);",
+        )?;
+        let mut ins_fts = c.prepare(
+            "INSERT INTO channels_fts (rowid, name, group_name, tvg_name)
+             VALUES (?1, ?2, ?3, ?4);",
+        )?;
+
+        for (order_idx, ch) in parsed.channels.iter().enumerate() {
+            let key = (ch.group_name.to_lowercase(), ch.name.to_lowercase());
+            let (is_fav, saved_pref) = preserved_state.get(&key).copied().unwrap_or((false, 0));
+            let clamped_pref = if ch.streams.is_empty() {
+                0
+            } else {
+                saved_pref.min(ch.streams.len() - 1)
+            };
+
+            ins_ch.reset()?;
+            ins_ch.bind_int64(1, playlist_id)?;
+            ins_ch.bind_text(2, &ch.group_name)?;
+            ins_ch.bind_text(3, &ch.name)?;
+            ins_ch.bind_opt_text(4, ch.tvg_id.as_deref())?;
+            ins_ch.bind_opt_text(5, ch.tvg_name.as_deref())?;
+            ins_ch.bind_opt_text(6, ch.logo_url.as_deref())?;
+            ins_ch.bind_opt_text(7, ch.catchup_mode.as_deref())?;
+            ins_ch.bind_opt_text(8, ch.catchup_source.as_deref())?;
+            if let Some(days) = ch.catchup_days {
+                ins_ch.bind_int64(9, i64::from(days))?;
+            } else {
+                ins_ch.bind_opt_text(9, None)?;
+            }
+            ins_ch.bind_int64(10, if is_fav { 1 } else { 0 })?;
+            ins_ch.bind_int64(11, clamped_pref as i64)?;
+            ins_ch.bind_int64(12, order_idx as i64)?;
+            ins_ch.step()?;
+
+            let channel_id = c.last_insert_rowid();
+
+            for (s_idx, route) in ch.streams.iter().enumerate() {
+                ins_stream.reset()?;
+                ins_stream.bind_int64(1, channel_id)?;
+                ins_stream.bind_int64(2, s_idx as i64)?;
+                ins_stream.bind_opt_text(3, route.label.as_deref())?;
+                ins_stream.bind_text(4, &route.url)?;
+                ins_stream.bind_opt_text(5, route.user_agent.as_deref())?;
+                ins_stream.bind_opt_text(6, route.referer.as_deref())?;
+                ins_stream.step()?;
+            }
+
+            ins_fts.reset()?;
+            ins_fts.bind_int64(1, channel_id)?;
+            ins_fts.bind_text(2, &ch.name)?;
+            ins_fts.bind_text(3, &ch.group_name)?;
+            ins_fts.bind_text(4, ch.tvg_name.as_deref().unwrap_or(""))?;
+            ins_fts.step()?;
+        }
+
+        let _ = Self::relink_channels_to_epg_in_conn(c)?;
+        let count = parsed.channels.len();
+        tx.commit()?;
+
+        Ok(PlaylistSummary {
+            id: playlist_id,
+            name: name.to_string(),
+            source_kind: source_kind.to_string(),
+            source_url: source_url.map(str::to_string),
+            epg_url: epg_joined,
+            max_connections: max_connections.max(1),
+            channel_count: count,
+            updated_at: now,
+        })
+    }
+
+    /// Streams raw `.xml` or `.xml.gz` XMLTV EPG data directly into SQLite + FTS5,
+    /// pruning expired programmes (`stop_ts < retain_from_ts`) and auto-matching channels across 3 tiers.
+    pub fn import_epg_bytes(
+        &mut self,
+        raw_or_gz: &[u8],
+        retain_from_ts: i64,
+    ) -> Result<EpgImportSummary> {
+        let tx = self.conn.transaction()?;
+        let c = tx.conn();
+
+        if retain_from_ts > 0 {
+            let mut prune_fts = c.prepare(
+                "DELETE FROM epg_programmes_fts
+                 WHERE rowid IN (SELECT id FROM epg_programmes WHERE stop_ts < ?1);",
+            )?;
+            prune_fts.bind_int64(1, retain_from_ts)?;
+            prune_fts.step()?;
+
+            let mut prune_prog =
+                c.prepare("DELETE FROM epg_programmes WHERE stop_ts < ?1;")?;
+            prune_prog.bind_int64(1, retain_from_ts)?;
+            prune_prog.step()?;
+        }
+
+        let mut ins_chan = c.prepare(
+            "INSERT INTO epg_channels (id, icon_url) VALUES (?1, ?2)
+             ON CONFLICT(id) DO UPDATE SET icon_url = COALESCE(excluded.icon_url, epg_channels.icon_url);",
+        )?;
+        let mut ins_alias = c.prepare(
+            "INSERT OR REPLACE INTO epg_aliases (alias_key, tier, epg_channel_id)
+             VALUES (?1, ?2, ?3);",
+        )?;
+        let mut del_existing_fts = c.prepare(
+            "DELETE FROM epg_programmes_fts
+             WHERE rowid IN (SELECT id FROM epg_programmes WHERE epg_channel_id = ?1 AND start_ts = ?2);",
+        )?;
+        let mut ins_prog = c.prepare(
+            "INSERT OR REPLACE INTO epg_programmes (
+                epg_channel_id, start_ts, stop_ts, title, subtitle, description, category
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7);",
+        )?;
+        let mut ins_prog_fts = c.prepare(
+            "INSERT INTO epg_programmes_fts (rowid, title, subtitle, category)
+             VALUES (?1, ?2, ?3, ?4);",
+        )?;
+
+        let mut channels_parsed = 0usize;
+        let mut programmes_imported = 0usize;
+
+        let parse_res = parse_xmltv_streaming(
+            raw_or_gz,
+            |ch_def| {
+                channels_parsed += 1;
+                ins_chan
+                    .reset()
+                    .and_then(|_| ins_chan.bind_text(1, &ch_def.id))
+                    .and_then(|_| ins_chan.bind_opt_text(2, ch_def.icon_url.as_deref()))
+                    .and_then(|_| ins_chan.step())
+                    .map_err(|e| e.to_string())?;
+
+                let id_key = ch_def.id.trim().to_lowercase();
+                if !id_key.is_empty() {
+                    ins_alias
+                        .reset()
+                        .and_then(|_| ins_alias.bind_text(1, &id_key))
+                        .and_then(|_| ins_alias.bind_int64(2, 1))
+                        .and_then(|_| ins_alias.bind_text(3, &ch_def.id))
+                        .and_then(|_| ins_alias.step())
+                        .map_err(|e| e.to_string())?;
+                }
+
+                for disp in &ch_def.display_names {
+                    let (exact, short_opt) = canonicalize_channel_keys(disp);
+                    if !exact.is_empty() {
+                        ins_alias
+                            .reset()
+                            .and_then(|_| ins_alias.bind_text(1, &exact))
+                            .and_then(|_| ins_alias.bind_int64(2, 2))
+                            .and_then(|_| ins_alias.bind_text(3, &ch_def.id))
+                            .and_then(|_| ins_alias.step())
+                            .map_err(|e| e.to_string())?;
+                    }
+                    if let Some(short) = short_opt {
+                        ins_alias
+                            .reset()
+                            .and_then(|_| ins_alias.bind_text(1, &short))
+                            .and_then(|_| ins_alias.bind_int64(2, 3))
+                            .and_then(|_| ins_alias.bind_text(3, &ch_def.id))
+                            .and_then(|_| ins_alias.step())
+                            .map_err(|e| e.to_string())?;
+                    }
+                }
+                Ok(())
+            },
+            |prog| {
+                if retain_from_ts > 0 && prog.stop_ts < retain_from_ts {
+                    return Ok(());
+                }
+                del_existing_fts
+                    .reset()
+                    .and_then(|_| del_existing_fts.bind_text(1, &prog.channel_id))
+                    .and_then(|_| del_existing_fts.bind_int64(2, prog.start_ts))
+                    .and_then(|_| del_existing_fts.step())
+                    .map_err(|e| e.to_string())?;
+
+                ins_prog
+                    .reset()
+                    .and_then(|_| ins_prog.bind_text(1, &prog.channel_id))
+                    .and_then(|_| ins_prog.bind_int64(2, prog.start_ts))
+                    .and_then(|_| ins_prog.bind_int64(3, prog.stop_ts))
+                    .and_then(|_| ins_prog.bind_text(4, &prog.title))
+                    .and_then(|_| ins_prog.bind_opt_text(5, prog.subtitle.as_deref()))
+                    .and_then(|_| ins_prog.bind_opt_text(6, prog.description.as_deref()))
+                    .and_then(|_| ins_prog.bind_opt_text(7, prog.category.as_deref()))
+                    .and_then(|_| ins_prog.step())
+                    .map_err(|e| e.to_string())?;
+
+                let rowid = c.last_insert_rowid();
+                ins_prog_fts
+                    .reset()
+                    .and_then(|_| ins_prog_fts.bind_int64(1, rowid))
+                    .and_then(|_| ins_prog_fts.bind_text(2, &prog.title))
+                    .and_then(|_| {
+                        ins_prog_fts.bind_text(3, prog.subtitle.as_deref().unwrap_or(""))
+                    })
+                    .and_then(|_| {
+                        ins_prog_fts.bind_text(4, prog.category.as_deref().unwrap_or(""))
+                    })
+                    .and_then(|_| ins_prog_fts.step())
+                    .map_err(|e| e.to_string())?;
+
+                programmes_imported += 1;
+                Ok(())
+            },
+        );
+
+        drop(ins_chan);
+        drop(ins_alias);
+        drop(del_existing_fts);
+        drop(ins_prog);
+        drop(ins_prog_fts);
+
+        if let Err(msg) = parse_res {
+            return Err(SqliteError {
+                code: -1,
+                message: msg,
+            });
+        }
+
+        let matched_channels = Self::relink_channels_to_epg_in_conn(c)?;
+        tx.commit()?;
+
+        Ok(EpgImportSummary {
+            channels_parsed,
+            programmes_imported,
+            matched_channels,
+        })
+    }
+
+    fn relink_channels_to_epg_in_conn(c: &Connection) -> Result<usize> {
+        // Load alias maps by tier into memory for fast O(1) resolution across tens of thousands of channels
+        let mut tier1: HashMap<String, String> = HashMap::new();
+        let mut tier2: HashMap<String, String> = HashMap::new();
+        let mut tier3: HashMap<String, String> = HashMap::new();
+
+        {
+            let mut a_stmt =
+                c.prepare("SELECT alias_key, tier, epg_channel_id FROM epg_aliases;")?;
+            while a_stmt.step()? {
+                let key = a_stmt.column_text(0);
+                let tier = a_stmt.column_int64(1);
+                let eid = a_stmt.column_text(2);
+                match tier {
+                    1 => {
+                        tier1.insert(key, eid);
+                    }
+                    2 => {
+                        tier2.insert(key, eid);
+                    }
+                    _ => {
+                        tier3.insert(key, eid);
+                    }
+                }
+            }
+        }
+
+        if tier1.is_empty() && tier2.is_empty() && tier3.is_empty() {
+            return Ok(0);
+        }
+
+        let mut icons: HashMap<String, String> = HashMap::new();
+        {
+            let mut ic_stmt =
+                c.prepare("SELECT id, icon_url FROM epg_channels WHERE icon_url IS NOT NULL;")?;
+            while ic_stmt.step()? {
+                if let Some(url) = ic_stmt.column_opt_text(1) {
+                    icons.insert(ic_stmt.column_text(0), url);
+                }
+            }
+        }
+
+        let mut rows = Vec::new();
+        {
+            let mut ch_stmt =
+                c.prepare("SELECT id, name, tvg_id, tvg_name, logo_url FROM channels;")?;
+            while ch_stmt.step()? {
+                rows.push((
+                    ch_stmt.column_int64(0),
+                    ch_stmt.column_text(1),
+                    ch_stmt.column_opt_text(2),
+                    ch_stmt.column_opt_text(3),
+                    ch_stmt.column_opt_text(4),
+                ));
+            }
+        }
+
+        let mut upd = c.prepare(
+            "UPDATE channels
+             SET matched_epg_id = ?1,
+                 logo_url = COALESCE(logo_url, ?2)
+             WHERE id = ?3;",
+        )?;
+
+        let mut matched_count = 0usize;
+        for (cid, name, tvg_id, tvg_name, existing_logo) in rows {
+            let mut matched: Option<&String> = None;
+
+            if let Some(ref tid) = tvg_id {
+                let k = tid.trim().to_lowercase();
+                if !k.is_empty() {
+                    matched = tier1.get(&k).or_else(|| tier2.get(&k));
+                }
+            }
+
+            if matched.is_none() {
+                if let Some(ref tname) = tvg_name {
+                    let (exact, short) = canonicalize_channel_keys(tname);
+                    if !exact.is_empty() {
+                        matched = tier2.get(&exact).or_else(|| tier1.get(&exact));
+                    }
+                    if matched.is_none() {
+                        if let Some(ref s) = short {
+                            matched = tier3.get(s);
+                        }
+                    }
+                }
+            }
+
+            if matched.is_none() {
+                let (exact, short) = canonicalize_channel_keys(&name);
+                if !exact.is_empty() {
+                    matched = tier2.get(&exact).or_else(|| tier1.get(&exact));
+                }
+                if matched.is_none() {
+                    if let Some(ref s) = short {
+                        matched = tier3.get(s);
+                    }
+                }
+            }
+
+            if let Some(epg_id) = matched {
+                matched_count += 1;
+                let backfill_logo = if existing_logo.is_none() {
+                    icons.get(epg_id).map(String::as_str)
+                } else {
+                    None
+                };
+                upd.reset()?;
+                upd.bind_text(1, epg_id)?;
+                upd.bind_opt_text(2, backfill_logo)?;
+                upd.bind_int64(3, cid)?;
+                upd.step()?;
+            }
+        }
+
+        Ok(matched_count)
+    }
+
+    pub fn list_playlists(&self) -> Result<Vec<PlaylistSummary>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT p.id, p.name, p.source_kind, p.source_url, p.epg_url, p.max_connections, p.updated_at,
+                    (SELECT COUNT(*) FROM channels c WHERE c.playlist_id = p.id AND c.is_hidden = 0)
+             FROM playlists p
+             ORDER BY p.id ASC;",
+        )?;
+        let mut out = Vec::new();
+        while stmt.step()? {
+            out.push(PlaylistSummary {
+                id: stmt.column_int64(0),
+                name: stmt.column_text(1),
+                source_kind: stmt.column_text(2),
+                source_url: stmt.column_opt_text(3),
+                epg_url: stmt.column_opt_text(4),
+                max_connections: stmt.column_int64(5).max(1) as u32,
+                updated_at: stmt.column_int64(6),
+                channel_count: stmt.column_int64(7).max(0) as usize,
+            });
+        }
+        Ok(out)
+    }
+
+    pub fn list_groups(&self, playlist_id: Option<i64>) -> Result<Vec<GroupSummary>> {
+        let sql = if playlist_id.is_some() {
+            "SELECT group_name, COUNT(*) FROM channels
+             WHERE is_hidden = 0 AND playlist_id = ?1
+             GROUP BY group_name
+             ORDER BY MIN(sort_order) ASC;"
+        } else {
+            "SELECT group_name, COUNT(*) FROM channels
+             WHERE is_hidden = 0
+             GROUP BY group_name
+             ORDER BY MIN(sort_order) ASC;"
+        };
+        let mut stmt = self.conn.prepare(sql)?;
+        if let Some(pid) = playlist_id {
+            stmt.bind_int64(1, pid)?;
+        }
+        let mut out = Vec::new();
+        while stmt.step()? {
+            out.push(GroupSummary {
+                name: stmt.column_text(0),
+                channel_count: stmt.column_int64(1).max(0) as usize,
+            });
+        }
+        Ok(out)
+    }
+
+    pub fn list_channels(
+        &self,
+        playlist_id: Option<i64>,
+        group_name: Option<&str>,
+        favorites_only: bool,
+    ) -> Result<Vec<ChannelRecord>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT c.id, c.playlist_id, c.name, c.group_name, c.tvg_id, c.matched_epg_id, c.logo_url,
+                    c.catchup_mode, c.catchup_source, COALESCE(c.catchup_days, 0),
+                    c.is_favorite, c.preferred_stream_idx,
+                    COALESCE(s.url, ''), s.user_agent, s.referer,
+                    (SELECT COUNT(*) FROM channel_streams cs WHERE cs.channel_id = c.id)
+             FROM channels c
+             LEFT JOIN channel_streams s
+               ON s.channel_id = c.id AND s.stream_idx = c.preferred_stream_idx
+             WHERE c.is_hidden = 0
+               AND (?1 IS NULL OR c.playlist_id = ?1)
+               AND (?2 IS NULL OR c.group_name = ?2)
+               AND (?3 = 0 OR c.is_favorite = 1)
+             ORDER BY c.playlist_id ASC, c.sort_order ASC;",
+        )?;
+        if let Some(pid) = playlist_id {
+            stmt.bind_int64(1, pid)?;
+        }
+        stmt.bind_opt_text(2, group_name)?;
+        stmt.bind_int64(3, if favorites_only { 1 } else { 0 })?;
+        Self::collect_channel_rows(&mut stmt)
+    }
+
+    pub fn search_channels(&self, raw_query: &str, limit: usize) -> Result<Vec<ChannelRecord>> {
+        let Some(fts_expr) = build_fts5_prefix_query(raw_query) else {
+            return Ok(Vec::new());
+        };
+        let mut stmt = self.conn.prepare(
+            "SELECT c.id, c.playlist_id, c.name, c.group_name, c.tvg_id, c.matched_epg_id, c.logo_url,
+                    c.catchup_mode, c.catchup_source, COALESCE(c.catchup_days, 0),
+                    c.is_favorite, c.preferred_stream_idx,
+                    COALESCE(s.url, ''), s.user_agent, s.referer,
+                    (SELECT COUNT(*) FROM channel_streams cs WHERE cs.channel_id = c.id)
+             FROM channels_fts f
+             JOIN channels c ON c.id = f.rowid
+             LEFT JOIN channel_streams s
+               ON s.channel_id = c.id AND s.stream_idx = c.preferred_stream_idx
+             WHERE channels_fts MATCH ?1
+               AND c.is_hidden = 0
+             ORDER BY rank, c.sort_order ASC
+             LIMIT ?2;",
+        )?;
+        stmt.bind_text(1, &fts_expr)?;
+        stmt.bind_int64(2, limit.max(1) as i64)?;
+        Self::collect_channel_rows(&mut stmt)
+    }
+
+    /// Batch query returning the active ("Now Playing") and immediate ("Up Next") programme
+    /// for all matched channels in a single pass.
+    pub fn list_now_playing(
+        &self,
+        playlist_id: Option<i64>,
+        now_ts: i64,
+    ) -> Result<Vec<NowPlayingItem>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT c.id, p.title, p.subtitle, p.start_ts, p.stop_ts,
+                    nxt.title, nxt.start_ts
+             FROM channels c
+             JOIN epg_programmes p
+               ON p.epg_channel_id = c.matched_epg_id
+              AND p.start_ts <= ?1
+              AND p.stop_ts > ?1
+             LEFT JOIN epg_programmes nxt
+               ON nxt.epg_channel_id = c.matched_epg_id
+              AND nxt.start_ts = (
+                  SELECT MIN(p2.start_ts)
+                  FROM epg_programmes p2
+                  WHERE p2.epg_channel_id = c.matched_epg_id
+                    AND p2.start_ts >= p.stop_ts
+              )
+             WHERE c.is_hidden = 0
+               AND (?2 IS NULL OR c.playlist_id = ?2)
+             ORDER BY c.sort_order ASC;",
+        )?;
+        stmt.bind_int64(1, now_ts)?;
+        if let Some(pid) = playlist_id {
+            stmt.bind_int64(2, pid)?;
+        }
+
+        let mut items = Vec::new();
+        while stmt.step()? {
+            items.push(NowPlayingItem {
+                channel_id: stmt.column_int64(0),
+                title: stmt.column_text(1),
+                subtitle: stmt.column_opt_text(2),
+                start_ts: stmt.column_int64(3),
+                stop_ts: stmt.column_int64(4),
+                next_title: stmt.column_opt_text(5),
+                next_start_ts: if stmt.column_opt_text(5).is_some() {
+                    Some(stmt.column_int64(6))
+                } else {
+                    None
+                },
+            });
+        }
+        Ok(items)
+    }
+
+    /// Lists EPG programmes for `channel_id` overlapping `[from_ts, to_ts]`,
+    /// automatically resolving `catchup_url` for archived past/in-progress programmes.
+    pub fn list_channel_programmes(
+        &self,
+        channel_id: i64,
+        from_ts: i64,
+        to_ts: i64,
+        now_ts: i64,
+    ) -> Result<Vec<ChannelProgrammeRecord>> {
+        let mut ch_stmt = self.conn.prepare(
+            "SELECT c.matched_epg_id, c.catchup_mode, c.catchup_source, COALESCE(c.catchup_days, 7),
+                    COALESCE(s.url, '')
+             FROM channels c
+             LEFT JOIN channel_streams s
+               ON s.channel_id = c.id AND s.stream_idx = c.preferred_stream_idx
+             WHERE c.id = ?1;",
+        )?;
+        ch_stmt.bind_int64(1, channel_id)?;
+        if !ch_stmt.step()? {
+            return Ok(Vec::new());
+        }
+        let Some(epg_id) = ch_stmt.column_opt_text(0) else {
+            return Ok(Vec::new());
+        };
+        let catchup_mode = ch_stmt.column_opt_text(1);
+        let catchup_source = ch_stmt.column_opt_text(2);
+        let catchup_days = ch_stmt.column_int64(3).max(1);
+        let live_url = ch_stmt.column_text(4);
+        drop(ch_stmt);
+
+        let min_archive_ts = now_ts - catchup_days * 86_400;
+
+        let mut stmt = self.conn.prepare(
+            "SELECT id, start_ts, stop_ts, title, subtitle, description, category
+             FROM epg_programmes
+             WHERE epg_channel_id = ?1
+               AND stop_ts > ?2
+               AND start_ts < ?3
+             ORDER BY start_ts ASC;",
+        )?;
+        stmt.bind_text(1, &epg_id)?;
+        stmt.bind_int64(2, from_ts)?;
+        stmt.bind_int64(3, to_ts)?;
+
+        let mut list = Vec::new();
+        while stmt.step()? {
+            let start_ts = stmt.column_int64(1);
+            let stop_ts = stmt.column_int64(2);
+            let is_live = start_ts <= now_ts && now_ts < stop_ts;
+
+            // Catch-up is available for past programmes (or start-over of current live programme)
+            // within the channel's archive retention window.
+            let catchup_url = if start_ts < now_ts && stop_ts >= min_archive_ts {
+                let effective_stop = stop_ts.min(now_ts);
+                build_catchup_url(
+                    &live_url,
+                    catchup_mode.as_deref(),
+                    catchup_source.as_deref(),
+                    start_ts,
+                    effective_stop.max(start_ts + 60),
+                    now_ts,
+                )
+            } else {
+                None
+            };
+
+            list.push(ChannelProgrammeRecord {
+                id: stmt.column_int64(0),
+                start_ts,
+                stop_ts,
+                title: stmt.column_text(3),
+                subtitle: stmt.column_opt_text(4),
+                description: stmt.column_opt_text(5),
+                category: stmt.column_opt_text(6),
+                is_live,
+                catchup_url,
+            });
+        }
+        Ok(list)
+    }
+
+    /// Global FTS5 search across all EPG programmes mapped to playable channels
+    /// (powers "What's On" live match / show discovery).
+    pub fn search_programmes(
+        &self,
+        raw_query: &str,
+        now_ts: i64,
+        limit: usize,
+    ) -> Result<Vec<ProgrammeSearchHit>> {
+        let Some(fts_expr) = build_fts5_prefix_query(raw_query) else {
+            return Ok(Vec::new());
+        };
+        let mut stmt = self.conn.prepare(
+            "SELECT p.id, c.id, c.name, c.group_name,
+                    p.start_ts, p.stop_ts, p.title, p.subtitle, p.category,
+                    c.catchup_mode, c.catchup_source, COALESCE(c.catchup_days, 7),
+                    COALESCE(s.url, '')
+             FROM epg_programmes_fts f
+             JOIN epg_programmes p ON p.id = f.rowid
+             JOIN channels c ON c.matched_epg_id = p.epg_channel_id AND c.is_hidden = 0
+             LEFT JOIN channel_streams s
+               ON s.channel_id = c.id AND s.stream_idx = c.preferred_stream_idx
+             WHERE epg_programmes_fts MATCH ?1
+             ORDER BY
+               CASE WHEN p.start_ts <= ?2 AND p.stop_ts > ?2 THEN 0
+                    WHEN p.start_ts > ?2 THEN 1
+                    ELSE 2 END ASC,
+               ABS(p.start_ts - ?2) ASC
+             LIMIT ?3;",
+        )?;
+        stmt.bind_text(1, &fts_expr)?;
+        stmt.bind_int64(2, now_ts)?;
+        stmt.bind_int64(3, limit.max(1) as i64)?;
+
+        let mut hits = Vec::new();
+        while stmt.step()? {
+            let start_ts = stmt.column_int64(4);
+            let stop_ts = stmt.column_int64(5);
+            let is_live = start_ts <= now_ts && now_ts < stop_ts;
+            let catchup_mode = stmt.column_opt_text(9);
+            let catchup_source = stmt.column_opt_text(10);
+            let catchup_days = stmt.column_int64(11).max(1);
+            let live_url = stmt.column_text(12);
+
+            let min_archive_ts = now_ts - catchup_days * 86_400;
+            let catchup_url = if start_ts < now_ts && stop_ts >= min_archive_ts {
+                build_catchup_url(
+                    &live_url,
+                    catchup_mode.as_deref(),
+                    catchup_source.as_deref(),
+                    start_ts,
+                    stop_ts.min(now_ts).max(start_ts + 60),
+                    now_ts,
+                )
+            } else {
+                None
+            };
+
+            hits.push(ProgrammeSearchHit {
+                programme_id: stmt.column_int64(0),
+                channel_id: stmt.column_int64(1),
+                channel_name: stmt.column_text(2),
+                group_name: stmt.column_text(3),
+                start_ts,
+                stop_ts,
+                title: stmt.column_text(6),
+                subtitle: stmt.column_opt_text(7),
+                category: stmt.column_opt_text(8),
+                is_live,
+                catchup_url,
+            });
+        }
+        Ok(hits)
+    }
+
+    pub fn resolve_channel_catchup_url(
+        &self,
+        channel_id: i64,
+        start_ts: i64,
+        stop_ts: i64,
+        now_ts: i64,
+    ) -> Result<Option<String>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT c.catchup_mode, c.catchup_source, COALESCE(s.url, '')
+             FROM channels c
+             LEFT JOIN channel_streams s
+               ON s.channel_id = c.id AND s.stream_idx = c.preferred_stream_idx
+             WHERE c.id = ?1;",
+        )?;
+        stmt.bind_int64(1, channel_id)?;
+        if !stmt.step()? {
+            return Ok(None);
+        }
+        let mode = stmt.column_opt_text(0);
+        let src = stmt.column_opt_text(1);
+        let live_url = stmt.column_text(2);
+        Ok(build_catchup_url(
+            &live_url,
+            mode.as_deref(),
+            src.as_deref(),
+            start_ts,
+            stop_ts,
+            now_ts,
+        ))
+    }
+
+    pub fn get_channel_streams(&self, channel_id: i64) -> Result<Vec<StreamRoute>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT url, label, user_agent, referer
+             FROM channel_streams
+             WHERE channel_id = ?1
+             ORDER BY stream_idx ASC;",
+        )?;
+        stmt.bind_int64(1, channel_id)?;
+        let mut routes = Vec::new();
+        while stmt.step()? {
+            routes.push(StreamRoute {
+                url: stmt.column_text(0),
+                label: stmt.column_opt_text(1),
+                user_agent: stmt.column_opt_text(2),
+                referer: stmt.column_opt_text(3),
+            });
+        }
+        Ok(routes)
+    }
+
+    pub fn set_favorite(&self, channel_id: i64, is_favorite: bool) -> Result<()> {
+        let mut stmt = self
+            .conn
+            .prepare("UPDATE channels SET is_favorite = ?1 WHERE id = ?2;")?;
+        stmt.bind_int64(1, if is_favorite { 1 } else { 0 })?;
+        stmt.bind_int64(2, channel_id)?;
+        stmt.step()?;
+        Ok(())
+    }
+
+    pub fn set_preferred_stream(&self, channel_id: i64, stream_idx: usize) -> Result<()> {
+        let mut stmt = self.conn.prepare(
+            "UPDATE channels
+             SET preferred_stream_idx = ?1
+             WHERE id = ?2
+               AND EXISTS (
+                   SELECT 1 FROM channel_streams cs
+                   WHERE cs.channel_id = ?2 AND cs.stream_idx = ?1
+               );",
+        )?;
+        stmt.bind_int64(1, stream_idx as i64)?;
+        stmt.bind_int64(2, channel_id)?;
+        stmt.step()?;
+        Ok(())
+    }
+
+    pub fn delete_playlist(&mut self, playlist_id: i64) -> Result<()> {
+        let tx = self.conn.transaction()?;
+        let c = tx.conn();
+        {
+            let mut del_fts = c.prepare(
+                "DELETE FROM channels_fts WHERE rowid IN (SELECT id FROM channels WHERE playlist_id = ?1);",
+            )?;
+            del_fts.bind_int64(1, playlist_id)?;
+            del_fts.step()?;
+        }
+        {
+            let mut del_pl = c.prepare("DELETE FROM playlists WHERE id = ?1;")?;
+            del_pl.bind_int64(1, playlist_id)?;
+            del_pl.step()?;
+        }
+        tx.commit()
+    }
+
+    fn collect_channel_rows(stmt: &mut crate::sqlite::Statement<'_>) -> Result<Vec<ChannelRecord>> {
+        let mut out = Vec::new();
+        while stmt.step()? {
+            let cmode = stmt.column_opt_text(7);
+            let csrc = stmt.column_opt_text(8);
+            let cdays = stmt.column_int64(9).max(0) as u32;
+            let has_catchup = cmode
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("none"))
+                .is_some()
+                || csrc.as_deref().map_or(false, |s| !s.trim().is_empty());
+
+            out.push(ChannelRecord {
+                id: stmt.column_int64(0),
+                playlist_id: stmt.column_int64(1),
+                name: stmt.column_text(2),
+                group_name: stmt.column_text(3),
+                tvg_id: stmt.column_opt_text(4),
+                matched_epg_id: stmt.column_opt_text(5),
+                logo_url: stmt.column_opt_text(6),
+                has_catchup,
+                catchup_days: if has_catchup && cdays == 0 { 7 } else { cdays },
+                is_favorite: stmt.column_int64(10) != 0,
+                preferred_stream_idx: stmt.column_int64(11).max(0) as usize,
+                active_url: stmt.column_text(12),
+                active_user_agent: stmt.column_opt_text(13),
+                active_referer: stmt.column_opt_text(14),
+                stream_count: stmt.column_int64(15).max(0) as usize,
+            });
+        }
+        Ok(out)
+    }
+}
+
+fn build_fts5_prefix_query(raw: &str) -> Option<String> {
+    let mut parts = Vec::new();
+    let mut current = String::new();
+    for ch in raw.chars() {
+        if ch.is_alphanumeric() {
+            current.push(ch);
+        } else if !current.is_empty() {
+            parts.push(std::mem::take(&mut current));
+        }
+    }
+    if !current.is_empty() {
+        parts.push(current);
+    }
+    if parts.is_empty() {
+        return None;
+    }
+    let expr = parts
+        .into_iter()
+        .map(|tok| format!("\"{}\"*", tok))
+        .collect::<Vec<_>>()
+        .join(" AND ");
+    Some(expr)
+}
+
+fn unix_now() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}

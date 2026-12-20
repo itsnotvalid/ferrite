@@ -1,0 +1,81 @@
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Copyright (c) 2026 James Ng
+
+#[cfg(target_os = "linux")]
+pub mod curl_net;
+#[cfg(target_os = "linux")]
+pub mod dl;
+#[cfg(target_os = "linux")]
+pub mod gst_media;
+#[cfg(target_os = "linux")]
+pub mod gtk_ui;
+
+fn main() {
+    let _ = (
+        std::any::type_name::<ferrite_core::CatalogStore>(),
+        std::any::type_name::<ferrite_media::TsMediaSession>(),
+    );
+
+    #[cfg(target_os = "linux")]
+    {
+        if std::env::args().any(|a| a == "--check-runtime") {
+            let curl_v = curl_net::CurlApi::get()
+                .map(|c| c.version_string())
+                .unwrap_or_else(|e| format!("ERR: {}", e));
+            let gst_status = match gst_media::GstApi::get() {
+                Ok(gst) => {
+                    let (h264_dec, h264_hw) =
+                        gst.select_best_video_decoder(ferrite_media::VideoCodec::H264);
+                    let (hevc_dec, hevc_hw) =
+                        gst.select_best_video_decoder(ferrite_media::VideoCodec::Hevc);
+                    format!(
+                        "OK (H.264={} [hw={}], HEVC={} [hw={}])",
+                        h264_dec, h264_hw, hevc_dec, hevc_hw
+                    )
+                }
+                Err(e) => format!("ERR: {}", e),
+            };
+            let gtk_status = match gtk_ui::GtkApi::get() {
+                Ok(_) => "OK (GTK 4 symbols bound)",
+                Err(e) => &Box::leak(format!("ERR: {}", e).into_boxed_str()),
+            };
+            println!("Ferrite Linux Runtime Check:");
+            println!("  libcurl   : {}", curl_v);
+            println!("  GStreamer : {}", gst_status);
+            println!("  GTK 4     : {}", gtk_status);
+            return;
+        }
+
+        if let Err(err) = gtk_ui::run_linux_desktop_app() {
+            eprintln!("Ferrite Linux error: {}", err);
+            std::process::exit(1);
+        }
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    {
+        println!("ferrite-linux targets Linux desktops (GTK 4 + GStreamer VA-API).");
+    }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolves_live_gtk4_gstreamer_and_libcurl_shared_libraries_and_frames_adts() {
+        let curl = curl_net::CurlApi::get().expect("load libcurl.so.4");
+        assert!(curl.version_string().to_lowercase().contains("libcurl"));
+
+        let gst = gst_media::GstApi::get().expect("load libgstreamer-1.0.so.0 + libgstapp-1.0.so.0");
+        let (dec_name, _) = gst.select_best_video_decoder(ferrite_media::VideoCodec::H264);
+        assert!(!dec_name.is_empty());
+
+        let _gtk = gtk_ui::GtkApi::get().expect("load libgtk-4.so.1 and resolve all GTK4 widgets");
+
+        let adts = gst_media::wrap_raw_aac_in_adts(&[0x11, 0x90], &[0xDE, 0xAD, 0xBE, 0xEF]);
+        assert_eq!(adts.len(), 11);
+        assert_eq!(adts[0], 0xFF);
+        assert_eq!(adts[1] & 0xF0, 0xF0);
+    }
+}

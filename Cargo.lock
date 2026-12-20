@@ -3,17 +3,33 @@
 version = 4
 
 [[package]]
-name = "tvmate-core"
+name = "ferrite-core"
 version = "0.1.0"
 
 [[package]]
-name = "tvmate-ffi"
+name = "ferrite-ffi"
 version = "0.1.0"
 dependencies = [
- "tvmate-core",
- "tvmate-media",
+ "ferrite-core",
+ "ferrite-media",
 ]
 
 [[package]]
-name = "tvmate-media"
+name = "ferrite-linux"
 version = "0.1.0"
+dependencies = [
+ "ferrite-core",
+ "ferrite-media",
+]
+
+[[package]]
+name = "ferrite-media"
+version = "0.1.0"
+
+[[package]]
+name = "ferrite-windows"
+version = "0.1.0"
+dependencies = [
+ "ferrite-core",
+ "ferrite-media",
+]
