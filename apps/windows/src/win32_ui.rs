@@ -173,6 +173,7 @@ extern "system" {
     fn FillRect(h_dc: HDC, lprc: *const RECT, hbr: HBRUSH) -> i32;
     fn DrawTextW(h_dc: HDC, lpch_text: *const u16, cch_text: i32, lprc: *mut RECT, format: UINT) -> i32;
     fn LoadCursorW(h_instance: HINSTANCE, lp_cursor_name: *const u16) -> HCURSOR;
+    fn LoadIconW(h_instance: HINSTANCE, lp_icon_name: *const u16) -> HICON;
     fn SetTimer(h_wnd: HWND, n_id_event: usize, u_elapse: UINT, lp_timer_func: *const c_void) -> usize;
     fn GetKeyState(n_virt_key: i32) -> i16;
     fn OpenClipboard(h_wnd_new_owner: HWND) -> BOOL;
@@ -319,6 +320,7 @@ pub fn run_windows_app() -> Result<(), String> {
         let class_name = wide_nul("FerriteWin32MainWindow");
         let window_title = wide_nul("Ferrite — IPTV Player");
 
+        let app_icon = LoadIconW(h_inst, 1 as *const u16);
         let wc = WNDCLASSEXW {
             cb_size: std::mem::size_of::<WNDCLASSEXW>() as UINT,
             style: 0x0003,
@@ -326,12 +328,12 @@ pub fn run_windows_app() -> Result<(), String> {
             cb_cls_extra: 0,
             cb_wnd_extra: 0,
             h_instance: h_inst,
-            h_icon: ptr::null_mut(),
+            h_icon: app_icon,
             h_cursor: LoadCursorW(ptr::null_mut(), IDC_ARROW),
             hbr_background: ptr::null_mut(),
             lpsz_menu_name: ptr::null(),
             lpsz_class_name: class_name.as_ptr(),
-            h_icon_sm: ptr::null_mut(),
+            h_icon_sm: app_icon,
         };
         RegisterClassExW(&wc);
 

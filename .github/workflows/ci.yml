@@ -1,25 +1,32 @@
 # SPDX-License-Identifier: LicenseRef-MITNC-1.0
 # Copyright (c) 2026 James Ng
 
-name: CI
+name: Build & Package All Platforms
 
 on:
   push:
-    branches: [main]
+    branches: [main, "feat/**"]
     tags: ["v*"]
   pull_request:
   workflow_dispatch:
-    inputs:
-      build_all_os:
-        description: "Build release artifacts for Apple (macOS/iOS/tvOS), Android/TV, Windows, and Linux"
-        required: false
-        default: true
-        type: boolean
+
+permissions:
+  contents: write
 
 jobs:
-  linux-core-and-desktop:
-    name: Rust Core, C/JNI ABI & Linux Desktop (1x Runner)
-    runs-on: ubuntu-latest
+  linux-packages:
+    name: Linux (${{ matrix.arch_label }} — .deb, .rpm, .AppImage, .tar.gz)
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch_label: x86_64
+            appimage_arch: x86_64
+            runner: ubuntu-24.04
+          - arch_label: arm64
+            appimage_arch: aarch64
+            runner: ubuntu-24.04-arm
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -27,12 +34,17 @@ jobs:
         with:
           distribution: temurin
           java-version: "21"
-      - name: Install system libraries
+      - name: Install packaging & runtime verification libraries
         run: |
           sudo apt-get update -qq
           sudo apt-get install -y -qq \
-            clang libsqlite3-dev zlib1g-dev \
+            clang rpm file \
+            libsqlite3-dev zlib1g-dev \
             libgtk-4-1 libgstreamer1.0-0 libgstreamer-plugins-base1.0-0 libcurl4
+          sudo curl -fsSL \
+            "https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-${{ matrix.appimage_arch }}.AppImage" \
+            -o /usr/local/bin/appimagetool
+          sudo chmod +x /usr/local/bin/appimagetool
       - name: Run Rust workspace unit tests
         run: cargo test --workspace
       - name: Verify C-ABI (`ferrite.h`) and Android JVM JNI (`NativeBridge`)
@@ -49,21 +61,73 @@ jobs:
           mkdir -p target/jni-test
           javac -d target/jni-test crates/ferrite-ffi/tests/NativeBridge.java
           java -ea -Djava.library.path="$PWD/target/release" -cp target/jni-test io.ngjames.ferrite.NativeBridge
-      - name: Build Ferrite Linux Desktop Client
-        run: ./scripts/build-linux.sh
-      - name: Upload Linux Desktop Artifact
-        if: github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/v')
+      - name: Package Linux (.deb, .rpm, .AppImage, .tar.gz)
+        run: |
+          chmod +x ./scripts/build-linux.sh
+          ./scripts/build-linux.sh --package
+          ls -lh dist/
+      - name: Upload Linux ${{ matrix.arch_label }} Packages
         uses: actions/upload-artifact@v4
         with:
-          name: Ferrite-Linux-x86_64
-          path: build/linux/
+          name: Ferrite-Linux-${{ matrix.arch_label }}
+          path: dist/*
 
-  android-apk:
-    name: Android & Android TV APK (1x Linux Runner)
-    if: >-
-      !github.event.repository.private ||
-      github.event_name == 'workflow_dispatch' ||
-      startsWith(github.ref, 'refs/tags/v')
+  windows-packages:
+    name: Windows (x86_64 & ARM64 — Setup.exe & Portable .zip)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc,aarch64-pc-windows-msvc
+      - name: Ensure MSVC ARM64 libs & Inno Setup 6
+        shell: pwsh
+        run: |
+          $arm64Libs = Get-ChildItem "${env:ProgramFiles}\Microsoft Visual Studio\2022\*\VC\Tools\MSVC\*\lib\arm64\msvcrt.lib" -ErrorAction SilentlyContinue
+          if (-not $arm64Libs) {
+            Write-Host "Installing Visual Studio ARM64 C++ build tools..."
+            $vsInstaller = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vs_installer.exe"
+            $vsPath = (& "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -property installationPath)
+            Start-Process -FilePath $vsInstaller -ArgumentList "modify --installPath `"$vsPath`" --add Microsoft.VisualStudio.Component.VC.Tools.ARM64 --quiet --norestart" -Wait
+          }
+          if (-not (Test-Path "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe")) {
+            choco install innosetup --no-progress -y
+          }
+      - name: Build Windows x86_64 & ARM64 Installers and Portable ZIPs
+        shell: pwsh
+        run: |
+          ./scripts/build-windows.ps1 -AllArch
+          Get-ChildItem dist\
+      - name: Upload Windows (x86_64 & ARM64) Packages
+        uses: actions/upload-artifact@v4
+        with:
+          name: Ferrite-Windows-x86_64-and-arm64
+          path: dist/*
+
+  apple-packages:
+    name: Apple (macOS arm64/x86_64/Universal DMG + iOS & tvOS IPA)
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin,aarch64-apple-ios,aarch64-apple-ios-sim,x86_64-apple-ios
+      - uses: dtolnay/rust-toolchain@nightly
+        with:
+          components: rust-src
+      - name: Build macOS (arm64, x86_64, Universal) DMGs, XCFramework & iOS/tvOS IPAs
+        run: |
+          chmod +x ./scripts/build-apple.sh
+          ./scripts/build-apple.sh --xcframework --ipa --all-macos-dmgs
+          ls -lh dist/
+      - name: Upload Apple Packages (macOS DMGs, iOS IPA, tvOS IPA, XCFramework)
+        uses: actions/upload-artifact@v4
+        with:
+          name: Ferrite-Apple-macOS-iOS-tvOS
+          path: dist/*
+
+  android-packages:
+    name: Android & Android TV (arm64-v8a, armeabi-v7a, x86_64 & Universal APKs)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -77,69 +141,37 @@ jobs:
       - uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: "8.10.2"
-      - name: Fetch SQLite FTS5 Amalgamation & Cross-Compile Android JNI + APK
+      - name: Build Rust NDK JNI & Android/TV Split + Universal Release APKs
         run: |
           curl -fsSL https://www.sqlite.org/2024/sqlite-amalgamation-3460100.zip -o /tmp/sqlite.zip
           unzip -q /tmp/sqlite.zip -d /tmp/sqlite
           export SQLITE_AMALGAMATION_DIR="/tmp/sqlite/sqlite-amalgamation-3460100"
-          export ANDROID_NDK_HOME="${ANDROID_NDK_LATEST_HOME:-$ANDROID_HOME/ndk-bundle}"
+          if [[ -n "${ANDROID_NDK_LATEST_HOME:-}" && -d "${ANDROID_NDK_LATEST_HOME}" ]]; then
+            export ANDROID_NDK_HOME="$ANDROID_NDK_LATEST_HOME"
+          else
+            export ANDROID_NDK_HOME="$(ls -d "$ANDROID_HOME"/ndk/* | sort -V | tail -n 1)"
+          fi
+          chmod +x ./scripts/build-android.sh
           ./scripts/build-android.sh
-      - name: Upload Android & Android TV APK
-        if: github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/v')
+          ls -lh dist/
+      - name: Upload Android & Android TV APKs
         uses: actions/upload-artifact@v4
         with:
-          name: Ferrite-Android-Universal-APK
-          path: apps/android/app/build/outputs/apk/debug/*.apk
+          name: Ferrite-Android-and-TV-APKs
+          path: dist/*
 
-  windows-app:
-    name: Windows Native Rust Client (Win32 + D3D11/MF)
-    # Guarded while repository is Private (2x GitHub Pro multiplier); unlimited free once Public.
-    if: >-
-      !github.event.repository.private ||
-      (github.event_name == 'workflow_dispatch' && inputs.build_all_os) ||
-      startsWith(github.ref, 'refs/tags/v')
-    runs-on: windows-latest
+  github-release:
+    name: Publish GitHub Release Assets
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [linux-packages, windows-packages, apple-packages, android-packages]
+    runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - name: Build Ferrite.exe (Zero External Dependencies)
-        shell: pwsh
-        run: ./scripts/build-windows.ps1
-      - name: Upload Windows x86_64 Artifact
-        if: github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/v')
-        uses: actions/upload-artifact@v4
+      - uses: actions/download-artifact@v4
         with:
-          name: Ferrite-Windows-x86_64
-          path: build/windows-x86_64-pc-windows-msvc/Ferrite.exe
-
-  apple-apps:
-    name: Apple SwiftUI Apps (macOS, iOS, iPadOS & tvOS)
-    # Guarded while repository is Private (10x GitHub Pro multiplier); unlimited free once Public.
-    if: >-
-      !github.event.repository.private ||
-      (github.event_name == 'workflow_dispatch' && inputs.build_all_os) ||
-      startsWith(github.ref, 'refs/tags/v')
-    runs-on: macos-15
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+          path: release-assets
+          merge-multiple: true
+      - name: Create GitHub Release with All Platform Binaries
+        uses: softprops/action-gh-release@v2
         with:
-          targets: aarch64-apple-darwin,x86_64-apple-darwin,aarch64-apple-ios,aarch64-apple-ios-sim,x86_64-apple-ios
-      - name: Build FerriteFFI.xcframework & Universal macOS Ferrite.dmg
-        run: |
-          ./scripts/build-apple.sh --xcframework --universal --dmg
-      - name: Verify iOS/iPadOS Xcode Build
-        run: |
-          brew install xcodegen
-          cd apps/apple
-          xcodegen generate
-          xcodebuild -project Ferrite.xcodeproj -scheme Ferrite-iOS -sdk iphonesimulator -configuration Release CODE_SIGNING_ALLOWED=NO build
-      - name: Upload Ferrite macOS & XCFramework Artifacts
-        if: github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/v')
-        uses: actions/upload-artifact@v4
-        with:
-          name: Ferrite-Apple
-          path: |
-            build/Ferrite.dmg
-            build/Ferrite.app
-            build/FerriteFFI.xcframework
+          files: release-assets/*
+          generate_release_notes: true

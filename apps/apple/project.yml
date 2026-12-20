@@ -2,7 +2,8 @@
 # Copyright (c) 2026 James Ng
 #
 # Multi-platform XcodeGen specification for Ferrite across macOS 14+, iOS/iPadOS 17+, and Apple TV (tvOS 17+).
-# Run `./scripts/build-apple.sh --xcframework` from the repository root first, then `xcodegen generate` in `apps/apple`.
+# Compiles Sources/Ferrite + Sources/FerriteAppMain directly against build/FerriteFFI.xcframework
+# (avoiding Xcode's restriction on SwiftPM targets that declare unsafeFlags).
 
 name: Ferrite
 options:
@@ -12,15 +13,21 @@ options:
     iOS: "17.0"
     tvOS: "17.0"
 
-packages:
-  FerriteLocal:
-    path: .
+settings:
+  base:
+    HEADER_SEARCH_PATHS:
+      - $(inherited)
+      - $(PROJECT_DIR)/../../crates/ferrite-ffi/include
+    SWIFT_INCLUDE_PATHS:
+      - $(inherited)
+      - $(PROJECT_DIR)/../../crates/ferrite-ffi/include
 
 targets:
   Ferrite-macOS:
     type: application
     platform: macOS
     sources:
+      - path: Sources/Ferrite
       - path: Sources/FerriteAppMain
     info:
       path: Info.plist
@@ -28,13 +35,12 @@ targets:
       base:
         PRODUCT_NAME: Ferrite
         PRODUCT_BUNDLE_IDENTIFIER: io.ngjames.ferrite
+        SWIFT_VERSION: "5.10"
         OTHER_LDFLAGS:
           - $(inherited)
           - -lsqlite3
           - -lz
     dependencies:
-      - package: FerriteLocal
-        product: FerriteKit
       - framework: ../../build/FerriteFFI.xcframework
         embed: false
 
@@ -42,6 +48,7 @@ targets:
     type: application
     platform: iOS
     sources:
+      - path: Sources/Ferrite
       - path: Sources/FerriteAppMain
     info:
       path: Info.plist
@@ -60,14 +67,13 @@ targets:
       base:
         PRODUCT_NAME: Ferrite
         PRODUCT_BUNDLE_IDENTIFIER: io.ngjames.ferrite
+        SWIFT_VERSION: "5.10"
         TARGETED_DEVICE_FAMILY: "1,2"
         OTHER_LDFLAGS:
           - $(inherited)
           - -lsqlite3
           - -lz
     dependencies:
-      - package: FerriteLocal
-        product: FerriteKit
       - framework: ../../build/FerriteFFI.xcframework
         embed: false
 
@@ -75,6 +81,7 @@ targets:
     type: application
     platform: tvOS
     sources:
+      - path: Sources/Ferrite
       - path: Sources/FerriteAppMain
     info:
       path: Info.plist
@@ -84,13 +91,12 @@ targets:
       base:
         PRODUCT_NAME: Ferrite
         PRODUCT_BUNDLE_IDENTIFIER: io.ngjames.ferrite
+        SWIFT_VERSION: "5.10"
         TARGETED_DEVICE_FAMILY: "3"
         OTHER_LDFLAGS:
           - $(inherited)
           - -lsqlite3
           - -lz
     dependencies:
-      - package: FerriteLocal
-        product: FerriteKit
       - framework: ../../build/FerriteFFI.xcframework
         embed: false

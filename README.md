@@ -46,20 +46,15 @@
 cargo test --workspace
 ```
 
-### 2. Apple Platforms — macOS 14+, iOS/iPadOS 17+ & Apple TV (`tvOS 17+`)
+### 2. Apple Platforms — macOS (`arm64`, `x86_64`, `Universal`), iOS/iPadOS & Apple TV (`tvOS`)
 
 ```bash
-# Fast native-arch macOS app -> build/Ferrite.app
-./scripts/build-apple.sh
-
-# Universal macOS (Apple Silicon + Intel) DMG + multi-platform FerriteFFI.xcframework (macOS + iOS + tvOS)
-./scripts/build-apple.sh --xcframework --universal --dmg
-
-# Generate multi-target Xcode project (Ferrite-macOS, Ferrite-iOS, Ferrite-tvOS) via XcodeGen
-cd apps/apple && xcodegen generate
+# Build dedicated arm64, x86_64, and universal macOS .dmg installers (with AppIcon.icns & /Applications drop link),
+# multi-platform FerriteFFI.xcframework, and sideloadable iOS + tvOS .ipa packages -> dist/
+./scripts/build-apple.sh --xcframework --ipa --all-macos-dmgs
 ```
 
-### 3. Android & Android TV
+### 3. Android & Android TV (`arm64-v8a`, `armeabi-v7a`, `x86_64` & `Universal` APKs)
 
 ```bash
 export ANDROID_NDK_HOME=/path/to/android-ndk-r26d
@@ -67,17 +62,16 @@ export SQLITE_AMALGAMATION_DIR=/path/to/sqlite-amalgamation
 ./scripts/build-android.sh
 ```
 
-### 4. Windows 10 / 11 (`x86_64` & `ARM64`)
+### 4. Windows 10 / 11 (`x86_64` & `ARM64` `Setup.exe` Installers + Portable `.zip`)
 
 ```powershell
-pwsh ./scripts/build-windows.ps1
+pwsh ./scripts/build-windows.ps1 -AllArch
 ```
 
-### 5. Linux Desktop (`Wayland` & `X11`)
+### 5. Linux Desktop (`x86_64` & `ARM64` `.deb`, `.rpm`, `.AppImage` & `.tar.gz`)
 
 ```bash
-./scripts/build-linux.sh
-./build/linux/ferrite
+./scripts/build-linux.sh --package
 ```
 
 ---

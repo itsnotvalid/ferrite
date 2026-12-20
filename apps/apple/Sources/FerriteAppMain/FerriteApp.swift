@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: LicenseRef-MITNC-1.0
 // Copyright (c) 2026 James Ng
 
+#if canImport(Ferrite)
 import Ferrite
+#endif
 import SwiftUI
 
 @main

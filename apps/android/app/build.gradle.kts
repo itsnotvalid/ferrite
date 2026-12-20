@@ -16,9 +16,15 @@ android {
         targetSdk = 35
         versionCode = 2
         versionName = "0.2.0"
+    }
 
-        ndk {
-            abiFilters += listOf("arm64-v8a", "armeabi-v7a", "x86_64")
+    // Produce standard per-ABI APKs (arm64-v8a, armeabi-v7a, x86_64) AND a Universal APK
+    splits {
+        abi {
+            isEnable = true
+            reset()
+            include("arm64-v8a", "armeabi-v7a", "x86_64")
+            isUniversalApk = true
         }
     }
 
@@ -26,6 +32,8 @@ android {
         release {
             isMinifyEnabled = true
             isShrinkResources = true
+            // Sign with debug key when no custom release keystore is injected so CI release APKs install directly
+            signingConfig = signingConfigs.getByName("debug")
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"
@@ -45,10 +53,14 @@ android {
 
 dependencies {
     implementation("androidx.core:core-ktx:1.15.0")
+    implementation("androidx.activity:activity-ktx:1.9.3")
     implementation("androidx.appcompat:appcompat:1.7.0")
+    implementation("androidx.annotation:annotation:1.9.1")
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.9.0")
 
     // Automatic fallback engine for Widevine DRM, AES-128/fMP4 HLS, MP4 VOD, and catch-up seeking
+    implementation("androidx.media3:media3-common:1.5.0")
+    implementation("androidx.media3:media3-datasource:1.5.0")
     implementation("androidx.media3:media3-exoplayer:1.5.0")
     implementation("androidx.media3:media3-exoplayer-hls:1.5.0")
 }

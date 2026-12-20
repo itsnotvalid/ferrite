@@ -25,6 +25,7 @@ import io.ngjames.ferrite.StreamRoute
  * 2. Automatic circuit-breaker fallback: `androidx.media3.exoplayer.ExoPlayer` for DRM, AES-128/fMP4 HLS, MP4 VOD,
  *    or unsupported hardware profiles, plus automatic multi-line route failover.
  */
+@androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
 class HybridAndroidPlayer(private val context: Context) : FerriteCodecEngine.Listener {
 
     enum class EngineMode { AUTO_HYBRID, FORCE_RUST, FORCE_EXOPLAYER }

@@ -1,6 +1,7 @@
 # Rust & Build Outputs
 /target/
 /build/
+/dist/
 **/*.rs.bk
 
 # Apple (macOS / iOS / iPadOS / tvOS / Xcode / SwiftPM)

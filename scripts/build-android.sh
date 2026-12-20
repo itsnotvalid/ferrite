@@ -3,18 +3,18 @@
 # Copyright (c) 2026 James Ng
 #
 # Cross-compiles libferrite_ffi.so (Rust + bundled SQLite FTS5 + NDK libz) across Android ABIs
-# (arm64-v8a, armeabi-v7a, x86_64) and builds the unified Phone/Tablet + Android TV APK.
-#
-# Prerequisites:
-#   - ANDROID_NDK_HOME pointing to Android NDK r26+
-#   - SQLITE_AMALGAMATION_DIR pointing to sqlite3.c / sqlite3.h (or system NDK sysroot sqlite3)
-#   - Gradle 8.7+ (or ./gradlew inside apps/android)
+# (arm64-v8a, armeabi-v7a, x86_64) and builds signed, R8-optimized per-ABI + Universal APKs in dist/:
+#   - dist/Ferrite-<ver>-android-arm64-v8a.apk
+#   - dist/Ferrite-<ver>-android-armeabi-v7a.apk
+#   - dist/Ferrite-<ver>-android-x86_64.apk
+#   - dist/Ferrite-<ver>-android-universal.apk
 
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT_DIR"
 
+VERSION="${FERRITE_VERSION:-0.2.0}"
 NDK_HOME="${ANDROID_NDK_HOME:-${ANDROID_NDK_ROOT:-}}"
 if [[ -z "$NDK_HOME" ]]; then
     echo "ERROR: Set ANDROID_NDK_HOME to your Android NDK r26+ directory." >&2
@@ -77,12 +77,24 @@ build_android_abi "x86_64-linux-android"    "x86_64"      "x86_64-linux-android"
 echo "==> Native JNI libraries staged in apps/android/app/src/main/jniLibs/"
 
 if [[ "${SKIP_GRADLE:-0}" != "1" ]]; then
+    DIST_DIR="$ROOT_DIR/dist"
+    mkdir -p "$DIST_DIR"
     cd "$ROOT_DIR/apps/android"
     if [[ -x "./gradlew" ]]; then
-        ./gradlew assembleDebug
+        ./gradlew assembleRelease
     elif command -v gradle >/dev/null 2>&1; then
-        gradle assembleDebug
+        gradle assembleRelease
     else
-        echo "Note: Gradle not found in PATH; JNI .so libraries are ready under jniLibs/."
+        echo "ERROR: Gradle not found in PATH." >&2
+        exit 1
     fi
+
+    APK_OUT_DIR="$ROOT_DIR/apps/android/app/build/outputs/apk/release"
+    for abi in arm64-v8a armeabi-v7a x86_64 universal; do
+        src_apk="$(find "$APK_OUT_DIR" -maxdepth 1 -name "*${abi}*.apk" | head -n 1)"
+        if [[ -n "$src_apk" && -f "$src_apk" ]]; then
+            cp "$src_apk" "$DIST_DIR/Ferrite-${VERSION}-android-${abi}.apk"
+            echo "==> Built Android APK ($abi): $DIST_DIR/Ferrite-${VERSION}-android-${abi}.apk"
+        fi
+    done
 fi

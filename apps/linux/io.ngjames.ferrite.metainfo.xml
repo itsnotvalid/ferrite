@@ -1,0 +1,24 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- SPDX-License-Identifier: LicenseRef-MITNC-1.0 -->
+<component type="desktop-application">
+  <id>io.ngjames.ferrite</id>
+  <name>Ferrite</name>
+  <summary>Fast IPTV player with low-latency Rust demuxer and hardware decoding</summary>
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>LicenseRef-MITNC-1.0</project_license>
+  <developer id="io.ngjames">
+    <name>James Ng</name>
+  </developer>
+  <launchable type="desktop-id">io.ngjames.ferrite.desktop</launchable>
+  <description>
+    <p>
+      Ferrite is a clean-room IPTV player featuring an instant SQLite FTS5 channel and XMLTV guide catalog,
+      Xtream Codes and catch-up archive support, HTTP-TS / HLS / HTTP-FLV / UDP-RTP demuxing, and native
+      VA-API / NVDEC / V4L2 GStreamer hardware video acceleration with automatic playbin3 fallback.
+    </p>
+  </description>
+  <url type="homepage">https://github.com/ngjames/tvmate</url>
+  <provides>
+    <binary>ferrite</binary>
+  </provides>
+</component>
