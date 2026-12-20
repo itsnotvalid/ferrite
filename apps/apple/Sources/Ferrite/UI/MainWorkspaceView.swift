@@ -244,9 +244,15 @@ public struct MainWorkspaceView: View {
             }
 
             Section("Preferences") {
-                Toggle("Live Channel Snapshots", isOn: $viewModel.snapshots.isEnabled)
-                    .font(.caption)
-                    .help("Captures 1 hardware-decoded keyframe for visible channels (respects 1-connection limits).")
+                Toggle(
+                    "Live Channel Snapshots",
+                    isOn: Binding(
+                        get: { viewModel.snapshots.isEnabled },
+                        set: { viewModel.snapshots.isEnabled = $0 }
+                    )
+                )
+                .font(.caption)
+                .help("Captures 1 hardware-decoded keyframe for visible channels (respects 1-connection limits).")
             }
 
             if !viewModel.playlists.isEmpty {
