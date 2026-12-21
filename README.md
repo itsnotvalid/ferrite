@@ -61,7 +61,7 @@ For deep-dive system diagrams, crate boundaries, container/bitstream normalizers
 ### 2. Streaming XMLTV EPG & 6-Mode Catch-up Replay
 
 - **Chunked `.xml` & `.xml.gz` Streaming Engine**:
-  - Decompresses multi-hundred-megabyte `.xml.gz` guides in 64 KB chunks (`libz` on Apple/Linux/Android; pure-Rust RFC 1952/1951 Fixed & Dynamic Huffman DEFLATE on Windows) into a zero-DOM streaming XMLTV state machine with minimal memory footprint.
+  - Decompresses multi-hundred-megabyte `.xml.gz` guides in 64 KB chunks using pure-Rust **`flate2` (`MultiGzDecoder` / `miniz_oxide`)** into a zero-DOM **`quick-xml`** streaming XMLTV parser (with a 512 MB zip-bomb safety cap) and minimal memory footprint.
 - **3-Tier Automatic Channel Linking & Logo Backfill**:
   - Matches XMLTV `<programme>` entries to catalog channels via: **(1)** exact `tvg-id`, **(2)** exact case-insensitive channel name, and **(3)** normalized broadcast short-name (stripping `HD`, `FHD`, `UHD`, `4K`, `HEVC`, `50fps`, `60fps`, and regional tags), while backfilling missing channel logos from XMLTV `<icon>` tags.
 - **6 Catch-up / Timeshift URL Engines**:
@@ -78,7 +78,7 @@ For deep-dive system diagrams, crate boundaries, container/bitstream normalizers
 
 - **Sub-5 ms Full-Text Search**: Dual SQLite WAL + `FTS5` virtual tables index 50,000+ channels/groups (`channels_fts`) and millions of EPG programmes (`epg_programmes_fts`) for instant prefix search.
 - **State-Preserving Playlist Refresh**: Re-syncing an M3U or Xtream source updates stream URLs and adds new channels while preserving user **Favorites (`★`)**, **Hidden channels**, **Custom user-added channels**, and **Preferred stream route indices**.
-- **Zero External Database Crates**: Links system `libsqlite3` on Apple & Linux, compiled SQLite Amalgamation with `SQLITE_ENABLE_FTS5` on Android NDK, and Windows 10/11's built-in system `winsqlite3.dll`.
+- **Native System SQLite Linking**: Links system `libsqlite3` on Apple & Linux, compiled SQLite Amalgamation with `SQLITE_ENABLE_FTS5` on Android NDK, and Windows 10/11's built-in system `winsqlite3.dll`.
 
 ### 4. Hybrid Hardware / Software Media Engine, Off-Screen Play, Fast-Zap & Multi-View
 
@@ -140,7 +140,7 @@ Ferrite supports **17 software/OS-decoded audio format families** (plus live ISO
 - **Cross-Platform DLNA / UPnP `AVTransport:1` & `RenderingControl:1` (`ferrite-core/src/cast.rs`)**:
   - Dual-stack IPv4 (`239.255.255.250:1900`) and IPv6 (`[ff02::c]:1900`) SSDP `M-SEARCH` discovery, UPnP XML description parsing, `DIDL-Lite` live-broadcast metadata generation, and SOAP `SetAVTransportURI`, `Play`, `Pause`, `Stop`, `SetVolume`, and `SetMute` remote control.
 - **Cross-Platform AirPlay & Google Cast Discovery + Receiver Launch**:
-  - Zero-dependency mDNS (`224.0.0.251:5353` / `[ff02::fb]:5353`) DNS-SD discovery for **`_googlecast._tcp.local.`** (extracting `fn=` friendly name, `md=` model, and `id=` TXT records) and **`_airplay._tcp.local.`**, paired with SSDP DIAL (`urn:dial-multiscreen-org:service:dial:1`) `/apps/ChromeCast` launch, AirPlay HTTP `/play` · `/rate` · `/stop` session control, and manual receiver registration (`host:port`, `[ipv6]:port`, or UPnP XML URL) for cross-VLAN setups.
+  - Native mDNS (`224.0.0.251:5353` / `[ff02::fb]:5353`) DNS-SD discovery for **`_googlecast._tcp.local.`** (extracting `fn=` friendly name, `md=` model, and `id=` TXT records) and **`_airplay._tcp.local.`**, paired with SSDP DIAL (`urn:dial-multiscreen-org:service:dial:1`) `/apps/ChromeCast` launch, AirPlay HTTP `/play` · `/rate` · `/stop` session control, and manual receiver registration (`host:port`, `[ipv6]:port`, or UPnP XML URL) for cross-VLAN setups.
 
 ### 9. Dual-Stack IPv4/IPv6 Network Stack, Smart Routing & Proxy Support
 
@@ -188,7 +188,7 @@ Ferrite embeds a **`serde_json`-backed Model Context Protocol** server inside `f
 ```
 *(Use `ferrite --mcp-stdio` on Linux or `Ferrite.exe --mcp-stdio` on Windows.)*
 
-#### Complete MCP Tools (21) & Resources (4)
+#### Complete MCP Tools (30) & Resources (4)
 
 | Category | Tool / Resource | Capabilities & Key Parameters |
 | :--- | :--- | :--- |

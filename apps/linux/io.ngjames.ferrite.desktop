@@ -1,8 +1,8 @@
 [Desktop Entry]
 Type=Application
 Name=Ferrite
-GenericName=IPTV Player
-Comment=Fast, clean-room IPTV player with low-latency Rust demuxer and VA-API hardware decoding
+GenericName=Universal Media & IPTV Player
+Comment=Fast universal media & IPTV player with SIMD Rust engine and hardware decoding
 Exec=ferrite %U
 Icon=io.ngjames.ferrite
 Terminal=false

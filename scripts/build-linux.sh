@@ -77,7 +77,7 @@ cp "$ROOT_DIR/target/release/ferrite" "$OUT_DIR/ferrite"
 cp "$ROOT_DIR/apps/linux/io.ngjames.ferrite.desktop" "$OUT_DIR/io.ngjames.ferrite.desktop"
 cp "$ROOT_DIR/assets/icon/ferrite.svg" "$OUT_DIR/io.ngjames.ferrite.svg"
 
-# Generate clean-room 256x256 PNG icon using Python stdlib (zlib + struct) — zero external dependencies!
+# Generate 256x256 PNG icon using Python stdlib (zlib + struct)
 python3 - "$OUT_DIR/io.ngjames.ferrite.png" <<'PY'
 import struct, sys, zlib
 
@@ -171,7 +171,7 @@ Recommends: gstreamer1.0-plugins-good, gstreamer1.0-plugins-bad, gstreamer1.0-li
 Maintainer: James Ng <ngjames@users.noreply.github.com>
 Homepage: https://github.com/ngjames/ferrite
 Description: Fast cross-platform universal media & IPTV player with Rust demuxer, HDR, IEC 61937 passthrough, subtitles, cast, and MCP server
- Ferrite is a clean-room universal media & IPTV player featuring SQLite FTS5 instant search,
+ Ferrite is a fast, open-source universal media & IPTV player featuring SQLite FTS5 instant search,
  Xtream Codes and XMLTV EPG 6-mode catch-up support, MPEG-TS/HLS/FLV/RTP demuxing,
  H.264/HEVC/AV1 + HDR10/HDR10+/HLG/Dolby Vision P5/P8 (VVC & SL-HDR/Vivid opt-in),
  5.1/7.1 bed audio decoding + HDMI IEC 61937 bitstream passthrough (Atmos/DTS:X/AC-4),
@@ -200,7 +200,7 @@ AutoReqProv:    no
 Requires:       gtk4, gstreamer1, gstreamer1-plugins-base, sqlite-libs, zlib, libcurl
 
 %description
-Ferrite is a clean-room universal media & IPTV player featuring SQLite FTS5 instant search,
+Ferrite is a fast, open-source universal media & IPTV player featuring SQLite FTS5 instant search,
 Xtream Codes and XMLTV EPG catch-up support, H.264/HEVC/AV1 + HDR10/HDR10+/HLG/DV P5/P8
 (VVC & SL-HDR/HDR Vivid opt-in via build flags), bed audio decoding + HDMI IEC 61937
 bitstream passthrough, 15 subtitle formats, DLNA/AirPlay/Google Cast, Dual-Stack IPv4/IPv6
