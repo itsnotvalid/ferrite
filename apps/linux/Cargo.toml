@@ -14,3 +14,8 @@ path = "src/main.rs"
 [dependencies]
 ferrite-core = { path = "../../crates/ferrite-core" }
 ferrite-media = { path = "../../crates/ferrite-media" }
+
+[features]
+default = []
+vvc = ["ferrite-media/vvc"]
+patent-hdr = ["ferrite-media/patent-hdr"]

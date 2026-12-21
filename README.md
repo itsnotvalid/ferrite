@@ -17,13 +17,14 @@ For deep-dive system diagrams, crate boundaries, container/bitstream normalizers
    - [Streaming XMLTV EPG, 2D TV Guide & 6-Mode Catch-up Replay](#2-streaming-xmltv-epg--6-mode-catch-up-replay)
    - [SQLite WAL + Dual FTS5 Instant Search & Catalog](#3-sqlite-wal--dual-fts5-instant-search--catalog)
    - [Hybrid Hardware / Software Media Engine, Optional `libmpv`, Off-Screen Play & Multi-View](#4-hybrid-hardware--software-media-engine-off-screen-play-fast-zap--multi-view)
-   - [34 Video Formats, 7 HDR Formats & AI / Spatial Upscaling](#5-video-codecs-h264-hevc-av1--7-hdr-formats)
-   - [18 Audio Formats & Live Multi-Track Switching](#6-15-audio-formats--live-multi-track-pmt-switching)
+   - [33 Default Video Formats (+ Opt-in VVC), 5 Default HDR Formats (+ Opt-in SL-HDR / HDR Vivid) & Upscaling](#5-video-codecs-hdr-formats--patent-clean-defaults)
+   - [17 Software/OS-Decoded Audio Formats, 5.1/7.1 Bed Decode & IEC 61937 HDMI Bitstream Passthrough](#6-audio-formats-5171-bed-decode--iec-61937-hdmi-bitstream-passthrough)
    - [15 Subtitle Formats & One-Tap OpenSubtitles](#7-broadcast--streaming-subtitle-options)
    - [AirPlay 2, DLNA / UPnP & Google Cast Support](#8-airplay-2-dlna--upnp--google-cast-support)
    - [Dual-Stack IPv4/IPv6 Network Stack, Smart Routing & Proxy Support](#9-dual-stack-ipv4ipv6-network-stack-smart-routing--proxy-support)
    - [Embedded 30-Tool Model Context Protocol (MCP) Server](#10-embedded-model-context-protocol-mcp-server)
    - [Universal Media Player, Cloud VFS, Metadata, IntroDB, Trakt & IINA-Style Plugins (v0.3)](#12-universal-media-player-cloud-vfs-settings-tab--iina-style-plugins-v03)
+   - [Codec Licensing, Patent Build Flags, HDMI Passthrough & FFmpeg Fallback](#13-codec-licensing-patent-build-flags-hdmi-passthrough--ffmpeg-fallback)
    - [Real-Time Diagnostics HUD & Controls](#11-real-time-diagnostics-hud--controls)
 3. [Building, Testing & Native Packaging](#building-testing--native-packaging)
 4. [License](#license)
@@ -34,12 +35,12 @@ For deep-dive system diagrams, crate boundaries, container/bitstream normalizers
 
 | Platform | Architectures | Client Directory | Native UI Stack | Primary Hardware / Software Media Pipeline | Automatic Circuit-Breaker Fallback |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| **macOS 14+** | `arm64`, `x86_64`, `Universal` (`.dmg`) | [`apps/apple`](apps/apple) | SwiftUI (`Library`, `Live TV`, `TV Guide`, `Shares`, `Plugins`, `Settings` + 2×2 Multi-View + AirPlay 2) | `ferrite-media` → `AVSampleBufferDisplayLayer` (EDR/HDR) + HW/SW `VideoToolbox` + Metal `1080i` & CAS/Lanczos-3 Upscaling + optional `libmpv` | Apple `AVPlayer` |
-| **iOS & iPadOS 17+** | `arm64` (`.ipa` + `.xcframework`) | [`apps/apple`](apps/apple) | SwiftUI (iPad split tabs; iPhone bottom tab bar + swipe-to-zap + PiP + `.fileExporter`/`.fileImporter` Backup/Restore) | `ferrite-media` → `AVSampleBufferDisplayLayer` (EDR/HDR) + HW/SW `VideoToolbox` + Metal `1080i` & Upscaling + `AVAudioSession` | Apple `AVPlayerViewController` |
-| **Apple TV (`tvOS 17+`)** | `arm64` (`.ipa` + `.xcframework`) | [`apps/apple`](apps/apple) | 10-Foot Siri Remote Focus UI + Quick Tab Pills + 2×2 Multi-View + AirPlay 2 + Send-to-TV Web Portal (`:8765`) | `ferrite-media` → `AVSampleBufferDisplayLayer` + HW/SW `VideoToolbox` + Metal `1080i` + `CoreAudio` Surround/Atmos | Apple `AVPlayerViewController` |
-| **Android & Android TV** (`API 26–35`) | `arm64-v8a`, `armeabi-v7a`, `x86_64`, `Universal` (`.apk`) | [`apps/android`](apps/android) | Kotlin Adaptive Phone/Tablet & Android TV (`Lib`/`Guide`/`Shares`/`Plug`/`Set` + SAF Backup/Restore + `0–9` Zap + `:8765` Portal) | Zero-GC `DirectByteBuffer` JNI → HW/SW `MediaCodec` (`Surface`) + `AudioTrack` / IEC 61937 Passthrough | `androidx.media3.exoplayer` (`ExoPlayer`) |
-| **Windows 10 / 11** | `x86_64`, `ARM64` (`Setup.exe` + `.zip`) | [`apps/windows`](apps/windows) | 100% Rust Native Win32 GUI (Top Tab Bar + Topmost PiP `Ctrl+P` + Themes + 22-row Settings + `SendToTvServer`) | `ferrite-media` + `WinHTTP`/SOCKS5 → `D3D11VA` HW / SW MFTs + optional runtime `libmpv-2.dll` | Windows Media Foundation URL Engine |
-| **Linux Desktop** (`Wayland` & `X11`) | `x86_64`, `arm64` (`.deb`, `.rpm`, `.AppImage`, `.tar.gz`) | [`apps/linux`](apps/linux) | 100% Rust Runtime-Bound GTK 4 (Top Mode Bar + Live Theme CSS + PiP + 22-row Settings + `SendToTvServer`) | `ferrite-media` + `libcurl` → GStreamer `appsrc` + VA-API / NVDEC / V4L2 HW or `avdec_*`/`dav1ddec` SW + optional `libmpv.so` | GStreamer `playbin3` / `playbin` |
+| **macOS 14+** | `arm64`, `x86_64`, `Universal` (`.dmg`) | [`apps/apple`](apps/apple) | SwiftUI (`Library`, `Live TV`, `TV Guide`, `Shares`, `Plugins`, `Settings` + 2×2 Multi-View + AirPlay 2) | `ferrite-media` → `AVSampleBufferDisplayLayer` (EDR/HDR/DV P5 & P8) + HW/SW `VideoToolbox` + Metal `1080i` & CAS/Lanczos-3 + optional `libmpv` (`FFmpeg` / `audio-spdif`) | Apple `AVPlayer` |
+| **iOS & iPadOS 17+** | `arm64` (`.ipa` + `.xcframework`) | [`apps/apple`](apps/apple) | SwiftUI (iPad split tabs; iPhone bottom tab bar + swipe-to-zap + PiP + `.fileExporter`/`.fileImporter` Backup/Restore) | `ferrite-media` → `AVSampleBufferDisplayLayer` (EDR/HDR/DV P5 & P8) + HW/SW `VideoToolbox` + Metal `1080i` & Upscaling + `AVAudioSession` (AC-4 SW cut) | Apple `AVPlayerViewController` |
+| **Apple TV (`tvOS 17+`)** | `arm64` (`.ipa` + `.xcframework`) | [`apps/apple`](apps/apple) | 10-Foot Siri Remote Focus UI + Quick Tab Pills + 2×2 Multi-View + AirPlay 2 + Send-to-TV Web Portal (`:8765`) | `ferrite-media` → `AVSampleBufferDisplayLayer` + HW/SW `VideoToolbox` + Metal `1080i` + `CoreAudio` 5.1/7.1 Bed Surround | Apple `AVPlayerViewController` |
+| **Android & Android TV** (`API 26–35`) | `arm64-v8a`, `armeabi-v7a`, `x86_64`, `Universal` (`.apk`) | [`apps/android`](apps/android) | Kotlin Adaptive Phone/Tablet & Android TV (`Lib`/`Guide`/`Shares`/`Plug`/`Set` + SAF Backup/Restore + `0–9` Zap + `:8765` Portal) | Zero-GC `DirectByteBuffer` JNI → HW/SW `MediaCodec` (`Surface`, DV P5/P8) + `E-AC-3` Bed / HDMI `AudioTrack` `IEC 61937` Passthrough | `androidx.media3.exoplayer` (`ExoPlayer`) |
+| **Windows 10 / 11** | `x86_64`, `ARM64` (`Setup.exe` + `.zip`) | [`apps/windows`](apps/windows) | 100% Rust Native Win32 GUI (Top Tab Bar + Topmost PiP `Ctrl+P` + Themes + 22-row Settings + `SendToTvServer`) | `ferrite-media` + `WinHTTP`/SOCKS5 → `D3D11VA` HW / SW MFTs + auto-routed runtime `libmpv-2.dll` (`FFmpeg` / `audio-spdif`) | Windows Media Foundation URL Engine |
+| **Linux Desktop** (`Wayland` & `X11`) | `x86_64`, `arm64` (`.deb`, `.rpm`, `.AppImage`, `.tar.gz`) | [`apps/linux`](apps/linux) | 100% Rust Runtime-Bound GTK 4 (Top Mode Bar + Live Theme CSS + PiP + 22-row Settings + `SendToTvServer`) | `ferrite-media` + `libcurl` → GStreamer `appsrc` + VA-API/NVDEC/V4L2 HW or `gst-libav`/`dav1ddec` SW + `audio/x-iec958` + auto `libmpv.so` | GStreamer `playbin3` / `playbin` |
 
 ---
 
@@ -95,28 +96,31 @@ For deep-dive system diagrams, crate boundaries, container/bitstream normalizers
 - **PI Live-Edge Clock Controller, `1080i` GPU Deinterlacing, 4-Stream Multi-View & PiP**:
   - Proportional-integral (PI) playback rate loop (`0.94×` → `1.00×` → `1.03×`), zero-copy Metal / `D3D11VideoProcessor` / `VA-API` `1080i` deinterlacing, **2×2 4-Stream Simultaneous Multi-View Grid**, and native **Picture-in-Picture (PiP)**.
 
-### 5. Video Codecs (`H.264`, `HEVC`, `AV1`) & 7 HDR Formats
+### 5. Video Codecs, HDR Formats & Patent-Clean Defaults
 
-Ferrite parses bitstream VUI, AV1 `color_config`, MPEG-TS PMT descriptors, SEI messages, and AV1 Metadata OBUs in pure Rust and wires colorimetry + static/dynamic HDR metadata directly into each OS's display compositor:
+Ferrite parses bitstream VUI, AV1 `color_config`, MPEG-TS PMT descriptors, SEI messages, and AV1 Metadata OBUs in pure Rust and wires colorimetry + static/dynamic HDR metadata directly into each OS's display compositor. Active-patent `H.266 / VVC` and `HDR Vivid` / `SL-HDR` are **disabled in default pre-compiled releases** (`--features vvc` / `--features patent-hdr` to opt in).
 
-| HDR / Video Format | Bitstream & Container Signaling Parsed | Native OS Presentation |
-| :--- | :--- | :--- |
-| **Dolby Vision** | MPEG-TS PMT `0xB0` (`DOVI` profile/BL/EL/RPU), HEVC `UNSPEC62` RPU & `UNSPEC63` EL NAL preservation, Enhanced FLV & HLS `dvh1`/`dvhe`/`dav1` (`SUPPLEMENTAL-CODECS`), ITU-T T.35 `0xB5 / 0x003B` | **Apple**: `AVSampleBufferDisplayLayer` EDR + `dvh1`/`dvhe`<br>**Android / TV**: `video/dolby-vision` `MediaCodec` (with HEVC HDR10 base-layer fallback) |
-| **HDR10+** | `SMPTE ST 2094-40` Dynamic Metadata via Prefix SEI `4` & AV1 `OBU_METADATA_ITUT_T35` (`0xB5 / 0x003C / 0x0001`) | **Android / TV**: `COLOR_TRANSFER_ST2084` + dynamic SEI/OBU passthrough<br>**Apple**: EDR PQ + ST 2086 static base |
-| **HDR10** | `SMPTE ST 2084 (PQ)` (`transfer=16`) + `BT.2020` (`primaries=9`), SEI `137` / `OBU_METADATA_HDR_MDCV` (24B `SMPTE ST 2086`), SEI `144` / `OBU_METADATA_HDR_CLL` (`MaxCLL`/`MaxFALL`) | **Apple**: `ITU_R_2020` + `SMPTE_ST_2084_PQ` + 24B MDCV + 4B CLL + `.rgba16Float` Metal EDR<br>**Android**: 25B `CTA-861.3` `KEY_HDR_STATIC_INFO`<br>**Linux / Win**: 10-bit `VA-API` / `D3D11VA` |
-| **HLG (Hybrid Log-Gamma)** | `ARIB STD-B67` (`transfer=18`) in VUI / AV1 `color_config` **plus** DVB UHD mid-stream Prefix SEI `147` (`alternative_transfer_characteristics = 18`) | **Apple**: `ITU_R_2100_HLG` + `.itur_2100_HLG` Metal EDR<br>**Android**: `COLOR_STANDARD_BT2020` + `COLOR_TRANSFER_HLG` |
-| **HDR Vivid** | `CUVA 005` / UWA Dynamic Metadata via ITU-T T.35 (`0x26 / 0x0004 / 0x0005`) over PQ or HLG | PQ/HLG transfer surface + dynamic SEI/OBU preservation + HUD telemetry badge |
-| **SL-HDR (`SL-HDR1` / `SL-HDR2`)** | `ETSI TS 103 433` via ITU-T T.35 (`0xB5` / `0xFF` provider `0x003A`) | Transfer surface + SEI preservation + HUD telemetry badge |
-| **SDR** | `ITU-R BT.709` (`primaries=1`, `transfer=1`, `matrix=1`) & `Display P3` (`primaries=12`) | Color-accurate `ITU_R_709_2` / `P3_D65` display planes |
+| HDR / Video Format | Default Build | Bitstream & Container Signaling Parsed | Native OS Presentation |
+| :--- | :--- | :--- | :--- |
+| **Dolby Vision (Single-Layer P5 & P8)** | **Enabled** | MPEG-TS PMT `0xB0` (`DOVI` profile/BL/RPU), HEVC `UNSPEC62` RPU preservation (**dual-layer Profile 7 FEL `UNSPEC63` is stripped** and gracefully falls back to 10-bit `HDR10`), Enhanced FLV & HLS `dvh1`/`dvhe`/`dav1` | **Apple**: `AVSampleBufferDisplayLayer` EDR + `dvh1`/`dvhe`<br>**Android / TV**: `video/dolby-vision` `MediaCodec` (with HDR10 base fallback)<br>**Desktop**: `libmpv` (`libdovi` + `libplacebo`) |
+| **HDR10+** | **Enabled** | `SMPTE ST 2094-40` Dynamic Metadata via Prefix SEI `4` & AV1 `OBU_METADATA_ITUT_T35` (`0xB5 / 0x003C / 0x0001`) | **Android / TV**: `COLOR_TRANSFER_ST2084` + dynamic SEI/OBU passthrough<br>**Apple**: EDR PQ + ST 2086 static base |
+| **HDR10** | **Enabled** | `SMPTE ST 2084 (PQ)` (`transfer=16`) + `BT.2020` (`primaries=9`), SEI `137` / `OBU_METADATA_HDR_MDCV` (24B `SMPTE ST 2086`), SEI `144` / `OBU_METADATA_HDR_CLL` (`MaxCLL`/`MaxFALL`) | **Apple**: `ITU_R_2020` + `SMPTE_ST_2084_PQ` + 24B MDCV + 4B CLL + `.rgba16Float` Metal EDR<br>**Android**: 25B `CTA-861.3` `KEY_HDR_STATIC_INFO`<br>**Linux / Win**: 10-bit `VA-API` / `D3D11VA` |
+| **HLG (Hybrid Log-Gamma)** | **Enabled** | `ARIB STD-B67` (`transfer=18`) in VUI / AV1 `color_config` **plus** DVB UHD mid-stream Prefix SEI `147` (`alternative_transfer_characteristics = 18`) | **Apple**: `ITU_R_2100_HLG` + `.itur_2100_HLG` Metal EDR<br>**Android**: `COLOR_STANDARD_BT2020` + `COLOR_TRANSFER_HLG` |
+| **SDR** | **Enabled** | `ITU-R BT.709` (`primaries=1`, `transfer=1`, `matrix=1`) & `Display P3` (`primaries=12`) | Color-accurate `ITU_R_709_2` / `P3_D65` display planes |
+| **HDR Vivid** (`CUVA 005`) | Opt-in (`patent-hdr`) | UWA Dynamic Metadata via ITU-T T.35 (`0x26 / 0x0004 / 0x0005`); falls back to open `HDR10` / `HLG` base transfer in default builds | PQ/HLG transfer surface + dynamic metadata badge when enabled |
+| **SL-HDR (`SL-HDR1` / `SL-HDR2`)** | Opt-in (`patent-hdr`) | `ETSI TS 103 433` via ITU-T T.35 (`0xB5` / `0xFF` provider `0x003A`); falls back to `SDR` / `HDR10` base in default builds | Transfer surface + SEI preservation when enabled |
 
 - **Configurable HDR Output & HLS Variant Preference**: Switch between `Auto HDR`, `Prefer Dolby Vision`, `Prefer HDR10 / PQ`, `Prefer Broadcast HLG`, and `Force SDR` (`hdrPreference`).
 
-### 6. 15 Audio Formats & Live Multi-Track PMT Switching
+### 6. Audio Formats, 5.1/7.1 Bed Decode & IEC 61937 HDMI Bitstream Passthrough
 
-Ferrite detects, frames, and normalizes **15 broadcast, surround, object-based, and lossless audio formats** across MPEG-TS, Enhanced FLV, HLS, and RTP/UDP, with live ISO 639-2 multi-track PMT audio switching (`audio_track_index`):
-- **Broadcast & Streaming**: `AAC-LC`, `HE-AAC v1 (SBR)`, `HE-AAC v2 (SBR + PS, ADTS & DVB 0x11 LOAS/LATM)`, `MPEG-1/2 Layer II (MP2)`, `MP3`, `Opus` (`0x3FF` TS control header + RFC 7845 `OpusHead`).
-- **Dolby & Home Theater Surround**: `Dolby Digital (AC-3)`, `Dolby Digital Plus (E-AC-3)`, `Dolby Atmos (E-AC-3 JOC)`, `Dolby AC-4` (`0xAC40`/`0xAC41`), `DTS Digital Surround`, `DTS-HD (Master / High-Res)`, `Dolby TrueHD` (`0xF8726FBA`).
-- **Lossless Studio PCM**: `FLAC` (`16`/`24`-bit + CRC-8 + 42B `STREAMINFO`), `LPCM` (`16`/`20`/`24`-bit Blu-ray HDMV & DVB `"BSSD"` → zero-copy `S16LE`).
+Ferrite supports **17 software/OS-decoded audio format families** (plus live ISO 639-2 multi-track PMT switching via `audio_track_index`) alongside **pure-Rust `IEC 61937` HDMI/eARC bitstream passthrough**:
+
+- **Broadcast, Streaming & Lossless (Local Software/OS Decode)**: `AAC-LC`, `HE-AAC v1 (SBR)`, `HE-AAC v2 (SBR + PS, ADTS & DVB 0x11 LOAS/LATM)`, `MPEG-1/2 Layer II (MP2)`, `MP3`, `Opus` (`0x3FF` TS control header + RFC 7845 `OpusHead`), `Ogg/Vorbis`, `FLAC` (`16`/`24`-bit + CRC-8 + 42B `STREAMINFO`), `ALAC`, `TTA`, `LPCM` / `24-bit PCM` / `WAV` / `AIFF`, and `WMA`.
+- **Surround 5.1 / 7.1 Bed Decode (Local) + Passthrough (HDMI/eARC)**: `Dolby Digital (AC-3)`, `Dolby Digital Plus (E-AC-3 5.1/7.1 bed)`, `DTS Digital Surround`, `DTS-HD MA (Core 7.1 bed)`, and `Dolby TrueHD (Core 7.1 bed, 0xF8726FBA)`.
+- **Cut from Software Decoding (`IEC 61937` HDMI/eARC Bitstream Passthrough Only)**:
+  - **`Dolby AC-4` (`0xAC40`/`0xAC41`)**: Software decoding is completely removed across Rust, Apple `AudioToolbox`, Android `MediaCodec`, and Linux GStreamer `decodebin`. Raw syncframes are wrapped in pure-Rust `IEC 61937` bursts (`Pa=0xF872, Pb=0x4E1F`, `pack_iec61937_burst`) for direct HDMI/eARC passthrough to licensed external AVRs/soundbars.
+  - **3D Spatial Object Layers (`Dolby Atmos JOC` & `DTS:X`)**: Software 3D height/object rendering is cut (`dec3` JOC extension is stripped for local decode; Android disables `MIMETYPE_AUDIO_EAC3_JOC` in favor of `MIMETYPE_AUDIO_EAC3` 5.1/7.1 bed). Setting `audioOutputMode = "passthrough"` forwards untouched Atmos/DTS:X bitstreams over HDMI `IEC 61937`.
 
 ### 7. Broadcast & Streaming Subtitle Options
 
@@ -216,10 +220,10 @@ Ferrite embeds a zero-dependency **Model Context Protocol** server inside `ferri
 Everything is **100% free & open source** under `MITNC-1.0` — no Pro subscription, no ads, no tracking, and zero telemetry.
 
 - **Play Everything (`crates/ferrite-media/src/containers.rs` & `mpv_backend.rs`)**:
-  - **34 Video Formats**: `3GP`, `ASF`, `AV1`, `AVI`, `BDMV`, `DivX`, `DVDMEDIA`, `DVR-MS`, `FLV`, `H.264 (AVC)`, `H.265 (HEVC)`, `H.266 (VVC)`, `ISO/IMG`, `M4V`, `MKV`, `MOV`, `MP4`, `MPEG-1/2`, `MTS/M2TS`, `MXF`, `OGM`, `OGV`, `RMVB`, `STRM`, `STRMLNK`, `TS`, `VC-1`, `VIDEO_TS`, `VOB`, `VP8`, `VP9`, `WebM`, `WMV`, `WTV`.
-  - **18 Audio Formats**: `AAC`, `HE-AAC v1/v2`, `AIFF`, `ALAC`, `Dolby Digital (AC-3)`, `Dolby Digital Plus (E-AC-3 / Atmos)`, `Dolby TrueHD`, `AC-4`, `DTS`, `DTS-HD MA`, `FLAC`, `MP2`, `MP3`, `Ogg/Vorbis`, `Opus`, `24-bit PCM`, `TTA`, `WAV`, `WMA`.
+  - **33 Default Video Formats (+ Opt-in `H.266 / VVC`)**: `3GP`, `ASF`, `AV1`, `AVI`, `BDMV`, `DivX`, `DVDMEDIA`, `DVR-MS`, `FLV`, `H.264 (AVC)`, `H.265 (HEVC)`, `ISO/IMG`, `M4V`, `MKV`, `MOV`, `MP4`, `MPEG-1/2`, `MTS/M2TS`, `MXF`, `OGM`, `OGV`, `RMVB`, `STRM`, `STRMLNK`, `TS`, `VC-1`, `VIDEO_TS`, `VOB`, `VP8`, `VP9`, `WebM`, `WMV`, `WTV` (`H.266 / VVC` is gated behind compile-time `--features vvc` / `--enable-vvc` / `-EnableVvc`, OFF in default pre-compiled releases).
+  - **17 Software/OS-Decoded Audio Formats + `IEC 61937` Bitstream Passthrough**: `AAC`, `HE-AAC v1/v2`, `AIFF`, `ALAC`, `Dolby Digital (AC-3)`, `Dolby Digital Plus (E-AC-3 5.1/7.1 Bed / Atmos Passthrough)`, `Dolby TrueHD (Core 7.1 / Passthrough)`, `DTS`, `DTS-HD MA (Core 7.1 / Passthrough)`, `FLAC`, `MP2`, `MP3`, `Ogg/Vorbis`, `Opus`, `24-bit PCM`, `TTA`, `WAV`, `WMA`, plus **`Dolby AC-4` (HDMI Bitstream Passthrough Only)**.
   - **15 Subtitle Formats + One-Tap OpenSubtitles**: `DVB`, `DVDSub`, `MicroDVD`, `MPL2`, `PGS/SUP`, `SAMI/SMI`, `SRT`, `SSA/ASS`, `SUB`, `Timed Text (TTML)`, `TMP`, `TXT`, `VobSub`, `WebVTT`, `XSUB`, plus embedded `CEA-608`/`Teletext`, automatic `OpenSubtitles` file-hash search & download.
-  - **Discs, Links & Optional `libmpv`**: `.strm`/`.strmlnk` resolver (with Kodi pipe headers), `BDMV`/`VIDEO_TS`/ISO UDF detection, zero-dependency `EBML/MKV` & `ISO-BMFF/MP4` track/metadata/chapter parsers, and an IINA-style runtime `dlopen`/`LoadLibraryA` **`libmpv`** backend.
+  - **Unencrypted Discs, Links & Optional `libmpv`**: `.strm`/`.strmlnk` resolver (with Kodi pipe headers), **unencrypted** `BDMV`/`VIDEO_TS`/ISO UDF detection (zero bundled `AACS`/`BD+`/`CSS` decryption keys or libraries; `detect_disc_encryption()` flags encrypted commercial discs and instructs users to install external system decryption libraries), zero-dependency `EBML/MKV` & `ISO-BMFF/MP4` track/metadata/chapter parsers, and an IINA-style runtime `dlopen`/`LoadLibraryA` **`libmpv` (`FFmpeg` / `libavcodec`)** backend.
 - **Stream from Anywhere (`crates/ferrite-core/src/vfs.rs` & `media_servers.rs`)**:
   - Local folders, `SMB`, `NFS`, `SFTP`, `WebDAV`, `OpenList`, `UPnP/DLNA`, `FTP`/`FTPS`/`FTPES`, `HTTP/HTTPS` autoindex, Wi-Fi Travel Drives (`AirStash`, `SanDisk Connect`).
   - **Media Servers**: **Plex**, **Emby**, and **Jellyfin** browsing plus 2-way watched/progress sync.
@@ -234,9 +238,23 @@ Everything is **100% free & open source** under `MITNC-1.0` — no Pro subscript
 - **IINA-Style Cross-Platform Plugin System (`crates/ferrite-core/src/plugins.rs`)**:
   - Standard `Info.json` manifest loader supporting 4 built-in free plugins (`opensubtitles`, `introdb`, `trakt`, `metadata-trailers`) and installing custom plugin directories from disk.
 
+### 13. Codec Licensing, Patent Build Flags, HDMI Passthrough & FFmpeg Fallback
+
+Ferrite follows a strict **3-tier codec/decoder & patent-compliance policy** so default pre-compiled releases stay clean while preserving full home-theater playback:
+
+| Tier | Formats / Components | Policy in Ferrite v0.3 |
+| :--- | :--- | :--- |
+| **Tier 1 — Cut from SW Decode / Core Repo** | `Dolby AC-4`, `Dolby Atmos JOC` / `DTS:X` 3D spatial objects, `Dolby Vision Profile 7 FEL` (`UNSPEC63`), `AACS` / `BD+` / `CSS` disc decryption | `AC-4` software decode removed (`IEC 61937` passthrough only); `Atmos`/`DTS:X` decode strictly the **5.1/7.1 bed** locally + `IEC 61937` passthrough for intact 3D objects; DV P7 `UNSPEC63` stripped (falls back to 10-bit `HDR10`); encrypted discs detected via `detect_disc_encryption()` with **zero bundled decryption libraries**. |
+| **Tier 2 — Opt-In Build Flags (Default OFF)** | `VVC / H.266` (`--features vvc`), `SL-HDR1/2` & `HDR Vivid` (`--features patent-hdr`) | Disabled in default binary releases (`--enable-vvc` / `--enable-patent-hdr` or `-EnableVvc` / `-EnablePatentHdr` to opt in); `libmpv` passes `vd=-vvc,-libvvdec` when `vvc` is off; `SL-HDR` and `HDR Vivid` gracefully fall back to open `HDR10` / `HLG` base transfers. |
+| **Tier 3 — Safe Default Pipeline** | 33 video formats (`H.264`, `HEVC`, `AV1`, `VP8/9`, `MPEG-1/2`, `WMV/VC-1`, `RMVB`, `DivX`...), 5 HDR (`SDR`, `HLG`, `HDR10`, `HDR10+`, single-layer DV P5/P8), 17 SW/bed audio (`AC-3`, `E-AC-3` bed, `TrueHD Core 7.1`, `DTS`, `DTS-HD MA Core 7.1`, `WMA`, `AAC`/`HE-AAC`, `FLAC`, `Opus`, `Vorbis`, `MP2/3`, `ALAC`, `TTA`, `PCM`/`WAV`/`AIFF`), 15 subtitles, unencrypted `BDMV`/`DVD` | Shipped enabled across all 6 platforms with zero external Rust crates and unchanged C-ABI / JNI integer IDs. |
+
+**Why Ferrite uses BOTH `IEC 61937` HDMI Bitstream Passthrough AND Runtime `FFmpeg` (`libmpv` / `gst-libav`) Fallback:**
+1. **`IEC 61937` HDMI / eARC / S/PDIF Bitstream Passthrough** (`pack_iec61937_burst`, `Pa=0xF872, Pb=0x4E1F`) is required for `Dolby AC-4` and intact 3D `Dolby Atmos` / `DTS:X` spatial object layers, because mainline **`FFmpeg` (`libavcodec`) cannot decode `AC-4` in software and cannot render 3D Atmos/DTS:X objects**.
+2. **Runtime `FFmpeg` (`libavcodec` via `libmpv` / `gst-libav`) Fallback** (`requires_ffmpeg_fallback_for_path`) handles local **5.1/7.1 bed decoding** (`TrueHD Core 7.1`, `DTS-HD MA Core 7.1`, `WMA`), legacy video formats (`WMV/VC-1`, `RMVB RV30/RV40`, `DivX MPEG-4 ASP`), single-layer **`Dolby Vision P5/P8`** (`libdovi` + `libplacebo`), and **unencrypted `BDMV`/`DVD`** menus (`libbluray` / `libdvdnav`) whenever native OS decoders don't cover them or no HDMI AVR is attached.
+
 ### 11. Real-Time Diagnostics HUD & Controls
 
-- **Live Telemetry Overlay**: Toggleable monospace HUD displaying active engine & decode mode badge (`[HW]`, `[SW]`, `[AUDIO]`), video codec, resolution/scan (`3840x2160p`), HDR badge (`Dolby Vision P8`, `HDR10 · 1000 nits`, `HDR10+`, `HLG · BT.2100`, `HDR Vivid`, `SL-HDR`), audio codec/kHz/channels (`Dolby Atmos (E-AC-3 JOC) · 48 kHz · 6ch`), PI clock rate (`1.00x`), buffer cushion (`ms`), live bitrate (`Mbps`), TS packet count, continuity-counter errors, active network stack/proxy/route (`NET : AUTO · PROXY · Route #1`), and fast-zap first-keyframe latency (`ms`).
+- **Live Telemetry Overlay**: Toggleable monospace HUD displaying active engine & decode mode badge (`[HW]`, `[SW]`, `[AUDIO]`), video codec, resolution/scan (`3840x2160p`), HDR badge (`Dolby Vision P8`, `HDR10 · 1000 nits`, `HDR10+`, `HLG · BT.2100`), audio codec/kHz/channels (`Dolby Digital Plus (5.1/7.1 Bed / Atmos Passthrough) · 48 kHz · 6ch`), PI clock rate (`1.00x`), buffer cushion (`ms`), live bitrate (`Mbps`), TS packet count, continuity-counter errors, active network stack/proxy/route (`NET : AUTO · PROXY · Route #1`), and fast-zap first-keyframe latency (`ms`).
 - **Keyboard & Remote Shortcuts**:
   - **Desktop (`macOS` / `Windows` / `Linux`)**: `Space` Play/Pause · `↑` / `↓` Instant Channel Zap · `C` Cycle Subtitles (Windows) · `Ctrl+P` Toggle Topmost PiP (Windows) · `⌘I` / `Ctrl+I` Toggle Diagnostics HUD · `⌘G` / `Ctrl+G` Toggle EPG Guide · `⇧⌘M` / `Ctrl+Shift+M` Toggle MCP Server · `F11` Fullscreen (Windows).
   - **Living-Room TV (`tvOS` & `Android TV`)**: D-pad `Up`/`Down` & `CH+`/`CH-` instant zapping while fullscreen · `0–9` direct numeric channel jump OSD (`CH 12`) · `CAPTIONS` button direct subtitle toggle · `Menu`/`Back`/`Center` translucent Live Guide overlay · Quick tabs (`Lib`/`Guide`/`Shares`/`Plug`/`Set`), `Cast`, and `Net` remote dialogs.
@@ -245,11 +263,16 @@ Everything is **100% free & open source** under `MITNC-1.0` — no Pro subscript
 
 ## Building, Testing & Native Packaging
 
+> All platform build scripts default to **patent-clean builds** (`vvc` and `patent-hdr` OFF). Pass `--enable-vvc` / `--enable-patent-hdr` (`-EnableVvc` / `-EnablePatentHdr` on Windows) only if you intend to compile optional active-patent support.
+
 ### 1. Rust Workspace Tests, Strict C-ABI Smoke Test & JVM JNI Verification
 
 ```bash
-# Run all unit & integration tests across ferrite-core, ferrite-media, ferrite-ffi, ferrite-linux, and ferrite-windows
+# Run all unit & integration tests with default patent-clean flags
 cargo test --workspace
+
+# Optional: verify compile-time opt-in patent-flagged paths
+cargo test -p ferrite-media --features "vvc,patent-hdr"
 
 # Verify C-ABI header (ferrite.h) with Clang -Wall -Wextra -Werror
 cargo build --release -p ferrite-ffi
@@ -273,6 +296,7 @@ java -ea -Djava.library.path="$PWD/target/release" -cp target/jni-test io.ngjame
 # Builds Ferrite-0.3.0-macos-{arm64,x86_64,universal}.dmg, FerriteFFI.xcframework,
 # Ferrite-0.3.0-ios-arm64.ipa, and Ferrite-0.3.0-tvos-arm64.ipa into dist/
 ./scripts/build-apple.sh --xcframework --ipa --all-macos-dmgs
+# Optional opt-in patent flags: --enable-vvc --enable-patent-hdr
 ```
 
 ### 3. Android & Android TV (`arm64-v8a`, `armeabi-v7a`, `x86_64` & `Universal` APKs)
@@ -282,6 +306,7 @@ export ANDROID_NDK_HOME=/path/to/android-ndk
 export SQLITE_AMALGAMATION_DIR=/path/to/sqlite-amalgamation
 # Builds Ferrite-0.3.0-android-{arm64-v8a,armeabi-v7a,x86_64,universal}.apk into dist/
 ./scripts/build-android.sh
+# Optional opt-in patent flags: --enable-vvc --enable-patent-hdr
 ```
 
 ### 4. Windows 10 / 11 (`x86_64` & `ARM64` `Setup.exe` Installers + Portable `.zip`)
@@ -289,6 +314,7 @@ export SQLITE_AMALGAMATION_DIR=/path/to/sqlite-amalgamation
 ```powershell
 # Builds Ferrite-0.3.0-windows-{x86_64,arm64}-setup.exe and portable .zip archives into dist\
 pwsh ./scripts/build-windows.ps1 -AllArch
+# Optional opt-in patent flags: -EnableVvc -EnablePatentHdr
 ```
 
 ### 5. Linux Desktop (`x86_64` & `arm64` `.deb`, `.rpm`, `.AppImage` & `.tar.gz`)
@@ -296,6 +322,7 @@ pwsh ./scripts/build-windows.ps1 -AllArch
 ```bash
 # Builds ferrite_0.3.0_{amd64,arm64}.deb, .rpm, .AppImage, and .tar.gz into dist/
 ./scripts/build-linux.sh --package
+# Optional opt-in patent flags: --enable-vvc --enable-patent-hdr
 ```
 
 ---

@@ -16,6 +16,8 @@
 param(
     [string]$Target = "x86_64-pc-windows-msvc",
     [switch]$AllArch,
+    [switch]$EnableVvc,
+    [switch]$EnablePatentHdr,
     [string]$Version = "0.3.0"
 )
 
@@ -43,7 +45,15 @@ function Find-Iscc {
 function Build-WinArch([string]$RustTarget, [string]$ArchLabel) {
     Write-Host "==> Building Ferrite for Windows $ArchLabel ($RustTarget)..."
     rustup target add $RustTarget
-    cargo build --release -p ferrite-windows --target $RustTarget
+    $FeatureList = @()
+    if ($EnableVvc) { $FeatureList += "vvc" }
+    if ($EnablePatentHdr) { $FeatureList += "patent-hdr" }
+    if ($FeatureList.Count -gt 0) {
+        $Joined = $FeatureList -join ","
+        cargo build --release -p ferrite-windows --target $RustTarget --features $Joined
+    } else {
+        cargo build --release -p ferrite-windows --target $RustTarget
+    }
 
     $StageDir = Join-Path $RootDir "build\windows-$RustTarget"
     $DistDir  = Join-Path $RootDir "dist"

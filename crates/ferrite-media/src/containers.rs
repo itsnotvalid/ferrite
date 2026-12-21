@@ -122,7 +122,20 @@ impl ContainerMetadata {
     }
 }
 
-/// Complete list of supported video container & elementary stream extensions (all 34 Infuse formats).
+/// Compile-time flag controlling active-patent `VVC / H.266` format support (`--features vvc`).
+pub const VVC_ENABLED: bool = cfg!(feature = "vvc");
+
+/// Complete list of supported video container & elementary stream extensions.
+/// (`h266` / `vvc` are excluded in default patent-clean releases; enable via `--features vvc`.)
+#[cfg(not(feature = "vvc"))]
+pub const VIDEO_EXTENSIONS: &[&str] = &[
+    "3gp", "3g2", "asf", "av1", "avi", "bdmv", "divx", "dvdmedia", "dvr-ms", "flv", "h264",
+    "h265", "hevc", "img", "iso", "m2ts", "m4v", "mkv", "mov", "mp4", "mpeg", "mpg", "mts",
+    "mxf", "ogm", "ogv", "rmvb", "strm", "strmlnk", "ts", "vc1", "vob", "vp8", "vp9", "webm",
+    "wmv", "wtv",
+];
+
+#[cfg(feature = "vvc")]
 pub const VIDEO_EXTENSIONS: &[&str] = &[
     "3gp", "3g2", "asf", "av1", "avi", "bdmv", "divx", "dvdmedia", "dvr-ms", "flv", "h264",
     "h265", "h266", "hevc", "img", "iso", "m2ts", "m4v", "mkv", "mov", "mp4", "mpeg", "mpg",
@@ -274,7 +287,7 @@ pub fn classify_media_path_or_magic(path_or_url: &str, head_bytes: &[u8]) -> Med
         },
         "mkv" | "webm" | "mp4" | "m4v" | "mov" | "avi" | "divx" | "asf" | "wmv" | "dvr-ms"
         | "wtv" | "mxf" | "ogm" | "ogv" | "rmvb" | "mpg" | "mpeg" | "3gp" | "3g2" | "h264"
-        | "h265" | "hevc" | "h266" | "vvc" | "av1" | "vp8" | "vp9" | "vc1" => {
+        | "h265" | "hevc" | "av1" | "vp8" | "vp9" | "vc1" => {
             let label = match ext.as_str() {
                 "mkv" => "Matroska (MKV)",
                 "webm" => "WebM",
@@ -289,7 +302,6 @@ pub fn classify_media_path_or_magic(path_or_url: &str, head_bytes: &[u8]) -> Med
                 "rmvb" => "RealMedia VBR",
                 "mpg" | "mpeg" => "MPEG-1/2 Program Stream",
                 "3gp" | "3g2" => "3GPP",
-                "vvc" | "h266" => "H.266 / VVC",
                 "hevc" | "h265" => "H.265 / HEVC",
                 "h264" => "H.264 / AVC",
                 "av1" => "AV1",
@@ -304,6 +316,28 @@ pub fn classify_media_path_or_magic(path_or_url: &str, head_bytes: &[u8]) -> Med
                 kind: MediaStreamKind::Video,
                 prefer_rust_pipeline: false,
                 is_lossless_audio: false,
+            }
+        }
+        "h266" | "vvc" => {
+            #[cfg(feature = "vvc")]
+            {
+                MediaFileInspection {
+                    extension: ext,
+                    container_label: "H.266 / VVC (Optional Patent Flag)".to_string(),
+                    kind: MediaStreamKind::Video,
+                    prefer_rust_pipeline: false,
+                    is_lossless_audio: false,
+                }
+            }
+            #[cfg(not(feature = "vvc"))]
+            {
+                MediaFileInspection {
+                    extension: ext,
+                    container_label: "H.266 / VVC (Disabled — build with --enable-vvc)".to_string(),
+                    kind: MediaStreamKind::Unknown,
+                    prefer_rust_pipeline: false,
+                    is_lossless_audio: false,
+                }
             }
         }
         "flac" | "alac" | "wav" | "aif" | "aiff" | "tta" | "pcm" | "thd" | "truehd" | "dtshd"
@@ -409,9 +443,115 @@ pub fn parse_strm_pointer(raw_text: &str) -> Option<StrmPointer> {
     })
 }
 
-/// Resolves a Blu-ray (`BDMV`) or DVD (`VIDEO_TS` / `.dvdmedia`) folder to its primary feature stream.
-pub fn resolve_disc_folder(dir: &Path) -> Option<PathBuf> {
+/// Encryption status detected on a Blu-ray (`BDMV`) or DVD (`VIDEO_TS`) folder.
+/// Ferrite ships **zero** `AACS` / `BD+` / `CSS` decryption code (`libaacs`, `libbdplus`, `libdvdcss`);
+/// users must supply external system decryption libraries if playing encrypted commercial discs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DiscEncryptionStatus {
+    Unencrypted,
+    EncryptedAacs,
+    EncryptedBdPlus,
+    EncryptedCss,
+}
+
+/// Checks a single DVD MPEG-PS VOB header slice (`2048`-byte packs) for `PES_scrambling_control != 0`.
+pub fn is_mpeg_ps_vob_css_scrambled(bytes: &[u8]) -> bool {
+    let mut off = 0usize;
+    while off + 24 <= bytes.len() {
+        // MPEG-2 pack start code `00 00 01 BA`, followed by pack header and first PES packet.
+        if bytes[off..off + 4] == [0x00, 0x00, 0x01, 0xBA] && (bytes[off + 20] & 0x30) != 0 {
+            return true;
+        }
+        off += 2048;
+    }
+    false
+}
+
+/// Inspects a Blu-ray or DVD directory for commercial `AACS`, `BD+`, or `CSS` encryption markers.
+pub fn detect_disc_encryption(dir: &Path) -> DiscEncryptionStatus {
     if !dir.is_dir() {
+        return DiscEncryptionStatus::Unencrypted;
+    }
+    let root = if dir
+        .file_name()
+        .and_then(|n| n.to_str())
+        .map(|s| s.eq_ignore_ascii_case("BDMV") || s.eq_ignore_ascii_case("VIDEO_TS"))
+        .unwrap_or(false)
+    {
+        dir.parent().unwrap_or(dir)
+    } else {
+        dir
+    };
+
+    if root.join("BDSVM").is_dir() || dir.join("BDSVM").is_dir() {
+        return DiscEncryptionStatus::EncryptedBdPlus;
+    }
+    if root.join("AACS").join("Unit_Key_RO.inf").exists()
+        || root.join("AACS").join("MKB_RO.inf").exists()
+        || root.join("AACS").is_dir()
+    {
+        return DiscEncryptionStatus::EncryptedAacs;
+    }
+
+    let vts_dir = if root.join("VIDEO_TS").is_dir() {
+        root.join("VIDEO_TS")
+    } else if dir
+        .file_name()
+        .and_then(|n| n.to_str())
+        .map(|s| s.eq_ignore_ascii_case("VIDEO_TS"))
+        .unwrap_or(false)
+    {
+        dir.to_path_buf()
+    } else {
+        return DiscEncryptionStatus::Unencrypted;
+    };
+
+    if let Ok(entries) = std::fs::read_dir(vts_dir) {
+        for ent in entries.flatten() {
+            let p = ent.path();
+            let fname = p
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("")
+                .to_ascii_uppercase();
+            if fname.starts_with("VTS_") && fname.ends_with(".VOB") && !fname.ends_with("_0.VOB") {
+                if let Ok(mut f) = std::fs::File::open(&p) {
+                    use std::io::Read;
+                    let mut buf = vec![0u8; 64 * 1024];
+                    if let Ok(n) = f.read(&mut buf) {
+                        if is_mpeg_ps_vob_css_scrambled(&buf[..n]) {
+                            return DiscEncryptionStatus::EncryptedCss;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    DiscEncryptionStatus::Unencrypted
+}
+
+/// Resolves an **unencrypted** Blu-ray (`BDMV`) or DVD (`VIDEO_TS` / `.dvdmedia`) folder
+/// to its primary feature stream, returning an explanatory error if `AACS`, `BD+`, or `CSS`
+/// encryption is detected.
+pub fn resolve_unencrypted_disc_title(dir: &Path) -> Result<Option<PathBuf>, &'static str> {
+    match detect_disc_encryption(dir) {
+        DiscEncryptionStatus::Unencrypted => Ok(resolve_disc_folder(dir)),
+        DiscEncryptionStatus::EncryptedAacs => Err(
+            "Encrypted Blu-ray (AACS) detected: Ferrite cuts AACS decryption from its core repo. Supply external libaacs via system libbluray/libmpv.",
+        ),
+        DiscEncryptionStatus::EncryptedBdPlus => Err(
+            "Encrypted Blu-ray (BD+) detected: Ferrite cuts BD+ decryption from its core repo. Supply external libbdplus via system libbluray/libmpv.",
+        ),
+        DiscEncryptionStatus::EncryptedCss => Err(
+            "Encrypted DVD (CSS) detected: Ferrite cuts CSS decryption from its core repo. Supply external libdvdcss via system libdvdnav/libmpv.",
+        ),
+    }
+}
+
+/// Resolves an **unencrypted** Blu-ray (`BDMV`) or DVD (`VIDEO_TS` / `.dvdmedia`) folder to its primary feature stream.
+pub fn resolve_disc_folder(dir: &Path) -> Option<PathBuf> {
+    if !dir.is_dir() || detect_disc_encryption(dir) != DiscEncryptionStatus::Unencrypted {
         return None;
     }
     let bdmv_stream = if dir.join("BDMV").join("STREAM").is_dir() {
@@ -770,16 +910,19 @@ fn parse_ebml_chapters(bytes: &[u8], meta: &mut ContainerMetadata) {
 fn friendly_mkv_codec(id: &str) -> String {
     match id {
         "V_MPEGH/ISO/HEVC" => "HEVC".to_string(),
+        #[cfg(feature = "vvc")]
         "V_MPEGI/ISO/VVC" => "VVC (H.266)".to_string(),
+        #[cfg(not(feature = "vvc"))]
+        "V_MPEGI/ISO/VVC" => "VVC/H.266 (Disabled — build with --enable-vvc)".to_string(),
         "V_MPEG4/ISO/AVC" => "H.264".to_string(),
         "V_AV1" => "AV1".to_string(),
         "V_VP9" => "VP9".to_string(),
         "V_VP8" => "VP8".to_string(),
         "V_MPEG2" => "MPEG-2".to_string(),
-        "A_TRUEHD" => "Dolby TrueHD".to_string(),
-        "A_EAC3" => "Dolby E-AC-3".to_string(),
-        "A_AC3" => "Dolby AC-3".to_string(),
-        "A_DTS" => "DTS".to_string(),
+        "A_TRUEHD" => "Dolby TrueHD (Core 7.1 / Passthrough)".to_string(),
+        "A_EAC3" => "E-AC-3".to_string(),
+        "A_AC3" => "AC-3".to_string(),
+        "A_DTS" => "DTS / DTS-HD MA (Core 7.1 / Passthrough)".to_string(),
         "A_FLAC" => "FLAC".to_string(),
         "A_OPUS" => "Opus".to_string(),
         "A_VORBIS" => "Ogg Vorbis".to_string(),
@@ -964,7 +1107,10 @@ fn parse_bmff_boxes(bytes: &[u8], meta: &mut ContainerMetadata, depth: u8) {
                             meta.tracks.push(ContainerTrack { kind: "video", codec_id: fcc_str, ..Default::default() });
                         }
                         b"vvc1" | b"vvi1" => {
+                            #[cfg(feature = "vvc")]
                             meta.video_codec.get_or_insert_with(|| "VVC (H.266)".to_string());
+                            #[cfg(not(feature = "vvc"))]
+                            meta.video_codec.get_or_insert_with(|| "VVC/H.266 (Disabled — build with --enable-vvc)".to_string());
                             meta.tracks.push(ContainerTrack { kind: "video", codec_id: fcc_str, ..Default::default() });
                         }
                         b"av01" => {
@@ -976,19 +1122,19 @@ fn parse_bmff_boxes(bytes: &[u8], meta: &mut ContainerMetadata, depth: u8) {
                             meta.tracks.push(ContainerTrack { kind: "video", codec_id: fcc_str, ..Default::default() });
                         }
                         b"ec-3" => {
-                            meta.audio_codec.get_or_insert_with(|| "Dolby E-AC-3".to_string());
+                            meta.audio_codec.get_or_insert_with(|| "E-AC-3".to_string());
                             meta.tracks.push(ContainerTrack { kind: "audio", codec_id: fcc_str, ..Default::default() });
                         }
                         b"ac-3" => {
-                            meta.audio_codec.get_or_insert_with(|| "Dolby AC-3".to_string());
+                            meta.audio_codec.get_or_insert_with(|| "AC-3".to_string());
                             meta.tracks.push(ContainerTrack { kind: "audio", codec_id: fcc_str, ..Default::default() });
                         }
                         b"ac-4" => {
-                            meta.audio_codec.get_or_insert_with(|| "Dolby AC-4".to_string());
+                            meta.audio_codec.get_or_insert_with(|| "AC-4 (Bitstream Passthrough Only)".to_string());
                             meta.tracks.push(ContainerTrack { kind: "audio", codec_id: fcc_str, ..Default::default() });
                         }
                         b"mlpa" => {
-                            meta.audio_codec.get_or_insert_with(|| "Dolby TrueHD".to_string());
+                            meta.audio_codec.get_or_insert_with(|| "Dolby TrueHD (Core 7.1 / Passthrough)".to_string());
                             meta.tracks.push(ContainerTrack { kind: "audio", codec_id: fcc_str, ..Default::default() });
                         }
                         b"dtsh" | b"dtsc" | b"dtsl" | b"dtse" => {

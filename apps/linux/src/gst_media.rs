@@ -21,11 +21,11 @@ use std::time::{Duration, Instant};
 
 use ferrite_core::{NetworkPolicy, ProxyRoutingMode, SmartRouter, StreamRoute};
 use ferrite_media::{
-    parse_hls_manifest, parse_hls_subtitle_renditions, probe_stream, resolve_relative_url,
-    select_best_variant_with_hdr, AudioCodec, AudioTrackInfo, ContainerFormat, EngineRoute,
-    HdrPreference, HlsLiveTracker, HlsManifest, IpFamilyPreference, MpvConfig, MpvRuntimeEngine,
-    PipelineEvent, SubtitleCue, SubtitleFormat, SubtitleTrackInfo, TsMediaSession, UdpEndpoint,
-    VideoCodec,
+    pack_iec61937_burst, parse_hls_manifest, parse_hls_subtitle_renditions, probe_stream,
+    requires_ffmpeg_fallback_for_path, resolve_relative_url, select_best_variant_with_hdr,
+    AudioCodec, AudioTrackInfo, ContainerFormat, EngineRoute, HdrPreference, HlsLiveTracker,
+    HlsManifest, IpFamilyPreference, MpvConfig, MpvRuntimeEngine, PipelineEvent, SubtitleCue,
+    SubtitleFormat, SubtitleTrackInfo, TsMediaSession, UdpEndpoint, VideoCodec,
 };
 
 use crate::curl_net::{http_get_bytes_with_policy, http_stream_chunks_with_policy};
@@ -672,6 +672,7 @@ unsafe fn build_rust_appsrc_graph(
     v_codec: VideoCodec,
     decode_mode: &str,
     a_codec: Option<AudioCodec>,
+    passthrough_audio: bool,
     lpcm_rate: u32,
     lpcm_channels: u8,
     paintable_slot: &Mutex<Option<usize>>,
@@ -692,6 +693,14 @@ unsafe fn build_rust_appsrc_graph(
     };
 
     let audio_branch: String = match a_codec {
+        Some(ac) if passthrough_audio && ac.supports_iec61937_passthrough() => {
+            // Direct IEC 61937 HDMI / S/PDIF compressed bitstream passthrough (Atmos/DTS:X/AC-4/TrueHD/DTS-HD)
+            " appsrc name=asrc is-live=true do-timestamp=true format=time caps=\"audio/x-iec958\" ! autoaudiosink".to_string()
+        }
+        Some(AudioCodec::Ac4) => {
+            // Dolby AC-4 has no open-source software decoder: cut from software decodebin.
+            String::new()
+        }
         Some(AudioCodec::AacLc)
         | Some(AudioCodec::HeAacV1)
         | Some(AudioCodec::HeAacV2)
@@ -699,6 +708,7 @@ unsafe fn build_rust_appsrc_graph(
             " appsrc name=asrc is-live=true do-timestamp=true format=time ! aacparse ! decodebin ! audioconvert ! audioresample ! autoaudiosink".to_string()
         }
         Some(AudioCodec::Ac3) | Some(AudioCodec::Eac3) | Some(AudioCodec::Eac3Atmos) => {
+            // Gracefully decodes 5.1/7.1 bed channels via GStreamer/FFmpeg (3D Atmos object layer cut in SW).
             " appsrc name=asrc is-live=true do-timestamp=true format=time ! ac3parse ! decodebin ! audioconvert ! audioresample ! autoaudiosink".to_string()
         }
         Some(AudioCodec::Mp2) | Some(AudioCodec::Mp3) => {
@@ -734,7 +744,7 @@ unsafe fn build_rust_appsrc_graph(
                 sr, ch
             )
         }
-        Some(AudioCodec::Ac4) | Some(AudioCodec::TrueHd) => {
+        Some(AudioCodec::TrueHd) => {
             " appsrc name=asrc is-live=true do-timestamp=true format=time ! decodebin ! audioconvert ! audioresample ! autoaudiosink".to_string()
         }
         None => String::new(),
@@ -847,9 +857,14 @@ fn run_gst_hybrid_worker(
         .map(|m| m.clone())
         .unwrap_or_else(|_| "off".to_string());
 
-    // Optional IINA-style runtime libmpv backend when explicitly selected and installed
-    if engine_pref == "mpv" && MpvRuntimeEngine::is_library_available() {
-        let active_route = &routes[preferred_idx.min(routes.len().saturating_sub(1))];
+    let primary_route = &routes[preferred_idx.min(routes.len().saturating_sub(1))];
+    let use_mpv = (engine_pref == "mpv"
+        || (engine_pref == "auto" && requires_ffmpeg_fallback_for_path(&primary_route.url)))
+        && MpvRuntimeEngine::is_library_available();
+
+    // Optional IINA-style runtime libmpv (FFmpeg libavcodec + libplacebo + libdovi + audio-spdif) backend
+    if use_mpv {
+        let active_route = primary_route;
         let cfg = MpvConfig {
             hwdec: decode_mode != "software",
             passthrough_audio: audio_out == "passthrough",
@@ -866,8 +881,12 @@ fn run_gst_hybrid_worker(
                     *slot = Some(mpv);
                 }
                 if let Ok(mut h) = hud_arc.lock() {
-                    h.engine_label = "LIBMPV (IINA-STYLE)".to_string();
-                    h.video_summary = "libmpv universal decoder".to_string();
+                    h.engine_label = if cfg.passthrough_audio {
+                        "LIBMPV + FFMPEG (HDMI PASSTHROUGH)".to_string()
+                    } else {
+                        "LIBMPV + FFMPEG (5.1/7.1 BED)".to_string()
+                    };
+                    h.video_summary = "libmpv / FFmpeg universal decoder".to_string();
                     h.audio_summary = audio_out.to_uppercase();
                     h.decode_badge = if cfg.hwdec { "HW".to_string() } else { "SW".to_string() };
                     h.network_badge = format!(
@@ -951,6 +970,7 @@ fn run_gst_hybrid_worker(
             &hdr_pref_arc,
             &decode_mode_arc,
             &engine_pref_arc,
+            audio_out == "passthrough",
             &sub_delay_arc,
             &pending_audio_track,
             &pending_subtitle_track,
@@ -996,6 +1016,7 @@ fn run_single_route_attempt(
     hdr_pref_arc: &Arc<Mutex<String>>,
     decode_mode_arc: &Arc<Mutex<String>>,
     engine_pref_arc: &Arc<Mutex<String>>,
+    passthrough_audio: bool,
     sub_delay_arc: &Arc<Mutex<i32>>,
     pending_audio_track: &Arc<Mutex<Option<usize>>>,
     pending_subtitle_track: &Arc<Mutex<Option<Option<usize>>>>,
@@ -1183,6 +1204,7 @@ fn run_single_route_attempt(
                                 vf.codec,
                                 &decode_mode_str,
                                 active_acodec,
+                                passthrough_audio,
                                 active_sample_rate,
                                 active_channels,
                                 paintable_slot,
@@ -1263,12 +1285,18 @@ fn run_single_route_attempt(
                         active_channels = fmt.channels;
                         if let Ok(mut h) = hud_arc.lock() {
                             h.audio_codec_name = af.codec.display_name().to_string();
-                            h.audio_summary = format!(
-                                "{} · {} kHz · {}ch",
-                                af.codec.display_name(),
-                                fmt.sample_rate / 1000,
-                                fmt.channels
-                            );
+                            h.audio_summary = if passthrough_audio && af.codec.supports_iec61937_passthrough() {
+                                format!("{} · IEC 61937 Passthrough", af.codec.display_name())
+                            } else if !af.codec.supports_software_decode() {
+                                "AC-4 (Enable HDMI Passthrough)".to_string()
+                            } else {
+                                format!(
+                                    "{} · {} kHz · {}ch",
+                                    af.codec.display_name(),
+                                    fmt.sample_rate / 1000,
+                                    fmt.channels
+                                )
+                            };
                         }
                     }
                     if active_acodec != Some(af.codec) {
@@ -1281,6 +1309,7 @@ fn run_single_route_attempt(
                                     vc,
                                     &decode_mode_str,
                                     active_acodec,
+                                    passthrough_audio,
                                     active_sample_rate,
                                     active_channels,
                                     paintable_slot,
@@ -1296,20 +1325,26 @@ fn run_single_route_attempt(
                     }
 
                     unsafe {
-                        match af.codec {
-                            AudioCodec::AacLc | AudioCodec::HeAacV1 | AudioCodec::HeAacV2 => {
-                                let adts = wrap_raw_aac_in_adts(&aac_asc, &af.data);
-                                push_slice_to_appsrc(api, graph.asrc, &adts);
+                        if passthrough_audio && af.codec.supports_iec61937_passthrough() {
+                            if let Some(burst) = pack_iec61937_burst(af) {
+                                push_slice_to_appsrc(api, graph.asrc, &burst);
                             }
-                            AudioCodec::Flac if !aac_asc.is_empty() && af.new_format.is_some() => {
-                                let mut with_hdr =
-                                    Vec::with_capacity(aac_asc.len() + af.data.len());
-                                with_hdr.extend_from_slice(&aac_asc);
-                                with_hdr.extend_from_slice(&af.data);
-                                push_slice_to_appsrc(api, graph.asrc, &with_hdr);
-                            }
-                            _ => {
-                                push_slice_to_appsrc(api, graph.asrc, &af.data);
+                        } else if af.codec.supports_software_decode() {
+                            match af.codec {
+                                AudioCodec::AacLc | AudioCodec::HeAacV1 | AudioCodec::HeAacV2 => {
+                                    let adts = wrap_raw_aac_in_adts(&aac_asc, &af.data);
+                                    push_slice_to_appsrc(api, graph.asrc, &adts);
+                                }
+                                AudioCodec::Flac if !aac_asc.is_empty() && af.new_format.is_some() => {
+                                    let mut with_hdr =
+                                        Vec::with_capacity(aac_asc.len() + af.data.len());
+                                    with_hdr.extend_from_slice(&aac_asc);
+                                    with_hdr.extend_from_slice(&af.data);
+                                    push_slice_to_appsrc(api, graph.asrc, &with_hdr);
+                                }
+                                _ => {
+                                    push_slice_to_appsrc(api, graph.asrc, &af.data);
+                                }
                             }
                         }
                     }

@@ -15,14 +15,16 @@ pub mod ts;
 pub mod video;
 
 pub use audio::{
-    AdtsAudioFramer, AudioCodec, AudioFormat, BroadcastAudioFramer, NormalizedAudioFrame,
+    pack_iec61937_burst, AdtsAudioFramer, AudioCodec, AudioFormat, BroadcastAudioFramer,
+    NormalizedAudioFrame,
 };
 pub use containers::{
-    classify_media_path_or_magic, extract_extension, inspect_ebml_mkv, inspect_isobmff_mp4,
-    is_audio_extension, is_iso_or_udf_magic, is_media_extension, is_subtitle_extension,
-    is_video_extension, parse_strm_pointer, resolve_disc_folder, ChapterMarker,
-    ContainerMetadata, ContainerTrack, MediaFileInspection, MediaStreamKind, StrmPointer,
-    AUDIO_EXTENSIONS, SUBTITLE_EXTENSIONS, VIDEO_EXTENSIONS,
+    classify_media_path_or_magic, detect_disc_encryption, extract_extension, inspect_ebml_mkv,
+    inspect_isobmff_mp4, is_audio_extension, is_iso_or_udf_magic, is_media_extension,
+    is_mpeg_ps_vob_css_scrambled, is_subtitle_extension, is_video_extension, parse_strm_pointer,
+    resolve_disc_folder, resolve_unencrypted_disc_title, ChapterMarker, ContainerMetadata,
+    ContainerTrack, DiscEncryptionStatus, MediaFileInspection, MediaStreamKind, StrmPointer,
+    AUDIO_EXTENSIONS, SUBTITLE_EXTENSIONS, VIDEO_EXTENSIONS, VVC_ENABLED,
 };
 pub use flv::FlvDemuxer;
 pub use hls::{
@@ -30,7 +32,7 @@ pub use hls::{
     select_best_variant_with_hdr, HdrPreference, HlsLiveTracker, HlsManifest, HlsMediaPlaylist,
     HlsSegment, HlsSubtitleRendition, HlsVariant,
 };
-pub use mpv_backend::{MpvConfig, MpvRuntimeEngine};
+pub use mpv_backend::{requires_ffmpeg_fallback_for_path, MpvConfig, MpvRuntimeEngine};
 pub use pipeline::{LiveRateController, PipelineEvent, TsMediaSession};
 pub use probe::{detect_mpeg_ts_sync, probe_stream, ContainerFormat, EngineRoute, FallbackReason};
 pub use rtp_udp::{
@@ -44,8 +46,9 @@ pub use subtitles::{
 };
 pub use ts::{AudioTrackInfo, DemuxPacket, MpegTsDemuxer, PtsUnwrapper, TsDemuxStats};
 pub use video::{
-    classify_itu_t_t35_hdr, split_annex_b_nals, HdrFormat, HdrStaticMetadata,
-    NormalizedVideoFrame, VideoBitstreamNormalizer, VideoCodec, VideoColorimetry, VideoFormat,
+    classify_itu_t_t35_hdr, is_supported_single_layer_dovi_profile, split_annex_b_nals, HdrFormat,
+    HdrStaticMetadata, NormalizedVideoFrame, VideoBitstreamNormalizer, VideoCodec,
+    VideoColorimetry, VideoFormat, PATENT_HDR_ENABLED,
 };
 
 #[cfg(test)]
@@ -441,23 +444,37 @@ mod tests {
 
     #[test]
     fn hdr_sei_and_av1_colorimetry_detects_hdr10_hdr10plus_hlg_vivid_dovi() {
-        // 1. ITU-T T.35 dynamic HDR classifiers
+        // 1. ITU-T T.35 dynamic HDR classifiers (SL-HDR & HDR Vivid gated behind `--features patent-hdr`)
         assert_eq!(
             classify_itu_t_t35_hdr(&[0xB5, 0x00, 0x3C, 0x00, 0x01, 0x04, 0x01]),
             Some(HdrFormat::Hdr10Plus)
         );
         assert_eq!(
-            classify_itu_t_t35_hdr(&[0x26, 0x00, 0x04, 0x00, 0x05, 0x01]),
-            Some(HdrFormat::HdrVivid)
-        );
-        assert_eq!(
             classify_itu_t_t35_hdr(&[0xB5, 0x00, 0x3B, 0x00, 0x00]),
             Some(HdrFormat::DolbyVision)
         );
-        assert_eq!(
-            classify_itu_t_t35_hdr(&[0xB5, 0x00, 0x3A, 0x01]),
-            Some(HdrFormat::SlHdr)
-        );
+        #[cfg(feature = "patent-hdr")]
+        {
+            assert_eq!(
+                classify_itu_t_t35_hdr(&[0x26, 0x00, 0x04, 0x00, 0x05, 0x01]),
+                Some(HdrFormat::HdrVivid)
+            );
+            assert_eq!(
+                classify_itu_t_t35_hdr(&[0xB5, 0x00, 0x3A, 0x01]),
+                Some(HdrFormat::SlHdr)
+            );
+        }
+        #[cfg(not(feature = "patent-hdr"))]
+        {
+            assert_eq!(
+                classify_itu_t_t35_hdr(&[0x26, 0x00, 0x04, 0x00, 0x05, 0x01]),
+                None
+            );
+            assert_eq!(
+                classify_itu_t_t35_hdr(&[0xB5, 0x00, 0x3A, 0x01]),
+                None
+            );
+        }
 
         // 2. HEVC Prefix SEI (137 MDCV 1000 nits + 144 CLL MaxCLL=1000/MaxFALL=400) -> HDR10 + 25B Android CTA-861.3
         let vps = [0x40u8, 0x01, 0x0C, 0x01, 0xFF, 0xFF, 0x02, 0x20, 0x00, 0x00, 0x03, 0x00, 0xB0, 0x00, 0x00, 0x03, 0x00, 0x00, 0x03, 0x00, 0x96, 0xAC, 0x09];
@@ -532,7 +549,8 @@ mod tests {
         assert_eq!(vf_hlg.colorimetry.transfer_characteristics, 18);
         assert_eq!(vf_hlg.hdr_badge(), "HLG · BT.2100");
 
-        // 5. Dolby Vision RPU (`nal_type == 62` -> `0x7C, 0x01`) preserved in HVCC output + PMT Profile 8
+        // 5. Dolby Vision single-layer Profile 8 RPU (`nal_type == 62`) preserved;
+        //    Profile 7 FEL (`UNSPEC63` -> `0x7E, 0x01`) is dropped and falls back to HDR10!
         let mut norm_dv = VideoBitstreamNormalizer::new(VideoCodec::Hevc);
         norm_dv.set_dolby_vision_hint(Some(8));
         let rpu_nal = [0x7Cu8, 0x01, 0x19, 0x08, 0x44];
@@ -548,12 +566,23 @@ mod tests {
         assert_eq!(vf_dv.hdr_badge(), "Dolby Vision P8");
         assert!(f_dv.avcc_hvcc_data.ends_with(&rpu_nal));
 
+        let mut norm_p7 = VideoBitstreamNormalizer::new(VideoCodec::Hevc);
+        norm_p7.set_dolby_vision_hint(Some(7));
+        let fel_nal = [0x7Eu8, 0x01, 0xDE, 0xAD, 0xBE];
+        let mut au_p7 = Vec::new();
+        for nal in [&vps[..], &sps[..], &pps[..], &sei_hdr10[..], &idr[..], &rpu_nal[..], &fel_nal[..]] {
+            au_p7.extend_from_slice(&[0, 0, 0, 1]);
+            au_p7.extend_from_slice(nal);
+        }
+        let f_p7 = norm_p7.push_annex_b_access_unit(&au_p7, 90_000, None).unwrap();
+        let vf_p7 = f_p7.new_format.unwrap();
+        assert_eq!(vf_p7.hdr_format, HdrFormat::Hdr10);
+        assert_eq!(vf_p7.dolby_vision_profile, None);
+        assert!(!f_p7.avcc_hvcc_data.windows(fel_nal.len()).any(|w| w == fel_nal));
+        assert!(!f_p7.avcc_hvcc_data.windows(rpu_nal.len()).any(|w| w == rpu_nal));
+
         // 6. AV1 10-bit PQ OBU_SEQUENCE_HEADER + OBU_METADATA(HDR_CLL) + OBU_FRAME(KEY_FRAME)
         // Build reduced_still_picture=1 AV1 SeqHdr for compact bit-exact test:
-        // seq_profile=0(3b), still=0(1b), reduced=1(1b), level=13(5b) -> 000_0_1_01101
-        // fw_bits_m1=11(4b -> 12b), fh_bits_m1=11(4b -> 12b), w_m1=3839(12b), h_m1=2159(12b)
-        // 128sb=1, filt_intra=1, edge=1, superres=0, cdef=1, rest=1 (6b)
-        // high_bitdepth=1(1b -> 10-bit), mono=0(1b), color_desc=1(1b), cp=9(8b), tc=16(8b), mc=9(8b), range=0(1b)
         let seq_payload: [u8; 12] = [
             0b0000_1011,
             0b01_1011_10,
@@ -568,13 +597,10 @@ mod tests {
             0b0000_0000,
             0x00,
         ];
-        //Wait: let's verify bit offsets cleanly or test OBU_METADATA + sequence header framing:
         let mut av1_au = Vec::new();
-        // OBU_SEQUENCE_HEADER (type=1 -> 0x0A with has_size=1), size=12
         av1_au.push(0x0A);
         av1_au.push(seq_payload.len() as u8);
         av1_au.extend_from_slice(&seq_payload);
-        // OBU_METADATA (type=5 -> 0x2A), size=5: meta_type=1 (HDR_CLL), max_cll=1200, max_fall=350
         av1_au.extend_from_slice(&[0x2A, 5, 1]);
         av1_au.extend_from_slice(&1200u16.to_be_bytes());
         av1_au.extend_from_slice(&350u16.to_be_bytes());
@@ -587,7 +613,10 @@ mod tests {
         let f_av1 = norm_av1.push_annex_b_access_unit(&av1_au, 90_000, None).unwrap();
         let vf_av1 = f_av1.new_format.unwrap();
         assert_eq!(vf_av1.codec, VideoCodec::Av1);
+        #[cfg(feature = "patent-hdr")]
         assert_eq!(vf_av1.hdr_format, HdrFormat::HdrVivid);
+        #[cfg(not(feature = "patent-hdr"))]
+        assert_eq!(vf_av1.hdr_format, HdrFormat::Hdr10);
         assert_eq!(vf_av1.hdr_static.max_cll, 1200);
         assert_eq!(vf_av1.hdr_static.max_fall, 350);
     }
@@ -800,7 +829,16 @@ mod tests {
         // 2. Universal container extensions coverage
         assert!(is_video_extension("mkv"));
         assert!(is_video_extension("rmvb"));
-        assert!(is_video_extension("vvc"));
+        #[cfg(feature = "vvc")]
+        {
+            assert!(is_video_extension("vvc"));
+            assert!(is_video_extension("h266"));
+        }
+        #[cfg(not(feature = "vvc"))]
+        {
+            assert!(!is_video_extension("vvc"));
+            assert!(!is_video_extension("h266"));
+        }
         assert!(is_video_extension("wtv"));
         assert!(is_video_extension("bdmv"));
         assert!(is_audio_extension("tta"));
@@ -859,7 +897,7 @@ mod tests {
         assert_eq!(meta.container, "MKV");
         assert_eq!(meta.title.as_deref(), Some("Oceanic"));
         assert_eq!(meta.video_codec.as_deref(), Some("HEVC"));
-        assert_eq!(meta.audio_codec.as_deref(), Some("Dolby TrueHD"));
+        assert_eq!(meta.audio_codec.as_deref(), Some("Dolby TrueHD (Core 7.1 / Passthrough)"));
         assert_eq!(meta.detect_intro_window(), Some((10_000, 95_000)));
         assert_eq!(meta.detect_credits_window(), Some((1_300_000, 1_420_000)));
 
@@ -930,5 +968,94 @@ mod tests {
         let mut cursor = std::io::Cursor::new(&sample);
         let hash = compute_opensubtitles_hash_reader(&mut cursor, sample.len() as u64).unwrap();
         assert_eq!(hash.len(), 16);
+    }
+
+    #[test]
+    fn codec_licensing_policy_iec61937_passthrough_and_disc_encryption() {
+        // 1. Tier 1 software decode cut: Dolby AC-4 is passthrough-only
+        assert!(!AudioCodec::Ac4.supports_software_decode());
+        assert!(AudioCodec::Ac4.supports_iec61937_passthrough());
+        assert!(AudioCodec::Ac3.supports_software_decode());
+        assert!(AudioCodec::Eac3.supports_software_decode());
+        assert!(AudioCodec::Eac3Atmos.supports_software_decode());
+        assert!(AudioCodec::TrueHd.supports_software_decode());
+        assert!(AudioCodec::Dts.supports_software_decode());
+        assert!(AudioCodec::DtsHd.supports_software_decode());
+        assert!(!AudioCodec::Flac.supports_iec61937_passthrough());
+
+        // 2. E-AC-3 Atmos emits a clean 5-byte 5.1/7.1 bed `dec3` cookie (no JOC SW object extension)
+        //    while keeping the raw syncframe intact for IEC 61937 HDMI passthrough.
+        let mut eac3_sync = vec![0x0Bu8, 0x77, 0x00, 0x0F, 0xBF, 0x80]; // frmsiz=15 -> 32 bytes, strmtyp=0, fscod=0 (48kHz), numblkscod=3 (6 blocks)
+        eac3_sync.resize(32, 0x00);
+        eac3_sync[5] = 16 << 3; // bsid=16 (E-AC-3)
+        let mut framer = BroadcastAudioFramer::new();
+        let eac3_frames = framer.push_pes(AudioCodec::Eac3Atmos, &eac3_sync, 90_000);
+        assert_eq!(eac3_frames.len(), 1);
+        assert_eq!(eac3_frames[0].codec, AudioCodec::Eac3Atmos);
+        assert_eq!(eac3_frames[0].new_format.as_ref().unwrap().magic_cookie.len(), 5);
+
+        // 3. IEC 61937 compressed bitstream burst framing (`Pa=0xF872`, `Pb=0x4E1F`)
+        let burst_cases = [
+            (AudioCodec::Ac3, 0x0001u16, 6_144usize),
+            (AudioCodec::Eac3Atmos, 0x0015u16, 24_576usize),
+            (AudioCodec::Ac4, 0x0017u16, 24_576usize),
+            (AudioCodec::DtsHd, 0x0011u16, 32_768usize),
+            (AudioCodec::TrueHd, 0x0016u16, 61_440usize),
+        ];
+        for (codec, expected_pc, expected_len) in burst_cases {
+            let f = NormalizedAudioFrame {
+                codec,
+                data: vec![0x11, 0x22, 0x33, 0x44],
+                pts_90k: 0,
+                sample_count: 1536,
+                new_format: None,
+            };
+            let burst = pack_iec61937_burst(&f).expect("expected IEC 61937 burst");
+            assert_eq!(burst.len(), expected_len);
+            assert_eq!(u16::from_le_bytes([burst[0], burst[1]]), 0xF872);
+            assert_eq!(u16::from_le_bytes([burst[2], burst[3]]), 0x4E1F);
+            assert_eq!(u16::from_le_bytes([burst[4], burst[5]]), expected_pc);
+            // Payload words are byte-swapped into 16-bit big-endian wire order
+            assert_eq!(&burst[8..12], &[0x22, 0x11, 0x44, 0x33]);
+        }
+
+        // 4. Runtime FFmpeg/libmpv fallback helper covers Tier 3 legacy video & unencrypted disc paths
+        assert!(requires_ffmpeg_fallback_for_path("/nas/movie.rmvb"));
+        assert!(requires_ffmpeg_fallback_for_path("/nas/clip.wmv"));
+        assert!(requires_ffmpeg_fallback_for_path("/nas/old.divx"));
+        assert!(requires_ffmpeg_fallback_for_path("/nas/disc/BDMV/STREAM/00000.m2ts") == false);
+        assert!(requires_ffmpeg_fallback_for_path("/nas/disc.iso"));
+        assert!(requires_ffmpeg_fallback_for_path("/nas/audio.truehd"));
+
+        // 5. Cut AACS/BD+/CSS decryption: detect CSS scrambling & AACS/BD+ directories
+        let mut clean_vob = vec![0u8; 2048];
+        clean_vob[0..4].copy_from_slice(&[0x00, 0x00, 0x01, 0xBA]);
+        assert!(!is_mpeg_ps_vob_css_scrambled(&clean_vob));
+
+        let mut css_vob = clean_vob.clone();
+        css_vob[20] = 0x30; // PES_scrambling_control != 0
+        assert!(is_mpeg_ps_vob_css_scrambled(&css_vob));
+
+        let tmp_base = std::env::temp_dir().join(format!("ferrite_disc_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp_base);
+        let unenc_bdmv = tmp_base.join("unenc/BDMV/STREAM");
+        std::fs::create_dir_all(&unenc_bdmv).unwrap();
+        let main_m2ts = unenc_bdmv.join("00000.m2ts");
+        std::fs::write(&main_m2ts, vec![0u8; 32]).unwrap();
+        assert_eq!(detect_disc_encryption(&tmp_base.join("unenc")), DiscEncryptionStatus::Unencrypted);
+        assert_eq!(resolve_unencrypted_disc_title(&tmp_base.join("unenc")).unwrap(), Some(main_m2ts));
+
+        let aacs_dir = tmp_base.join("enc_aacs");
+        std::fs::create_dir_all(aacs_dir.join("BDMV/STREAM")).unwrap();
+        std::fs::create_dir_all(aacs_dir.join("AACS")).unwrap();
+        std::fs::write(aacs_dir.join("AACS/Unit_Key_RO.inf"), b"key").unwrap();
+        assert_eq!(detect_disc_encryption(&aacs_dir), DiscEncryptionStatus::EncryptedAacs);
+        assert!(resolve_unencrypted_disc_title(&aacs_dir).is_err());
+
+        let bdplus_dir = tmp_base.join("enc_bdplus");
+        std::fs::create_dir_all(bdplus_dir.join("BDSVM")).unwrap();
+        assert_eq!(detect_disc_encryption(&bdplus_dir), DiscEncryptionStatus::EncryptedBdPlus);
+        assert!(resolve_unencrypted_disc_title(&bdplus_dir).is_err());
+        let _ = std::fs::remove_dir_all(&tmp_base);
     }
 }

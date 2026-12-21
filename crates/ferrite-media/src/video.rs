@@ -90,6 +90,20 @@ impl HdrFormat {
     }
 }
 
+/// Compile-time flag controlling active-patent dynamic HDR metadata (`SL-HDR` & `HDR Vivid`).
+pub const PATENT_HDR_ENABLED: bool = cfg!(feature = "patent-hdr");
+
+/// Returns `true` only for single-layer Dolby Vision profiles supported by open-source
+/// `libdovi` + `libplacebo` tone-mapping pipelines (Profiles `5`, `8`, and AV1 `10`, or unspecified).
+/// Dual-layer UHD Blu-ray **Profile 7 FEL/MEL** (and legacy dual-layer `4`/`6`) are explicitly cut
+/// and gracefully fall back to the 10-bit `HDR10` base layer.
+pub fn is_supported_single_layer_dovi_profile(profile: Option<u8>) -> bool {
+    match profile {
+        None | Some(5) | Some(8) | Some(10) => true,
+        Some(_) => false,
+    }
+}
+
 /// ISO/IEC 23091-2 (CICP) Video Colorimetry extracted from H.264/HEVC VUI or AV1 `color_config`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct VideoColorimetry {
@@ -269,6 +283,7 @@ pub struct VideoBitstreamNormalizer {
 
     // Accumulated container / SEI / OBU HDR signaling & CEA-608 closed captions
     container_dv_profile: Option<u8>,
+    unsupported_dv_fel: bool,
     sei_alt_transfer: Option<u8>,
     dynamic_hdr_override: Option<HdrFormat>,
     hdr_static: HdrStaticMetadata,
@@ -290,6 +305,7 @@ impl VideoBitstreamNormalizer {
             has_seen_keyframe: false,
             drop_hevc_rasl: false,
             container_dv_profile: None,
+            unsupported_dv_fel: false,
             sei_alt_transfer: None,
             dynamic_hdr_override: None,
             hdr_static: HdrStaticMetadata::default(),
@@ -300,6 +316,17 @@ impl VideoBitstreamNormalizer {
     }
 
     pub fn set_dolby_vision_hint(&mut self, profile: Option<u8>) {
+        if !is_supported_single_layer_dovi_profile(profile) {
+            // Cut dual-layer UHD Blu-ray Profile 7 FEL (and legacy 4/6): keep 10-bit HDR10 base layer only.
+            self.unsupported_dv_fel = true;
+            self.container_dv_profile = None;
+            if self.dynamic_hdr_override == Some(HdrFormat::DolbyVision) {
+                self.dynamic_hdr_override = None;
+                self.format_dirty = true;
+            }
+            return;
+        }
+        self.unsupported_dv_fel = false;
         if self.dynamic_hdr_override != Some(HdrFormat::DolbyVision)
             || (profile.is_some() && self.container_dv_profile != profile)
         {
@@ -665,13 +692,22 @@ impl VideoBitstreamNormalizer {
                     let _ = self.ingest_sei_rbsp(&rbsp);
                     sample_nals.push(nal);
                 }
-                62 | 63 => {
-                    // Preserve Dolby Vision RPU (`UNSPEC62`) and Enhancement Layer (`UNSPEC63`) NAL units!
-                    if self.dynamic_hdr_override != Some(HdrFormat::DolbyVision) {
-                        self.dynamic_hdr_override = Some(HdrFormat::DolbyVision);
-                        self.format_dirty = true;
+                62 => {
+                    // Single-layer Dolby Vision RPU (`UNSPEC62`): preserve only for P5/P8/P10.
+                    // Dual-layer Profile 7 FEL falls back cleanly to its 10-bit HDR10 base layer.
+                    if !self.unsupported_dv_fel
+                        && is_supported_single_layer_dovi_profile(self.container_dv_profile)
+                    {
+                        if self.dynamic_hdr_override != Some(HdrFormat::DolbyVision) {
+                            self.dynamic_hdr_override = Some(HdrFormat::DolbyVision);
+                            self.format_dirty = true;
+                        }
+                        sample_nals.push(nal);
                     }
-                    sample_nals.push(nal);
+                }
+                63 => {
+                    // Cut Dolby Vision Profile 7 FEL / Enhancement Layer (`UNSPEC63`):
+                    // dual-layer 12-bit reconstruction requires proprietary Dolby logic.
                 }
                 _ => {}
             }
@@ -966,6 +1002,7 @@ pub fn classify_itu_t_t35_hdr(msg: &[u8]) -> Option<HdrFormat> {
             None
         }
         (0xB5, 0x003B) => Some(HdrFormat::DolbyVision),
+        #[cfg(feature = "patent-hdr")]
         (0x26, 0x0004) => {
             if rest.len() >= 4 && matches!(u16::from_be_bytes([rest[2], rest[3]]), 0x0005 | 0x0006)
             {
@@ -973,6 +1010,7 @@ pub fn classify_itu_t_t35_hdr(msg: &[u8]) -> Option<HdrFormat> {
             }
             None
         }
+        #[cfg(feature = "patent-hdr")]
         (0xB5 | 0x26, 0x003A) => Some(HdrFormat::SlHdr),
         _ => None,
     }

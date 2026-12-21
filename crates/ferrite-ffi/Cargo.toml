@@ -15,3 +15,8 @@ path = "src/lib.rs"
 [dependencies]
 ferrite-core = { path = "../ferrite-core" }
 ferrite-media = { path = "../ferrite-media" }
+
+[features]
+default = []
+vvc = ["ferrite-media/vvc"]
+patent-hdr = ["ferrite-media/patent-hdr"]

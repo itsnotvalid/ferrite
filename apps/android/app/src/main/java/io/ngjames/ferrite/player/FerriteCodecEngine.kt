@@ -109,6 +109,8 @@ class FerriteCodecEngine(private val appContext: Context) {
     @Volatile private var subtitleDelayMs: Int = 0
     @Volatile private var activeSubtitleTrackIdx: Int = 0
     @Volatile private var directLpcmMode: Boolean = false
+    @Volatile private var directPassthroughMode: Boolean = false
+    @Volatile private var activeAudioOutputMode: String = "auto"
 
     @Volatile private var currentSurface: Surface? = null
     @Volatile private var offscreenVideoSuspended: Boolean = false
@@ -140,7 +142,8 @@ class FerriteCodecEngine(private val appContext: Context) {
         proxyUrl: String = "",
         subtitlesEnabled: Boolean = true,
         subtitleDelayMs: Int = 0,
-        targetBufferMs: Double = 550.0
+        targetBufferMs: Double = 550.0,
+        audioOutputMode: String = "auto"
     ) {
         stop()
         activeHdrPreference = hdrPreference
@@ -149,6 +152,7 @@ class FerriteCodecEngine(private val appContext: Context) {
         activeIpStackMode = ipStackMode.lowercase()
         activeProxyMode = proxyMode.lowercase()
         activeProxyUrl = proxyUrl
+        activeAudioOutputMode = audioOutputMode.lowercase()
         this.subtitlesEnabled = subtitlesEnabled
         this.subtitleDelayMs = subtitleDelayMs
         activeSubtitleTrackIdx = if (subtitlesEnabled) 0 else -1
@@ -159,6 +163,7 @@ class FerriteCodecEngine(private val appContext: Context) {
         hlsSubtitleRenditions = emptyList()
         synchronized(fetchedVttUrls) { fetchedVttUrls.clear() }
         directLpcmMode = false
+        directPassthroughMode = false
 
         running.set(true)
         paused.set(false)
@@ -721,11 +726,11 @@ class FerriteCodecEngine(private val appContext: Context) {
                             baseWallNs = System.nanoTime()
                         }
                         highestInputPtsUs = maxOf(highestInputPtsUs, ptsUs)
-                        if (directLpcmMode && payloadLen > 0) {
-                            val pcmSlice = directBuf.duplicate()
-                            pcmSlice.position(24)
-                            pcmSlice.limit(24 + payloadLen.coerceAtMost(pcmSlice.capacity() - 24))
-                            audioTrack?.write(pcmSlice, pcmSlice.remaining(), AudioTrack.WRITE_NON_BLOCKING)
+                        if ((directLpcmMode || directPassthroughMode) && payloadLen > 0) {
+                            val rawSlice = directBuf.duplicate()
+                            rawSlice.position(24)
+                            rawSlice.limit(24 + payloadLen.coerceAtMost(rawSlice.capacity() - 24))
+                            audioTrack?.write(rawSlice, rawSlice.remaining(), AudioTrack.WRITE_NON_BLOCKING)
                             currentPlayedPtsUs = maxOf(currentPlayedPtsUs, ptsUs)
                         } else {
                             queueCodecSample(
@@ -1039,6 +1044,7 @@ class FerriteCodecEngine(private val appContext: Context) {
     ): String {
         try { audioCodec?.run { stop(); release() } } catch (_: Throwable) {}
         audioCodec = null
+        directPassthroughMode = false
 
         if (codecId == NativeBridge.AUDIO_CODEC_LPCM) {
             directLpcmMode = true
@@ -1047,22 +1053,49 @@ class FerriteCodecEngine(private val appContext: Context) {
         }
         directLpcmMode = false
 
+        // 1. Direct HDMI / eARC compressed bitstream passthrough for surround/object/AC-4 audio
+        if (activeAudioOutputMode == "passthrough") {
+            val ptEnc = when (codecId) {
+                NativeBridge.AUDIO_CODEC_AC3 -> AudioFormat.ENCODING_AC3 to "AC-3 Passthrough"
+                NativeBridge.AUDIO_CODEC_EAC3 -> AudioFormat.ENCODING_E_AC3 to "E-AC-3 Passthrough"
+                NativeBridge.AUDIO_CODEC_EAC3_ATMOS ->
+                    (if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) AudioFormat.ENCODING_E_AC3_JOC else AudioFormat.ENCODING_E_AC3) to "Atmos (E-AC-3 JOC) Passthrough"
+                NativeBridge.AUDIO_CODEC_DTS -> AudioFormat.ENCODING_DTS to "DTS Passthrough"
+                NativeBridge.AUDIO_CODEC_DTS_HD -> AudioFormat.ENCODING_DTS_HD to "DTS-HD / DTS:X Passthrough"
+                NativeBridge.AUDIO_CODEC_TRUEHD ->
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N_MR1) AudioFormat.ENCODING_DOLBY_TRUEHD to "TrueHD Passthrough" else null
+                NativeBridge.AUDIO_CODEC_AC4 ->
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) AudioFormat.ENCODING_AC4 to "AC-4 Passthrough" else null
+                else -> null
+            }
+            if (ptEnc != null && ensurePassthroughAudioTrack(ptEnc.first, sampleRate, channels)) {
+                directPassthroughMode = true
+                return "${ptEnc.second} · ${sampleRate / 1000} kHz"
+            }
+        }
+
+        // 2. Cut AC-4 from software decoding (no complete open-source software decoder exists)
+        if (codecId == NativeBridge.AUDIO_CODEC_AC4) {
+            return "AC-4 (Enable HDMI Passthrough)"
+        }
+
+        // 3. Software / OS bed-channel decode (Atmos decodes strictly as 5.1/7.1 E-AC-3 bed;
+        //    TrueHD / DTS-HD MA decode core 7.1 bed channels cleanly when supported by device).
         val (primaryMime, fallbackMime, label) = when (codecId) {
             NativeBridge.AUDIO_CODEC_AAC_LC -> Triple(MediaFormat.MIMETYPE_AUDIO_AAC, null, "AAC-LC")
             NativeBridge.AUDIO_CODEC_HE_AAC_V1 -> Triple(MediaFormat.MIMETYPE_AUDIO_AAC, null, "HE-AAC v1")
             NativeBridge.AUDIO_CODEC_HE_AAC_V2 -> Triple(MediaFormat.MIMETYPE_AUDIO_AAC, null, "HE-AAC v2")
             NativeBridge.AUDIO_CODEC_MP3 -> Triple(MediaFormat.MIMETYPE_AUDIO_MPEG, null, "MP3")
             NativeBridge.AUDIO_CODEC_MP2 -> Triple("audio/mpeg-L2", MediaFormat.MIMETYPE_AUDIO_MPEG, "MP2")
-            NativeBridge.AUDIO_CODEC_AC3 -> Triple(MediaFormat.MIMETYPE_AUDIO_AC3, null, "Dolby AC-3")
-            NativeBridge.AUDIO_CODEC_EAC3 -> Triple(MediaFormat.MIMETYPE_AUDIO_EAC3, null, "Dolby E-AC-3")
+            NativeBridge.AUDIO_CODEC_AC3 -> Triple(MediaFormat.MIMETYPE_AUDIO_AC3, null, "AC-3")
+            NativeBridge.AUDIO_CODEC_EAC3 -> Triple(MediaFormat.MIMETYPE_AUDIO_EAC3, null, "E-AC-3")
             NativeBridge.AUDIO_CODEC_EAC3_ATMOS ->
-                Triple(MediaFormat.MIMETYPE_AUDIO_EAC3_JOC, MediaFormat.MIMETYPE_AUDIO_EAC3, "Dolby Atmos (E-AC-3 JOC)")
-            NativeBridge.AUDIO_CODEC_AC4 -> Triple("audio/ac4", null, "Dolby AC-4")
+                Triple(MediaFormat.MIMETYPE_AUDIO_EAC3, null, "E-AC-3 (5.1/7.1 Bed)")
             NativeBridge.AUDIO_CODEC_DTS -> Triple("audio/vnd.dts", null, "DTS")
-            NativeBridge.AUDIO_CODEC_DTS_HD -> Triple("audio/vnd.dts.hd", "audio/vnd.dts", "DTS-HD")
+            NativeBridge.AUDIO_CODEC_DTS_HD -> Triple("audio/vnd.dts.hd", "audio/vnd.dts", "DTS-HD MA (Core 7.1)")
             NativeBridge.AUDIO_CODEC_FLAC -> Triple(MediaFormat.MIMETYPE_AUDIO_FLAC, null, "FLAC")
             NativeBridge.AUDIO_CODEC_OPUS -> Triple(MediaFormat.MIMETYPE_AUDIO_OPUS, null, "Opus")
-            NativeBridge.AUDIO_CODEC_TRUEHD -> Triple("audio/vnd.dolby.mlp", null, "Dolby TrueHD")
+            NativeBridge.AUDIO_CODEC_TRUEHD -> Triple("audio/vnd.dolby.mlp", null, "Dolby TrueHD (Core 7.1)")
             else -> return "Unsupported Audio"
         }
 
@@ -1090,8 +1123,42 @@ class FerriteCodecEngine(private val appContext: Context) {
                 continue
             }
         }
-        return "$label (passthrough/unavailable)"
+        return "$label (enable HDMI passthrough or FFmpeg)"
     }
+
+    private fun ensurePassthroughAudioTrack(encoding: Int, sampleRate: Int, channels: Int): Boolean =
+        try {
+            audioTrack?.run { stop(); release() }
+            val chMask = when (channels) {
+                1 -> AudioFormat.CHANNEL_OUT_MONO
+                6 -> AudioFormat.CHANNEL_OUT_5POINT1
+                8 -> AudioFormat.CHANNEL_OUT_7POINT1_SURROUND
+                else -> AudioFormat.CHANNEL_OUT_STEREO
+            }
+            val minBuf = AudioTrack.getMinBufferSize(sampleRate, chMask, encoding).coerceAtLeast(16_384)
+            val track = AudioTrack.Builder()
+                .setAudioAttributes(
+                    AudioAttributes.Builder()
+                        .setUsage(AudioAttributes.USAGE_MEDIA)
+                        .setContentType(AudioAttributes.CONTENT_TYPE_MOVIE)
+                        .build()
+                )
+                .setAudioFormat(
+                    AudioFormat.Builder()
+                        .setEncoding(encoding)
+                        .setSampleRate(sampleRate)
+                        .setChannelMask(chMask)
+                        .build()
+                )
+                .setBufferSizeInBytes(minBuf * 2)
+                .setTransferMode(AudioTrack.MODE_STREAM)
+                .build()
+            track.play()
+            audioTrack = track
+            true
+        } catch (_: Throwable) {
+            false
+        }
 
     private fun ensurePcmAudioTrack(sampleRate: Int, channels: Int) {
         try { audioTrack?.run { stop(); release() } } catch (_: Throwable) {}

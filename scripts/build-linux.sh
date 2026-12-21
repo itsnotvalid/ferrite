@@ -20,15 +20,28 @@ cd "$ROOT_DIR"
 
 VERSION="${FERRITE_VERSION:-0.3.0}"
 DO_PACKAGE=0
+ENABLE_VVC=0
+ENABLE_PATENT_HDR=0
 for arg in "$@"; do
     case "$arg" in
         --package) DO_PACKAGE=1 ;;
+        --enable-vvc) ENABLE_VVC=1 ;;
+        --enable-patent-hdr) ENABLE_PATENT_HDR=1 ;;
         *)
-            echo "Unknown option: $arg (supported: --package)" >&2
+            echo "Unknown option: $arg (supported: --package --enable-vvc --enable-patent-hdr)" >&2
             exit 1
             ;;
     esac
 done
+
+FEATURES=()
+[[ "$ENABLE_VVC" -eq 1 ]] && FEATURES+=("vvc")
+[[ "$ENABLE_PATENT_HDR" -eq 1 ]] && FEATURES+=("patent-hdr")
+CARGO_FEATURE_ARGS=()
+if [[ "${#FEATURES[@]}" -gt 0 ]]; then
+    IFS=,; FEATURE_LIST="${FEATURES[*]}"; unset IFS
+    CARGO_FEATURE_ARGS+=(--features "$FEATURE_LIST")
+fi
 
 UNAME_M="$(uname -m)"
 case "$UNAME_M" in
@@ -52,8 +65,8 @@ case "$UNAME_M" in
         ;;
 esac
 
-echo "==> Building Ferrite Linux desktop client ($ARCH_STD, release)..."
-cargo build --release -p ferrite-linux
+echo "==> Building Ferrite Linux desktop client ($ARCH_STD, release${FEATURES:+ , features: ${FEATURES[*]}})..."
+cargo build --release -p ferrite-linux "${CARGO_FEATURE_ARGS[@]}"
 strip "$ROOT_DIR/target/release/ferrite" || true
 
 OUT_DIR="$ROOT_DIR/build/linux-$ARCH_STD"
@@ -157,13 +170,13 @@ Depends: libc6, libsqlite3-0, zlib1g, libgtk-4-1, libgstreamer1.0-0, libgstreame
 Recommends: gstreamer1.0-plugins-good, gstreamer1.0-plugins-bad, gstreamer1.0-libav, gstreamer1.0-vaapi
 Maintainer: James Ng <ngjames@users.noreply.github.com>
 Homepage: https://github.com/ngjames/ferrite
-Description: Fast cross-platform IPTV player with Rust demuxer, HDR, 15 audio codecs, subtitles, cast, and MCP server
- Ferrite is a clean-room IPTV player featuring SQLite FTS5 instant search,
+Description: Fast cross-platform universal media & IPTV player with Rust demuxer, HDR, IEC 61937 passthrough, subtitles, cast, and MCP server
+ Ferrite is a clean-room universal media & IPTV player featuring SQLite FTS5 instant search,
  Xtream Codes and XMLTV EPG 6-mode catch-up support, MPEG-TS/HLS/FLV/RTP demuxing,
- H.264/HEVC/AV1 + 7 HDR formats, 15 broadcast/surround/lossless audio formats,
- CEA-608/Teletext/WebVTT/SRT subtitles, AirPlay/DLNA/Google Cast, Dual-Stack IPv4/IPv6
- + HTTP/SOCKS5 Smart Routing, an embedded MCP server, and GStreamer VA-API/NVDEC/V4L2
- hardware/software video decoding with automatic playbin3 fallback.
+ H.264/HEVC/AV1 + HDR10/HDR10+/HLG/Dolby Vision P5/P8 (VVC & SL-HDR/Vivid opt-in),
+ 5.1/7.1 bed audio decoding + HDMI IEC 61937 bitstream passthrough (Atmos/DTS:X/AC-4),
+ 15 subtitle formats, AirPlay/DLNA/Google Cast, Dual-Stack IPv4/IPv6 + HTTP/SOCKS5 Smart
+ Routing, an embedded 30-tool MCP server, and GStreamer/optional libmpv FFmpeg playback.
 EOF
         DEB_OUT="$DIST_DIR/ferrite_${VERSION}_${DEB_ARCH}.deb"
         dpkg-deb --build --root-owner-group "$DEB_ROOT" "$DEB_OUT"
@@ -179,7 +192,7 @@ EOF
 Name:           ferrite
 Version:        ${VERSION}
 Release:        1%{?dist}
-Summary:        Fast IPTV player with low-latency Rust demuxer, HDR, 15 audio codecs, subtitles, cast, and VA-API decode
+Summary:        Fast universal media & IPTV player with Rust demuxer, HDR, passthrough audio, subtitles, cast, and VA-API decode
 License:        LicenseRef-MITNC-1.0
 URL:            https://github.com/ngjames/ferrite
 BuildArch:      ${RPM_ARCH}
@@ -187,11 +200,11 @@ AutoReqProv:    no
 Requires:       gtk4, gstreamer1, gstreamer1-plugins-base, sqlite-libs, zlib, libcurl
 
 %description
-Ferrite is a clean-room IPTV player featuring SQLite FTS5 instant search,
-Xtream Codes and XMLTV EPG catch-up support, H.264/HEVC/AV1 + 7 HDR formats,
-15 audio formats, CEA-608/Teletext/WebVTT/SRT subtitles, DLNA/AirPlay/Google Cast,
-Dual-Stack IPv4/IPv6 + SOCKS5 Smart Routing, an embedded MCP server,
-and VA-API/NVDEC/V4L2 hardware/software video decoding.
+Ferrite is a clean-room universal media & IPTV player featuring SQLite FTS5 instant search,
+Xtream Codes and XMLTV EPG catch-up support, H.264/HEVC/AV1 + HDR10/HDR10+/HLG/DV P5/P8
+(VVC & SL-HDR/HDR Vivid opt-in via build flags), bed audio decoding + HDMI IEC 61937
+bitstream passthrough, 15 subtitle formats, DLNA/AirPlay/Google Cast, Dual-Stack IPv4/IPv6
++ SOCKS5 Smart Routing, an embedded 30-tool MCP server, and GStreamer/libmpv playback.
 
 %install
 mkdir -p %{buildroot}/usr/bin

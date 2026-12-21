@@ -459,7 +459,11 @@ fn derive_hdr_from_colorimetry(
     dv_profile: Option<u8>,
 ) -> (HdrFormat, Option<u8>) {
     if is_dv {
-        return (HdrFormat::DolbyVision, dv_profile);
+        if crate::video::is_supported_single_layer_dovi_profile(dv_profile) {
+            return (HdrFormat::DolbyVision, dv_profile);
+        }
+        // Cut dual-layer Dolby Vision Profile 7 FEL -> fall back cleanly to 10-bit HDR10 base layer
+        return (HdrFormat::Hdr10, None);
     }
     match colorimetry.transfer_characteristics {
         16 => (HdrFormat::Hdr10, None),

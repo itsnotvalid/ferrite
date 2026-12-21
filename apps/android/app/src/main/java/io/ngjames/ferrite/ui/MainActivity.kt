@@ -190,6 +190,7 @@ class MainActivity : AppCompatActivity() {
             player.volumeLevel = settings.defaultVolume
             player.hdrPreference = settings.hdrPreference
             player.decodeMode = settings.decodeMode
+            player.audioOutputMode = runCatching { catalog.getRawSettingsJson().optString("audioOutputMode", "auto") }.getOrDefault("auto")
             player.backgroundPlayOffscreen = settings.backgroundPlayOffscreen
             player.subtitlesEnabled = settings.subtitlesEnabled
             player.subtitleDelayMs = settings.subtitleDelayMs
@@ -1826,6 +1827,7 @@ class MainActivity : AppCompatActivity() {
                         val modes = listOf("auto", "stereo", "surround", "passthrough", "spatial")
                         val cur = st.optString("audioOutputMode", "auto")
                         val next = modes[(modes.indexOf(cur) + 1) % modes.size]
+                        player.audioOutputMode = next
                         catalog.updateSettings("{\"audioOutputMode\":\"$next\"}")
                         Toast.makeText(this, "Audio Output: $next", Toast.LENGTH_SHORT).show()
                     }

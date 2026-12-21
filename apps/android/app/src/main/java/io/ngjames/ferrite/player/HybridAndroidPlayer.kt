@@ -37,6 +37,7 @@ class HybridAndroidPlayer(private val context: Context) : FerriteCodecEngine.Lis
     var engineMode: EngineMode = EngineMode.AUTO_HYBRID
     var hdrPreference: String = "auto"
     var decodeMode: String = "auto"
+    var audioOutputMode: String = "auto"
     var backgroundPlayOffscreen: Boolean = true
     var subtitlesEnabled: Boolean = true
     var subtitleDelayMs: Int = 0
@@ -290,7 +291,8 @@ class HybridAndroidPlayer(private val context: Context) : FerriteCodecEngine.Lis
             proxyMode = effectiveProxyMode,
             proxyUrl = effectiveProxyUrl,
             subtitlesEnabled = subtitlesEnabled,
-            subtitleDelayMs = subtitleDelayMs
+            subtitleDelayMs = subtitleDelayMs,
+            audioOutputMode = audioOutputMode
         )
 
         if (engineMode == EngineMode.AUTO_HYBRID && !isUdpOrFlv) {

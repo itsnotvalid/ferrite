@@ -24,6 +24,8 @@ BUILD_DMG=0
 ALL_MACOS_DMGS=0
 BUILD_XCFRAMEWORK=0
 BUILD_IPA=0
+ENABLE_VVC=0
+ENABLE_PATENT_HDR=0
 
 for arg in "$@"; do
     case "$arg" in
@@ -32,13 +34,24 @@ for arg in "$@"; do
         --all-macos-dmgs) ALL_MACOS_DMGS=1 ;;
         --xcframework) BUILD_XCFRAMEWORK=1 ;;
         --ipa) BUILD_IPA=1; BUILD_XCFRAMEWORK=1 ;;
+        --enable-vvc) ENABLE_VVC=1 ;;
+        --enable-patent-hdr) ENABLE_PATENT_HDR=1 ;;
         *)
             echo "Unknown option: $arg" >&2
-            echo "Usage: $0 [--universal] [--dmg] [--all-macos-dmgs] [--xcframework] [--ipa]" >&2
+            echo "Usage: $0 [--universal] [--dmg] [--all-macos-dmgs] [--xcframework] [--ipa] [--enable-vvc] [--enable-patent-hdr]" >&2
             exit 1
             ;;
     esac
 done
+
+FEATURES=()
+[[ "$ENABLE_VVC" -eq 1 ]] && FEATURES+=("vvc")
+[[ "$ENABLE_PATENT_HDR" -eq 1 ]] && FEATURES+=("patent-hdr")
+CARGO_FEATURE_ARGS=()
+if [[ "${#FEATURES[@]}" -gt 0 ]]; then
+    IFS=,; FEATURE_LIST="${FEATURES[*]}"; unset IFS
+    CARGO_FEATURE_ARGS+=(--features "$FEATURE_LIST")
+fi
 
 UNIV_LIB_DIR="$ROOT_DIR/target/apple-universal/release"
 DIST_DIR="$ROOT_DIR/dist"
@@ -144,8 +157,8 @@ package_macos_app_and_dmg() {
 build_universal_rust_macos_lib() {
     echo "==> Building Rust core for macOS (aarch64-apple-darwin + x86_64-apple-darwin)..."
     rustup target add aarch64-apple-darwin x86_64-apple-darwin
-    cargo build --release -p ferrite-ffi --target aarch64-apple-darwin
-    cargo build --release -p ferrite-ffi --target x86_64-apple-darwin
+    cargo build --release -p ferrite-ffi --target aarch64-apple-darwin ${CARGO_FEATURE_ARGS[@]+"${CARGO_FEATURE_ARGS[@]}"}
+    cargo build --release -p ferrite-ffi --target x86_64-apple-darwin ${CARGO_FEATURE_ARGS[@]+"${CARGO_FEATURE_ARGS[@]}"}
     lipo -create \
         "$ROOT_DIR/target/aarch64-apple-darwin/release/libferrite_ffi.a" \
         "$ROOT_DIR/target/x86_64-apple-darwin/release/libferrite_ffi.a" \
@@ -175,7 +188,7 @@ elif [[ "$UNIVERSAL" -eq 1 ]]; then
     SWIFT_BIN="$ROOT_DIR/apps/apple/.build/apple/Products/Release/Ferrite"
     package_macos_app_and_dmg "$SWIFT_BIN" "universal" "$BUILD_DMG"
 elif [[ "$BUILD_XCFRAMEWORK" -eq 0 ]]; then
-    cargo build --release -p ferrite-ffi
+    cargo build --release -p ferrite-ffi ${CARGO_FEATURE_ARGS[@]+"${CARGO_FEATURE_ARGS[@]}"}
     cp "$ROOT_DIR/target/release/libferrite_ffi.a" "$UNIV_LIB_DIR/libferrite_ffi.a"
     swift build -c release --package-path "$ROOT_DIR/apps/apple" --product Ferrite
     SWIFT_BIN="$(swift build -c release --package-path "$ROOT_DIR/apps/apple" --show-bin-path)/Ferrite"
@@ -191,7 +204,7 @@ if [[ "$BUILD_XCFRAMEWORK" -eq 1 ]]; then
     echo "==> Building iOS/iPadOS slices for FerriteFFI.xcframework..."
     rustup target add aarch64-apple-ios aarch64-apple-ios-sim x86_64-apple-ios
     for tgt in aarch64-apple-ios aarch64-apple-ios-sim x86_64-apple-ios; do
-        cargo build --release -p ferrite-ffi --target "$tgt"
+        cargo build --release -p ferrite-ffi --target "$tgt" ${CARGO_FEATURE_ARGS[@]+"${CARGO_FEATURE_ARGS[@]}"}
     done
 
     IOS_SIM_DIR="$ROOT_DIR/target/ios-sim-universal/release"
@@ -217,8 +230,8 @@ if [[ "$BUILD_XCFRAMEWORK" -eq 1 ]]; then
     HAS_TVOS_SLICE=0
     if rustup toolchain list | grep -q nightly; then
         echo "==> Nightly Rust detected: building Apple TV slices (aarch64-apple-tvos + aarch64-apple-tvos-sim)..."
-        if cargo +nightly build -Z build-std=std,panic_abort --release -p ferrite-ffi --target aarch64-apple-tvos && \
-           cargo +nightly build -Z build-std=std,panic_abort --release -p ferrite-ffi --target aarch64-apple-tvos-sim; then
+        if cargo +nightly build -Z build-std=std,panic_abort --release -p ferrite-ffi --target aarch64-apple-tvos ${CARGO_FEATURE_ARGS[@]+"${CARGO_FEATURE_ARGS[@]}"} && \
+           cargo +nightly build -Z build-std=std,panic_abort --release -p ferrite-ffi --target aarch64-apple-tvos-sim ${CARGO_FEATURE_ARGS[@]+"${CARGO_FEATURE_ARGS[@]}"}; then
             HAS_TVOS_SLICE=1
             XCF_ARGS+=(
                 -library "$ROOT_DIR/target/aarch64-apple-tvos/release/libferrite_ffi.a" -headers "$XCF_HDR_DIR"

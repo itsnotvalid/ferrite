@@ -50,19 +50,40 @@ impl AudioCodec {
             Self::AacLc | Self::AacLatm => "AAC-LC",
             Self::Mp2 => "MP2",
             Self::Mp3 => "MP3",
-            Self::Ac3 => "Dolby AC-3",
-            Self::Eac3 => "Dolby E-AC-3",
-            Self::Eac3Atmos => "Dolby Atmos (E-AC-3 JOC)",
+            Self::Ac3 => "AC-3",
+            Self::Eac3 => "E-AC-3",
+            Self::Eac3Atmos => "E-AC-3 (Atmos 5.1/7.1 Bed / Passthrough)",
             Self::HeAacV1 => "HE-AAC v1",
             Self::HeAacV2 => "HE-AAC v2",
-            Self::Ac4 => "Dolby AC-4",
+            Self::Ac4 => "AC-4 (Bitstream Passthrough Only)",
             Self::Dts => "DTS",
-            Self::DtsHd => "DTS-HD",
+            Self::DtsHd => "DTS-HD MA (Core 7.1 / Passthrough)",
             Self::Flac => "FLAC",
             Self::Opus => "Opus",
             Self::Lpcm => "LPCM",
-            Self::TrueHd => "Dolby TrueHD",
+            Self::TrueHd => "Dolby TrueHD (Core 7.1 / Passthrough)",
         }
+    }
+
+    /// Returns `false` for formats with no complete open-source software decoder (`Dolby AC-4`).
+    /// `Eac3Atmos`, `DtsHd`, and `TrueHd` return `true` because their 5.1/7.1 bed channels decode
+    /// cleanly in software (spatial Atmos / DTS:X height objects require HDMI bitstream passthrough).
+    pub fn supports_software_decode(self) -> bool {
+        !matches!(self, Self::Ac4)
+    }
+
+    /// Returns `true` if raw syncframes can be framed into `IEC 61937` bursts for S/PDIF or HDMI eARC passthrough.
+    pub fn supports_iec61937_passthrough(self) -> bool {
+        matches!(
+            self,
+            Self::Ac3 | Self::Eac3 | Self::Eac3Atmos | Self::Ac4 | Self::Dts | Self::DtsHd | Self::TrueHd
+        )
+    }
+
+    /// Returns `true` when native OS decoders commonly lack built-in decoding and require either
+    /// HDMI bitstream passthrough or runtime `FFmpeg` (`libmpv` / `gst-libav`) fallback.
+    pub fn requires_ffmpeg_or_passthrough_on_native_os(self) -> bool {
+        matches!(self, Self::Ac4 | Self::Dts | Self::DtsHd | Self::TrueHd)
     }
 }
 
@@ -633,12 +654,11 @@ impl BroadcastAudioFramer {
                 let hdr = data_rate_kbps << 3;
                 let sub0 = ((fscod_cookie & 0x03) << 6) | ((bsid & 0x1F) << 1);
                 let sub1 = ((acmod & 0x07) << 1) | (lfeon & 0x01);
-                let mut dec3 = vec![(hdr >> 8) as u8, (hdr & 0xFF) as u8, sub0, sub1 << 4, 0x00];
-                if let Some(complexity) = joc_complexity {
-                    // ETSI TS 102 366 Annex F: `flag_ec3_extension_type_a = 1` + `complexity_index_type_a`
-                    dec3.push(0x01);
-                    dec3.push(complexity);
-                }
+                // Always emit a 5-byte 5.1/7.1 bed-channel `dec3` cookie for local/software decoders
+                // (3D Atmos JOC spatial object rendering is cut from software decode). Raw `syncframe`
+                // bytes in `NormalizedAudioFrame::data` stay untouched for IEC 61937 HDMI passthrough.
+                let _ = joc_complexity;
+                let dec3 = vec![(hdr >> 8) as u8, (hdr & 0xFF) as u8, sub0, sub1 << 4, 0x00];
 
                 let fmt = AudioFormat {
                     codec,
@@ -1897,4 +1917,63 @@ fn flac_crc8(bytes: &[u8]) -> u8 {
         }
     }
     crc
+}
+
+/// Frames a compressed audio syncframe into a standard **IEC 61937** (`IEC 60958`) burst
+/// suitable for S/PDIF or HDMI eARC bitstream passthrough to an AV receiver/soundbar.
+///
+/// Supports `AC-3` (`0x01`, `6144` B), `E-AC-3 / Atmos` (`0x15`, `24576` B),
+/// `AC-4` (`0x17`, `24576` B), `DTS` (`0x0B`/`0x0C`/`0x0D`, `6144` B),
+/// `DTS-HD / DTS:X` (`0x11`, `32768` B), and `TrueHD / Atmos` (`0x16`, `61440` B).
+pub fn pack_iec61937_burst(frame: &NormalizedAudioFrame) -> Option<Vec<u8>> {
+    if !frame.codec.supports_iec61937_passthrough() || frame.data.is_empty() {
+        return None;
+    }
+
+    let (pc, burst_bytes, length_in_bytes): (u16, usize, bool) = match frame.codec {
+        AudioCodec::Ac3 => (0x0001, 6_144, false),
+        AudioCodec::Eac3 | AudioCodec::Eac3Atmos => (0x0015, 24_576, true),
+        AudioCodec::Ac4 => (0x0017, 24_576, true),
+        AudioCodec::Dts => {
+            let dt = match frame.sample_count {
+                512 => 0x000B,
+                1024 => 0x000C,
+                _ => 0x000D,
+            };
+            (dt, 6_144, false)
+        }
+        AudioCodec::DtsHd => (0x0011, 32_768, true),
+        AudioCodec::TrueHd => (0x0016, 61_440, true),
+        _ => return None,
+    };
+
+    let aligned_payload_len = (frame.data.len() + 1) & !1;
+    if 8 + aligned_payload_len > burst_bytes {
+        return None;
+    }
+
+    let pd: u16 = if length_in_bytes {
+        u16::try_from(frame.data.len()).unwrap_or(u16::MAX)
+    } else {
+        u16::try_from(frame.data.len().saturating_mul(8)).unwrap_or(u16::MAX)
+    };
+
+    // IEC 61937-1 burst preamble (Pa, Pb, Pc, Pd) in big-endian word order (wire-swapped per 16-bit pair)
+    let mut out = vec![0u8; burst_bytes];
+    out[0..2].copy_from_slice(&0xF872u16.to_le_bytes()); // Pa
+    out[2..4].copy_from_slice(&0x4E1Fu16.to_le_bytes()); // Pb
+    out[4..6].copy_from_slice(&pc.to_le_bytes());        // Pc (data_type)
+    out[6..8].copy_from_slice(&pd.to_le_bytes());        // Pd (length_code)
+
+    // Byte-swap payload into 16-bit IEC 61937 words (zero-pad trailing odd byte if any)
+    let mut i = 0usize;
+    while i < frame.data.len() {
+        let hi = frame.data[i];
+        let lo = frame.data.get(i + 1).copied().unwrap_or(0);
+        out[8 + i] = lo;
+        out[8 + i + 1] = hi;
+        i += 2;
+    }
+
+    Some(out)
 }

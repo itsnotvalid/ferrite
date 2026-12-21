@@ -13,7 +13,6 @@ import VideoToolbox
 /// and `CMSampleBuffer` objects.
 public enum CMSampleBufferBuilder {
     private static let fourCC_AV01 = CMVideoCodecType(0x6176_3031) // 'av01'
-    private static let audioFormatAC4 = AudioFormatID(0x6163_2d34) // 'ac-4'
 
     public static func hdrBadge(
         from hdrMeta: UnsafePointer<FerriteVideoHdrMetadata>?,
@@ -29,8 +28,11 @@ public enum CMSampleBufferBuilder {
         let nits: UInt32 = meta.max_cll > 0 ? UInt32(meta.max_cll) : meta.max_mastering_nits
         switch Int32(meta.hdr_format) {
         case FERRITE_HDR_FORMAT_DOLBY_VISION:
-            if meta.dolby_vision_profile > 0 {
+            if meta.dolby_vision_profile == 5 || meta.dolby_vision_profile == 8 || meta.dolby_vision_profile == 10 {
                 return "Dolby Vision P\(meta.dolby_vision_profile)"
+            }
+            if meta.dolby_vision_profile > 0 {
+                return nits > 0 ? "HDR10 · \(nits) nits" : "HDR10"
             }
             return "Dolby Vision"
         case FERRITE_HDR_FORMAT_HDR10_PLUS:
@@ -261,17 +263,17 @@ public enum CMSampleBufferBuilder {
         case FERRITE_AUDIO_CODEC_MP3:
             return "MP3"
         case FERRITE_AUDIO_CODEC_AC3:
-            return "Dolby AC-3"
+            return "AC-3"
         case FERRITE_AUDIO_CODEC_EAC3:
-            return "Dolby E-AC-3"
+            return "E-AC-3"
         case FERRITE_AUDIO_CODEC_EAC3_ATMOS:
-            return "Dolby Atmos (E-AC-3 JOC)"
+            return "E-AC-3 (5.1/7.1 Bed)"
         case FERRITE_AUDIO_CODEC_AC4:
-            return "Dolby AC-4"
+            return "AC-4 (Passthrough Only)"
         case FERRITE_AUDIO_CODEC_DTS:
             return "DTS"
         case FERRITE_AUDIO_CODEC_DTS_HD:
-            return "DTS-HD"
+            return "DTS-HD MA (Core 7.1)"
         case FERRITE_AUDIO_CODEC_FLAC:
             return "FLAC"
         case FERRITE_AUDIO_CODEC_OPUS:
@@ -279,7 +281,7 @@ public enum CMSampleBufferBuilder {
         case FERRITE_AUDIO_CODEC_LPCM:
             return "LPCM"
         case FERRITE_AUDIO_CODEC_TRUEHD:
-            return "Dolby TrueHD"
+            return "Dolby TrueHD (Core 7.1)"
         default:
             return "Audio"
         }
@@ -287,7 +289,8 @@ public enum CMSampleBufferBuilder {
 
     public static func isAppleAudioToolboxSupported(_ codecId: UInt32) -> Bool {
         switch Int32(codecId) {
-        case FERRITE_AUDIO_CODEC_DTS,
+        case FERRITE_AUDIO_CODEC_AC4,
+             FERRITE_AUDIO_CODEC_DTS,
              FERRITE_AUDIO_CODEC_DTS_HD,
              FERRITE_AUDIO_CODEC_TRUEHD:
             return false
@@ -337,11 +340,9 @@ public enum CMSampleBufferBuilder {
             formatID = kAudioFormatAC3
             framesPerPacket = samplesPerFrame > 0 ? samplesPerFrame : 1536
         case FERRITE_AUDIO_CODEC_EAC3, FERRITE_AUDIO_CODEC_EAC3_ATMOS:
+            // Software/OS decodes 5.1/7.1 bed channels only; 3D Atmos object rendering is cut.
             formatID = kAudioFormatEnhancedAC3
             framesPerPacket = samplesPerFrame > 0 ? samplesPerFrame : 1536
-        case FERRITE_AUDIO_CODEC_AC4:
-            formatID = audioFormatAC4
-            framesPerPacket = samplesPerFrame > 0 ? samplesPerFrame : 2048
         case FERRITE_AUDIO_CODEC_FLAC:
             formatID = kAudioFormatFLAC
             framesPerPacket = samplesPerFrame > 0 ? samplesPerFrame : 4096

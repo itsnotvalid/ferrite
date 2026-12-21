@@ -10,3 +10,9 @@ description = "Ferrite low-latency IPTV media engine: stream prober, HLS tracker
 [lib]
 name = "ferrite_media"
 path = "src/lib.rs"
+
+[features]
+default = []
+# Active-patent formats disabled in default pre-compiled binary releases:
+vvc = []
+patent-hdr = []

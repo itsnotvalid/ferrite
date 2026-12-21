@@ -15,6 +15,28 @@ ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT_DIR"
 
 VERSION="${FERRITE_VERSION:-0.3.0}"
+ENABLE_VVC=0
+ENABLE_PATENT_HDR=0
+for arg in "$@"; do
+    case "$arg" in
+        --enable-vvc) ENABLE_VVC=1 ;;
+        --enable-patent-hdr) ENABLE_PATENT_HDR=1 ;;
+        *)
+            echo "Unknown option: $arg (supported: --enable-vvc --enable-patent-hdr)" >&2
+            exit 1
+            ;;
+    esac
+done
+
+FEATURES=()
+[[ "$ENABLE_VVC" -eq 1 ]] && FEATURES+=("vvc")
+[[ "$ENABLE_PATENT_HDR" -eq 1 ]] && FEATURES+=("patent-hdr")
+CARGO_FEATURE_ARGS=()
+if [[ "${#FEATURES[@]}" -gt 0 ]]; then
+    IFS=,; FEATURE_LIST="${FEATURES[*]}"; unset IFS
+    CARGO_FEATURE_ARGS+=(--features "$FEATURE_LIST")
+fi
+
 NDK_HOME="${ANDROID_NDK_HOME:-${ANDROID_NDK_ROOT:-}}"
 if [[ -z "$NDK_HOME" ]]; then
     echo "ERROR: Set ANDROID_NDK_HOME to your Android NDK r26+ directory." >&2
@@ -64,7 +86,7 @@ build_android_abi() {
 
     env "CARGO_TARGET_${env_target_upper}_LINKER=$cc_bin" \
         "RUSTFLAGS=${RUSTFLAGS:-} $extra_rustflags" \
-        cargo build --release -p ferrite-ffi --target "$rust_target"
+        cargo build --release -p ferrite-ffi --target "$rust_target" ${CARGO_FEATURE_ARGS[@]+"${CARGO_FEATURE_ARGS[@]}"}
 
     cp "$ROOT_DIR/target/$rust_target/release/libferrite_ffi.so" "$out_jni_dir/libferrite_ffi.so"
     "$TOOLCHAIN/llvm-strip" --strip-unneeded "$out_jni_dir/libferrite_ffi.so"

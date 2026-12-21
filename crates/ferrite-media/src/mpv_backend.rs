@@ -244,6 +244,18 @@ impl MpvRuntimeEngine {
             set_opt("ytdl", "no");
             if cfg.passthrough_audio {
                 set_opt("audio-spdif", "ac3,eac3,dts,dts-hd,truehd");
+                set_opt("audio-channels", "auto");
+            } else {
+                // Gracefully decode Atmos/DTS:X/TrueHD/DTS-HD into 5.1/7.1 bed channels locally.
+                set_opt("audio-channels", "auto-safe");
+            }
+            // Single-layer Dolby Vision P5/P8 tone-mapping via libdovi + libplacebo (no P7 FEL)
+            set_opt("hdr-compute-peak", "auto");
+            set_opt("vd-lavc-film-grain", "auto");
+            #[cfg(not(feature = "vvc"))]
+            {
+                // Disable active-patent VVC/H.266 software decoding in default binary releases
+                set_opt("vd", "-vvc,-libvvdec");
             }
             match cfg.upscaling_mode.as_str() {
                 "lanczos" => set_opt("scale", "ewa_lanczossharp"),
@@ -377,4 +389,24 @@ impl Drop for MpvRuntimeEngine {
             self.lib_handle = ptr::null_mut();
         }
     }
+}
+
+/// Returns `true` when a media path or URL uses a container/codec that native OS hardware decoders
+/// frequently lack and should auto-route to runtime `FFmpeg` / `libmpv` (with `libdovi` +
+/// `libplacebo` for DV P5/P8, `libbluray`/`libdvdnav` for unencrypted menus, and `audio-spdif`
+/// HDMI passthrough when enabled).
+pub fn requires_ffmpeg_fallback_for_path(url_or_path: &str) -> bool {
+    let clean = url_or_path
+        .split('#')
+        .next()
+        .unwrap_or(url_or_path)
+        .split('?')
+        .next()
+        .unwrap_or(url_or_path)
+        .to_ascii_lowercase();
+    const EXTS: &[&str] = &[
+        ".rmvb", ".wmv", ".asf", ".vc1", ".divx", ".avi", ".wtv", ".dvr-ms", ".wma", ".dts",
+        ".dtshd", ".thd", ".truehd", ".bdmv", ".vob", ".iso", ".img", ".dvdmedia", ".mkv", ".mka",
+    ];
+    EXTS.iter().any(|ext| clean.ends_with(ext))
 }

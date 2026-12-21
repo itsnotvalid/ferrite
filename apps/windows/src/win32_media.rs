@@ -530,9 +530,15 @@ fn run_windows_hybrid_worker(
         .unwrap_or_else(|_| "off".to_string());
     let target_hwnd = hwnd_arc.lock().ok().and_then(|v| *v);
 
-    // Optional IINA-style runtime libmpv backend when explicitly selected and installed
-    if engine_pref == "mpv" && MpvRuntimeEngine::is_library_available() {
-        let r = &routes[preferred_idx.min(routes.len().saturating_sub(1))];
+    let primary_route = &routes[preferred_idx.min(routes.len().saturating_sub(1))];
+    let use_mpv = (engine_pref == "mpv"
+        || (engine_pref == "auto"
+            && ferrite_media::requires_ffmpeg_fallback_for_path(&primary_route.url)))
+        && MpvRuntimeEngine::is_library_available();
+
+    // Optional IINA-style runtime libmpv (FFmpeg libavcodec + libplacebo + libdovi + audio-spdif) backend
+    if use_mpv {
+        let r = primary_route;
         let cfg = MpvConfig {
             hwdec: decode_mode != "software",
             passthrough_audio: audio_out == "passthrough",
@@ -549,8 +555,12 @@ fn run_windows_hybrid_worker(
                     *slot = Some(mpv);
                 }
                 if let Ok(mut h) = hud_arc.lock() {
-                    h.engine_label = "LIBMPV (IINA-STYLE)".to_string();
-                    h.video_summary = "libmpv universal decoder".to_string();
+                    h.engine_label = if cfg.passthrough_audio {
+                        "LIBMPV + FFMPEG (HDMI PASSTHROUGH)".to_string()
+                    } else {
+                        "LIBMPV + FFMPEG (5.1/7.1 BED)".to_string()
+                    };
+                    h.video_summary = "libmpv / FFmpeg universal decoder".to_string();
                     h.audio_summary = audio_out.to_uppercase();
                     h.decode_badge = if cfg.hwdec { "HW".to_string() } else { "SW".to_string() };
                     h.network_badge = format!(
