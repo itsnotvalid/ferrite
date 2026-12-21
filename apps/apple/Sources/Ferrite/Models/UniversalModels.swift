@@ -83,11 +83,27 @@ public enum AudioOutputMode: String, CaseIterable, Identifiable, Sendable {
         switch self {
         case .auto: return "Auto"
         case .stereo: return "Stereo Downmix"
-        case .surround: return "Surround 5.1 / 7.1"
-        case .passthrough: return "HDMI Passthrough"
-        case .spatial: return "Spatial Audio (Atmos)"
+        case .surround: return "Surround 5.1 / 7.1 Bed"
+        case .passthrough: return "HDMI Passthrough (IEC 61937)"
+        case .spatial: return "Spatial Audio (OS Output)"
         }
     }
+}
+
+public struct EngineCapabilitiesRecord: Codable, Sendable {
+    public let version: String
+    public let engineBackend: String
+    public let vvcEnabled: Bool
+    public let patentHdrEnabled: Bool
+    public let mpvRuntimeAvailable: Bool
+    public let videoFormatCount: Int
+    public let hdrDefaultCount: Int
+    public let audioSoftwareBedCount: Int
+    public let ac4Policy: String
+    public let spatialObjectsPolicy: String
+    public let dolbyVisionPolicy: String
+    public let discPolicy: String
+    public let ffmpegFallbackPolicy: String
 }
 
 public enum UpscalingMode: String, CaseIterable, Identifiable, Sendable {

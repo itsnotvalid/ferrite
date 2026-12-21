@@ -72,9 +72,11 @@ public final class UniversalMediaState {
     public var subtitleCandidates: [SubtitleCandidateRecord] = []
     public var statusToast: String?
     public var isMpvAvailable: Bool = false
+    public var engineCapabilities: EngineCapabilitiesRecord?
 
     public init() {
         self.isMpvAvailable = RustCatalogBridge.isMpvRuntimeAvailable
+        self.engineCapabilities = RustCatalogBridge.fetchEngineCapabilities()
     }
 
     public func loadFromCatalog(_ catalog: RustCatalogBridge?) {

@@ -157,6 +157,7 @@ public final class NativeBridge {
     public static native String nativePluginsTriggerJson(
         long storeHandle, String identifier, String actionId, String payloadJson
     );
+    public static native String nativeEngineCapabilitiesJson();
 
     public static void main(String[] args) throws Exception {
         // 1. Probe routing verification + HLS HDR variant & Subtitle Rendition selection
@@ -334,6 +335,12 @@ public final class NativeBridge {
         assert subTracksJson.contains("Chinese SRT") : "Unexpected subtitle tracks: " + subTracksJson;
 
         nativeSessionDestroy(session);
-        System.out.println("All Ferrite Android JNI & DirectByteBuffer (including Subtitles, Smart Routing, and Cast) verifications passed!");
+
+        String capsJson = nativeEngineCapabilitiesJson();
+        assert capsJson.contains("\"engineBackend\"") : "Missing engineBackend: " + capsJson;
+        assert capsJson.contains("\"ac4Policy\"") : "Missing ac4Policy: " + capsJson;
+        assert capsJson.contains("Symphonia") : "Missing Symphonia: " + capsJson;
+
+        System.out.println("All Ferrite Android JNI & DirectByteBuffer (including Subtitles, Smart Routing, Cast, and Capabilities) verifications passed!");
     }
 }

@@ -1136,8 +1136,13 @@ unsafe fn refresh_channels_list(gtk: &GtkApi, ctx: &mut LinuxGuiContext) {
                     if ctx.pip_enabled { "ON" } else { "OFF" }
                 ),
                 format!(
-                    "09. Audio Output : {}",
-                    ctx.player.audio_output_mode().to_uppercase()
+                    "09. Audio Output : {}{}",
+                    ctx.player.audio_output_mode().to_uppercase(),
+                    match ctx.player.audio_output_mode().as_str() {
+                        "passthrough" => " (IEC 61937 HDMI)",
+                        "surround" => " (5.1/7.1 Bed)",
+                        _ => "",
+                    }
                 ),
                 format!(
                     "10. Preview Thumbnails : {}",
@@ -1180,7 +1185,13 @@ unsafe fn refresh_channels_list(gtk: &GtkApi, ctx: &mut LinuxGuiContext) {
                     ctx.mcp_port,
                     if ctx.mcp_enabled { "ON" } else { "OFF" }
                 ),
-                "22. Privacy : 100% Free & Open Source · Zero Telemetry".to_string(),
+                format!(
+                    "22. Codec Policy : DV P5/P8 (P7->HDR10) · AC-4 Passthrough Only · VVC={} · Patent-HDR={}",
+                    if ferrite_media::VVC_ENABLED { "ON" } else { "OFF" },
+                    if ferrite_media::PATENT_HDR_ENABLED { "ON" } else { "OFF" }
+                ),
+                "23. Engine Core : Rust SIMD (memchr/Symphonia/quick-xml/flate2/serde_json) + libmpv/FFmpeg".to_string(),
+                "24. Privacy : 100% Free & Open Source · Zero Telemetry".to_string(),
             ];
             for r in rows {
                 append_pane_row(gtk, ctx, &r);

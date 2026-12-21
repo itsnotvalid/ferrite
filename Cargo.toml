@@ -15,6 +15,19 @@ authors = ["James Ng"]
 license-file = "LICENSE"
 repository = "https://github.com/ngjames/ferrite"
 
+[workspace.dependencies]
+memchr = "2"
+bytes = "1"
+rustc-hash = "2"
+crc32fast = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
+quick-xml = "0.37"
+sha2 = "0.10"
+base64 = "0.22"
+symphonia = { version = "0.5", default-features = false, features = ["mkv", "isomp4", "ogg", "wav", "aiff", "flac", "mp3", "aac", "pcm", "alac", "vorbis", "adpcm"] }
+
 [profile.release]
 opt-level = 3
 lto = "thin"

@@ -2,8 +2,8 @@
 // Copyright (c) 2026 James Ng
 
 //! Universal container inspection, disc folder (`BDMV` / `VIDEO_TS` / `ISO`) resolution,
-//! `.strm` / `.strmlnk` stream pointer parsing, and zero-dependency `EBML` (Matroska/WebM)
-//! & `ISO-BMFF` (MP4/MOV/M4V/3GP) header, track, metadata, and chapter parsers.
+//! `.strm` / `.strmlnk` stream pointer parsing, Symphonia pure-Rust container probing,
+//! and fast `EBML` (Matroska/WebM) & `ISO-BMFF` (MP4/MOV/M4V/3GP) metadata and chapter parsers.
 
 use std::path::{Path, PathBuf};
 
@@ -1238,11 +1238,155 @@ fn extract_ilst_data_utf8(body: &[u8]) -> Option<String> {
     None
 }
 
+/// Probes a container byte slice using **Symphonia** (pure-Rust demuxer & metadata reader)
+/// for patent-safe audio/container formats (`FLAC`, `OGG/Vorbis`, `WAV`, `AIFF`, `MP3`, `AAC`,
+/// `ALAC`, `PCM`, `ADPCM`, `MKV/WebM`, `MP4/M4A/MOV`).
+pub fn inspect_container_with_symphonia(
+    bytes: &[u8],
+    ext_hint: Option<&str>,
+) -> Option<ContainerMetadata> {
+    use symphonia::core::codecs::{
+        CODEC_TYPE_AAC, CODEC_TYPE_ALAC, CODEC_TYPE_FLAC, CODEC_TYPE_MP1, CODEC_TYPE_MP2,
+        CODEC_TYPE_MP3, CODEC_TYPE_PCM_F32BE, CODEC_TYPE_PCM_F32LE, CODEC_TYPE_PCM_F64BE,
+        CODEC_TYPE_PCM_F64LE, CODEC_TYPE_PCM_S16BE, CODEC_TYPE_PCM_S16LE, CODEC_TYPE_PCM_S24BE,
+        CODEC_TYPE_PCM_S24LE, CODEC_TYPE_PCM_S32BE, CODEC_TYPE_PCM_S32LE, CODEC_TYPE_VORBIS,
+    };
+    use symphonia::core::formats::FormatOptions;
+    use symphonia::core::io::MediaSourceStream;
+    use symphonia::core::meta::{MetadataOptions, StandardTagKey};
+    use symphonia::core::probe::Hint;
+
+    if bytes.is_empty() {
+        return None;
+    }
+
+    let mss = MediaSourceStream::new(Box::new(std::io::Cursor::new(bytes.to_vec())), Default::default());
+    let mut hint = Hint::new();
+    if let Some(ext) = ext_hint {
+        let clean = ext.trim_start_matches('.');
+        if !clean.is_empty() {
+            hint.with_extension(clean);
+        }
+    }
+
+    let mut probed = symphonia::default::get_probe()
+        .format(
+            &hint,
+            mss,
+            &FormatOptions::default(),
+            &MetadataOptions::default(),
+        )
+        .ok()?;
+
+    let mut meta = ContainerMetadata {
+        container: ext_hint
+            .map(|e| e.trim_start_matches('.').to_ascii_uppercase())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "MEDIA".to_string()),
+        ..ContainerMetadata::default()
+    };
+
+    for tr in probed.format.tracks() {
+        let codec = tr.codec_params.codec;
+        let label = match codec {
+            CODEC_TYPE_AAC => "AAC",
+            CODEC_TYPE_ALAC => "ALAC",
+            CODEC_TYPE_FLAC => "FLAC",
+            CODEC_TYPE_MP1 | CODEC_TYPE_MP2 => "MP2",
+            CODEC_TYPE_MP3 => "MP3",
+            CODEC_TYPE_VORBIS => "Vorbis",
+            CODEC_TYPE_PCM_S16LE | CODEC_TYPE_PCM_S16BE | CODEC_TYPE_PCM_S24LE
+            | CODEC_TYPE_PCM_S24BE | CODEC_TYPE_PCM_S32LE | CODEC_TYPE_PCM_S32BE
+            | CODEC_TYPE_PCM_F32LE | CODEC_TYPE_PCM_F32BE | CODEC_TYPE_PCM_F64LE
+            | CODEC_TYPE_PCM_F64BE => "PCM",
+            _ => "Audio",
+        };
+        if meta.audio_codec.is_none() {
+            meta.audio_codec = Some(label.to_string());
+        }
+        if meta.duration_ms.is_none() {
+            if let (Some(n_frames), Some(tb)) = (tr.codec_params.n_frames, tr.codec_params.time_base)
+            {
+                let t = tb.calc_time(n_frames);
+                meta.duration_ms = Some(t.seconds.saturating_mul(1000) + (t.frac * 1000.0) as u64);
+            } else if let (Some(n_frames), Some(sr)) =
+                (tr.codec_params.n_frames, tr.codec_params.sample_rate)
+            {
+                if sr > 0 {
+                    meta.duration_ms = Some(n_frames.saturating_mul(1000) / u64::from(sr));
+                }
+            }
+        }
+        meta.tracks.push(ContainerTrack {
+            kind: "audio",
+            codec_id: label.to_string(),
+            language: tr.language.clone(),
+            title: None,
+        });
+    }
+
+    if let Some(mrev) = probed.format.metadata().current() {
+        for tag in mrev.tags() {
+            match tag.std_key {
+                Some(StandardTagKey::TrackTitle) if meta.title.is_none() => {
+                    meta.title = Some(tag.value.to_string());
+                }
+                Some(StandardTagKey::Album) if meta.title.is_none() => {
+                    meta.title = Some(tag.value.to_string());
+                }
+                Some(StandardTagKey::Date) if meta.year.is_none() => {
+                    let s = tag.value.to_string();
+                    if let Some(y) = s.get(..4).and_then(|p| p.parse::<u32>().ok()) {
+                        meta.year = Some(y);
+                    }
+                }
+                Some(StandardTagKey::Description) | Some(StandardTagKey::Comment)
+                    if meta.overview.is_none() =>
+                {
+                    meta.overview = Some(tag.value.to_string());
+                }
+                _ => {}
+            }
+        }
+    }
+
+    if meta.tracks.is_empty() && meta.title.is_none() {
+        None
+    } else {
+        Some(meta)
+    }
+}
+
+/// Unified container inspector combining fast EBML/ISO-BMFF parsers (preserving Intro/Credits
+/// chapters and Dolby Vision `dvh1`/`dvhe` signaling) with **Symphonia** fallback/enrichment.
+pub fn inspect_container_bytes(bytes: &[u8], ext_hint: Option<&str>) -> Option<ContainerMetadata> {
+    let custom = inspect_ebml_mkv(bytes).or_else(|| inspect_isobmff_mp4(bytes));
+    match custom {
+        Some(mut c) => {
+            if c.duration_ms.is_none() || c.title.is_none() || c.audio_codec.is_none() {
+                if let Some(sym) = inspect_container_with_symphonia(bytes, ext_hint) {
+                    if c.duration_ms.is_none() {
+                        c.duration_ms = sym.duration_ms;
+                    }
+                    if c.title.is_none() {
+                        c.title = sym.title;
+                    }
+                    if c.audio_codec.is_none() {
+                        c.audio_codec = sym.audio_codec;
+                    }
+                }
+            }
+            Some(c)
+        }
+        None => inspect_container_with_symphonia(bytes, ext_hint),
+    }
+}
+
 fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     if needle.is_empty() || haystack.len() < needle.len() {
         return None;
     }
-    haystack.windows(needle.len()).position(|w| w == needle)
+    memchr::memmem::find(haystack, needle)
 }
 
 fn percent_decode_simple(input: &str) -> String {

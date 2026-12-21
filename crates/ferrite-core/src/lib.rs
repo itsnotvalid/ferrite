@@ -338,77 +338,10 @@ http://cdn1.example.com/live/f1_4k.ts
     }
 
     fn gzip_compress_for_test(raw: &[u8]) -> Vec<u8> {
-        use std::ffi::{c_char, c_int, c_uint, c_ulong, c_void};
-        #[repr(C)]
-        struct ZStream {
-            next_in: *const u8,
-            avail_in: c_uint,
-            total_in: c_ulong,
-            next_out: *mut u8,
-            avail_out: c_uint,
-            total_out: c_ulong,
-            msg: *const c_char,
-            state: *mut c_void,
-            zalloc: *const c_void,
-            zfree: *const c_void,
-            opaque: *mut c_void,
-            data_type: c_int,
-            adler: c_ulong,
-            reserved: c_ulong,
-        }
-        extern "C" {
-            fn zlibVersion() -> *const c_char;
-            fn deflateInit2_(
-                strm: *mut ZStream,
-                level: c_int,
-                method: c_int,
-                window_bits: c_int,
-                mem_level: c_int,
-                strategy: c_int,
-                version: *const c_char,
-                stream_size: c_int,
-            ) -> c_int;
-            fn deflate(strm: *mut ZStream, flush: c_int) -> c_int;
-            fn deflateEnd(strm: *mut ZStream) -> c_int;
-        }
-
-        let mut out = vec![0u8; raw.len() + 128];
-        let mut strm = ZStream {
-            next_in: raw.as_ptr(),
-            avail_in: raw.len() as c_uint,
-            total_in: 0,
-            next_out: out.as_mut_ptr(),
-            avail_out: out.len() as c_uint,
-            total_out: 0,
-            msg: std::ptr::null(),
-            state: std::ptr::null_mut(),
-            zalloc: std::ptr::null(),
-            zfree: std::ptr::null(),
-            opaque: std::ptr::null_mut(),
-            data_type: 0,
-            adler: 0,
-            reserved: 0,
-        };
-        unsafe {
-            assert_eq!(
-                deflateInit2_(
-                    &mut strm,
-                    6,
-                    8,
-                    16 + 15, // GZIP wrapper
-                    8,
-                    0,
-                    zlibVersion(),
-                    std::mem::size_of::<ZStream>() as c_int
-                ),
-                0
-            );
-            assert_eq!(deflate(&mut strm, 4 /* Z_FINISH */), 1 /* Z_STREAM_END */);
-            let total = strm.total_out as usize;
-            deflateEnd(&mut strm);
-            out.truncate(total);
-        }
-        out
+        use std::io::Write;
+        let mut enc = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        enc.write_all(raw).expect("gzip write");
+        enc.finish().expect("gzip finish")
     }
 
     #[test]

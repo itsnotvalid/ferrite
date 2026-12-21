@@ -265,4 +265,5 @@ object NativeBridge {
     @JvmStatic external fun nativePluginsTriggerJson(
         storeHandle: Long, identifier: String, actionId: String, payloadJson: String
     ): String
+    @JvmStatic external fun nativeEngineCapabilitiesJson(): String
 }

@@ -1,10 +1,17 @@
 // SPDX-License-Identifier: LicenseRef-MITNC-1.0
 // Copyright (c) 2026 James Ng
 
+use bytes::{Buf, BytesMut};
+
 use crate::audio::AudioCodec;
 use crate::probe::detect_mpeg_ts_sync;
 use crate::subtitles::{SubtitleFormat, SubtitleTrackInfo};
 use crate::video::VideoCodec;
+
+/// Hardware-accelerated IEEE 802.3 CRC-32 helper for MPEG-TS PSI/PAT/PMT section verification.
+pub fn crc32_ieee(data: &[u8]) -> u32 {
+    crc32fast::hash(data)
+}
 
 /// Discovered MPEG-TS PMT elementary audio stream entry for multi-language / multi-format selection.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -116,7 +123,7 @@ struct SelectedVideoStream {
 }
 
 pub struct MpegTsDemuxer {
-    residual: Vec<u8>,
+    residual: BytesMut,
     locked_stride: Option<usize>,
     header_stripped: bool,
     pmt_pid: Option<u16>,
@@ -144,7 +151,7 @@ impl MpegTsDemuxer {
 
     pub fn new() -> Self {
         Self {
-            residual: Vec::with_capacity(65_536),
+            residual: BytesMut::with_capacity(65_536),
             locked_stride: None,
             header_stripped: false,
             pmt_pid: None,
@@ -258,12 +265,12 @@ impl MpegTsDemuxer {
                 self.locked_stride = Some(stride);
                 self.header_stripped = true;
                 if sync_offset > 0 {
-                    self.residual.drain(..sync_offset);
+                    self.residual.advance(sync_offset);
                 }
             } else {
                 if self.residual.len() > 4096 {
                     let drop_len = self.residual.len() - 2048;
-                    self.residual.drain(..drop_len);
+                    self.residual.advance(drop_len);
                 }
                 return out;
             }
@@ -291,7 +298,7 @@ impl MpegTsDemuxer {
         }
 
         if cursor > 0 {
-            self.residual.drain(..cursor);
+            self.residual.advance(cursor);
         }
 
         out

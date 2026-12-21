@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: LicenseRef-MITNC-1.0
 // Copyright (c) 2026 James Ng
 //
-// Native zero-dependency Win32 Dark-Cinema GUI (`user32.dll`, `gdi32.dll`, `dwmapi.dll`)
+// Native Win32 Dark-Cinema GUI (`user32.dll`, `gdi32.dll`, `dwmapi.dll`)
 // for Ferrite on Windows 10/11 x86_64 & ARM64.
 // Supports live subtitle caption overlays, Hardware (D3D11VA) / Software MFT decode switching,
 // off-screen minimized audio continuation, DLNA / AirPlay / Google Cast LAN casting,
@@ -2655,10 +2655,15 @@ unsafe fn paint_workspace(hdc: HDC, rt: &WinRuntime, w: i32, h: i32) {
         } else {
             format!("NET   : {}", rt.app.hud.network_badge)
         };
+        let out_tag = match rt.app.audio_output_mode.as_str() {
+            "passthrough" => "IEC 61937 HDMI",
+            "surround" => "5.1/7.1 BED",
+            other => other,
+        };
         let lines = [
-            format!("{}{}{}", rt.app.hud.engine_label, dec, zap),
+            format!("{}{}{} · SIMD", rt.app.hud.engine_label, dec, zap),
             format!("VIDEO : {}", rt.app.hud.video_summary),
-            format!("AUDIO : {}", rt.app.hud.audio_summary),
+            format!("AUDIO : {} [{}]", rt.app.hud.audio_summary, out_tag),
             format!(
                 "CLOCK : {:.2}x PI · Buf {:.0} ms",
                 rt.app.hud.rate, rt.app.hud.buffered_ms

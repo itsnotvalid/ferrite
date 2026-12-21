@@ -646,6 +646,11 @@ class CatalogRepository(context: Context) : Closeable {
                 conn.disconnect()
             }
         }
+
+        fun getEngineCapabilitiesJson(): JSONObject {
+            return runCatching { JSONObject(NativeBridge.nativeEngineCapabilitiesJson()) }
+                .getOrElse { JSONObject() }
+        }
     }
 }
 

@@ -653,8 +653,13 @@ impl WinAppState {
                 if self.pip_enabled { "ON" } else { "OFF" }
             ),
             format!(
-                "09. Audio Output : {}",
-                self.audio_output_mode.to_uppercase()
+                "09. Audio Output : {}{}",
+                self.audio_output_mode.to_uppercase(),
+                match self.audio_output_mode.as_str() {
+                    "passthrough" => " (IEC 61937 HDMI)",
+                    "surround" => " (5.1/7.1 Bed)",
+                    _ => "",
+                }
             ),
             format!(
                 "10. Preview Thumbnails : {}",
@@ -688,7 +693,13 @@ impl WinAppState {
                 self.mcp_port,
                 if self.mcp_enabled { "ON" } else { "OFF" }
             ),
-            "22. Privacy : Free & Open Source · Zero Telemetry".to_string(),
+            format!(
+                "22. Codec Policy : DV P5/P8 (P7->HDR10) · AC-4 Passthrough · VVC={} · Patent-HDR={}",
+                if ferrite_media::VVC_ENABLED { "ON" } else { "OFF" },
+                if ferrite_media::PATENT_HDR_ENABLED { "ON" } else { "OFF" }
+            ),
+            "23. Engine Core : Rust SIMD (memchr/Symphonia/quick-xml/flate2/serde_json) + libmpv-2.dll".to_string(),
+            "24. Privacy : Free & Open Source · Zero Telemetry".to_string(),
         ]
     }
 
@@ -1608,7 +1619,7 @@ mod tests {
         let mut app = WinAppState::open(None).expect("in-memory WinAppState");
         assert_eq!(app.workspace_mode, WorkspaceMode::LiveTv);
         assert!(!app.send_to_tv_enabled);
-        assert_eq!(app.settings_rows(false, "backup.json").len(), 22);
+        assert_eq!(app.settings_rows(false, "backup.json").len(), 24);
 
         let tmp_dir = std::env::temp_dir().join("ferrite_win_state_test");
         let _ = std::fs::create_dir_all(&tmp_dir);

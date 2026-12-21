@@ -205,6 +205,9 @@ public struct SettingsTabView: View {
                     )) {
                         ForEach(AudioOutputMode.allCases) { m in Text(m.displayName).tag(m) }
                     }
+                    Text("Local decoding plays 5.1/7.1 bed channels only. Use HDMI Passthrough (IEC 61937) for Dolby AC-4 and intact 3D Atmos / DTS:X objects to an external AVR.")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
                 }
 
                 // 6. Video Upscaling & Preview
@@ -403,7 +406,53 @@ public struct SettingsTabView: View {
                     ))
                 }
 
-                // 12. Private by Design
+                // 12. Codec Policy & Engine Capabilities
+                Section("Codec Policy & Engine Capabilities") {
+                    let caps = viewModel.universal.engineCapabilities
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("Engine Core").font(.caption.weight(.semibold))
+                        Text(caps?.engineBackend ?? "Rust SIMD (memchr · bytes · crc32fast · Symphonia · quick-xml · flate2 · serde_json)")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    }
+                    HStack {
+                        Text("Video & HDR Defaults")
+                        Spacer()
+                        Text("\(caps?.videoFormatCount ?? 33) Video · \(caps?.hdrDefaultCount ?? 5) HDR")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    HStack {
+                        Text("Opt-In Patent Flags")
+                        Spacer()
+                        Text("VVC: \(caps?.vvcEnabled == true ? "ON" : "OFF") · SL-HDR/Vivid: \(caps?.patentHdrEnabled == true ? "ON" : "OFF")")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Dolby Vision & Discs").font(.caption.weight(.semibold))
+                        Text(caps?.dolbyVisionPolicy ?? "Single-Layer P5 & P8 (P7 FEL UNSPEC63 -> HDR10 Base)")
+                            .font(.caption2).foregroundStyle(.secondary)
+                        Text(caps?.discPolicy ?? "Unencrypted BDMV/DVD/ISO Only (AACS/BD+/CSS Rejected)")
+                            .font(.caption2).foregroundStyle(.secondary)
+                    }
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Audio & Passthrough (\(caps?.audioSoftwareBedCount ?? 17) SW/Bed)").font(.caption.weight(.semibold))
+                        Text(caps?.ac4Policy ?? "HDMI IEC 61937 Passthrough Only (SW Decode Cut)")
+                            .font(.caption2).foregroundStyle(.secondary)
+                        Text(caps?.spatialObjectsPolicy ?? "5.1/7.1 Bed Decode Locally · 3D Atmos/DTS:X via IEC 61937 Passthrough")
+                            .font(.caption2).foregroundStyle(.secondary)
+                    }
+                    HStack {
+                        Text("FFmpeg / libmpv Fallback")
+                        Spacer()
+                        Text(viewModel.universal.isMpvAvailable ? "Ready" : "Optional")
+                            .font(.caption)
+                            .foregroundStyle(viewModel.universal.isMpvAvailable ? .green : .secondary)
+                    }
+                }
+
+                // 13. Private by Design
                 Section("Privacy & License") {
                     Label("Private by Design — Zero ads, zero tracking, zero telemetry.", systemImage: "hand.raised.fill")
                         .font(.callout)

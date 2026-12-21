@@ -1,8 +1,14 @@
 // SPDX-License-Identifier: LicenseRef-MITNC-1.0
 // Copyright (c) 2026 James Ng
 
+use std::io::{BufReader, Cursor, Read};
+
+use flate2::read::MultiGzDecoder;
+use quick_xml::events::{BytesStart, Event};
+use quick_xml::Reader;
+
 use crate::catchup::UtcDateTime;
-use crate::gzip::stream_maybe_gzip;
+use crate::gzip::is_gzip_bytes;
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct EpgChannelDef {
@@ -22,8 +28,29 @@ pub struct EpgProgramme {
     pub category: Option<String>,
 }
 
-/// Streams an XMLTV document (either raw `.xml` or `.xml.gz` gzip-compressed) in 64 KB chunks
-/// without building an in-memory DOM, invoking `on_channel` and `on_programme` as elements close.
+struct LimitedReader<R> {
+    inner: R,
+    read_bytes: usize,
+    limit: usize,
+}
+
+impl<R: Read> Read for LimitedReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let n = self.inner.read(buf)?;
+        self.read_bytes = self.read_bytes.saturating_add(n);
+        if self.read_bytes > self.limit {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "Decompressed XMLTV exceeds safety limit",
+            ));
+        }
+        Ok(n)
+    }
+}
+
+/// Streams an XMLTV document (either raw `.xml` or `.xml.gz` gzip-compressed) using
+/// **`quick-xml`** + **`flate2::read::MultiGzDecoder`** without building an in-memory DOM,
+/// invoking `on_channel` and `on_programme` as elements close.
 pub fn parse_xmltv_streaming<FC, FP>(
     raw_or_gzipped: &[u8],
     mut on_channel: FC,
@@ -34,11 +61,73 @@ where
     FP: FnMut(EpgProgramme) -> Result<(), String>,
 {
     const MAX_DECOMPRESSED_EPG_BYTES: usize = 512 * 1024 * 1024; // 512 MB cap
-    let mut state = XmltvIncrementalState::default();
 
-    stream_maybe_gzip(raw_or_gzipped, MAX_DECOMPRESSED_EPG_BYTES, |chunk| {
-        state.feed(chunk, &mut on_channel, &mut on_programme)
-    })
+    if is_gzip_bytes(raw_or_gzipped) {
+        let gz = LimitedReader {
+            inner: MultiGzDecoder::new(raw_or_gzipped),
+            read_bytes: 0,
+            limit: MAX_DECOMPRESSED_EPG_BYTES,
+        };
+        parse_xmltv_reader(BufReader::with_capacity(64 * 1024, gz), &mut on_channel, &mut on_programme)
+    } else {
+        let raw = LimitedReader {
+            inner: Cursor::new(raw_or_gzipped),
+            read_bytes: 0,
+            limit: MAX_DECOMPRESSED_EPG_BYTES,
+        };
+        parse_xmltv_reader(BufReader::with_capacity(64 * 1024, raw), &mut on_channel, &mut on_programme)
+    }
+}
+
+fn parse_xmltv_reader<R, FC, FP>(
+    reader_in: R,
+    on_channel: &mut FC,
+    on_programme: &mut FP,
+) -> Result<(), String>
+where
+    R: std::io::BufRead,
+    FC: FnMut(EpgChannelDef) -> Result<(), String>,
+    FP: FnMut(EpgProgramme) -> Result<(), String>,
+{
+    let mut reader = Reader::from_reader(reader_in);
+    reader.config_mut().trim_text(false);
+    let mut buf = Vec::with_capacity(4096);
+    let mut state = XmltvState::default();
+
+    loop {
+        match reader.read_event_into(&mut buf) {
+            Ok(Event::Start(e)) => {
+                state.handle_start(&e, false);
+            }
+            Ok(Event::Empty(e)) => {
+                state.handle_start(&e, true);
+            }
+            Ok(Event::Text(e)) => {
+                if state.capturing_tag.is_some() {
+                    if let Ok(unescaped) = e.unescape() {
+                        state.text_acc.push_str(&unescaped);
+                    } else {
+                        state.text_acc.push_str(&String::from_utf8_lossy(e.as_ref()));
+                    }
+                }
+            }
+            Ok(Event::CData(e)) => {
+                if state.capturing_tag.is_some() {
+                    state.text_acc.push_str(&String::from_utf8_lossy(e.as_ref()));
+                }
+            }
+            Ok(Event::End(e)) => {
+                let tag = String::from_utf8_lossy(e.name().as_ref()).to_ascii_lowercase();
+                state.handle_end(&tag, on_channel, on_programme)?;
+            }
+            Ok(Event::Eof) => break,
+            Err(e) => return Err(format!("XMLTV parse error: {}", e)),
+            _ => {}
+        }
+        buf.clear();
+    }
+
+    Ok(())
 }
 
 /// Produces a normalized exact key and an optional stripped broadcast short-name key
@@ -50,7 +139,6 @@ pub fn canonicalize_channel_keys(raw_name: &str) -> (String, Option<String>) {
         return (exact, None);
     }
 
-    // Strip parenthesized / bracketed annotations: e.g. "BBC One HD (UK) [Backup]" -> "BBC One HD"
     let mut stripped = String::with_capacity(exact.len());
     let mut paren_depth = 0usize;
     let mut bracket_depth = 0usize;
@@ -108,10 +196,11 @@ pub fn parse_xmltv_timestamp(raw: &str) -> Option<i64> {
         return None;
     }
 
-    let (digits_part, tz_part) = match trimmed.find(|c: char| c.is_ascii_whitespace() || c == '+' || c == '-' || c == 'Z') {
-        Some(idx) => (&trimmed[..idx], trimmed[idx..].trim()),
-        None => (trimmed, ""),
-    };
+    let (digits_part, tz_part) =
+        match trimmed.find(|c: char| c.is_ascii_whitespace() || c == '+' || c == '-' || c == 'Z') {
+            Some(idx) => (&trimmed[..idx], trimmed[idx..].trim()),
+            None => (trimmed, ""),
+        };
 
     if digits_part.len() < 12 || !digits_part.bytes().all(|b| b.is_ascii_digit()) {
         return None;
@@ -128,7 +217,12 @@ pub fn parse_xmltv_timestamp(raw: &str) -> Option<i64> {
         0
     };
 
-    if !(1..=12).contains(&month) || !(1..=31).contains(&day) || hour > 23 || minute > 59 || second > 60 {
+    if !(1..=12).contains(&month)
+        || !(1..=31).contains(&day)
+        || hour > 23
+        || minute > 59
+        || second > 60
+    {
         return None;
     }
 
@@ -147,7 +241,11 @@ pub fn parse_xmltv_timestamp(raw: &str) -> Option<i64> {
 }
 
 fn parse_tz_offset_seconds(tz: &str) -> i64 {
-    if tz.is_empty() || tz.eq_ignore_ascii_case("Z") || tz.eq_ignore_ascii_case("UTC") || tz.eq_ignore_ascii_case("GMT") {
+    if tz.is_empty()
+        || tz.eq_ignore_ascii_case("Z")
+        || tz.eq_ignore_ascii_case("UTC")
+        || tz.eq_ignore_ascii_case("GMT")
+    {
         return 0;
     }
     let bytes = tz.as_bytes();
@@ -181,99 +279,106 @@ struct PendingProg {
 }
 
 #[derive(Default)]
-struct XmltvIncrementalState {
-    buf: Vec<u8>,
+struct XmltvState {
     in_channel: Option<EpgChannelDef>,
     in_prog: Option<PendingProg>,
     capturing_tag: Option<&'static str>,
     text_acc: String,
 }
 
-impl XmltvIncrementalState {
-    fn feed<FC, FP>(
-        &mut self,
-        chunk: &[u8],
-        on_channel: &mut FC,
-        on_programme: &mut FP,
-    ) -> Result<(), String>
-    where
-        FC: FnMut(EpgChannelDef) -> Result<(), String>,
-        FP: FnMut(EpgProgramme) -> Result<(), String>,
-    {
-        self.buf.extend_from_slice(chunk);
-        let mut cursor = 0usize;
+fn extract_attr_ci(e: &BytesStart<'_>, target: &str) -> Option<String> {
+    for attr in e.attributes().flatten() {
+        let key = std::str::from_utf8(attr.key.as_ref()).ok()?;
+        if key.eq_ignore_ascii_case(target) {
+            let val = attr
+                .unescape_value()
+                .map(|c| c.into_owned())
+                .unwrap_or_else(|_| String::from_utf8_lossy(&attr.value).into_owned());
+            return Some(val);
+        }
+    }
+    None
+}
 
-        while cursor < self.buf.len() {
-            if let Some(rel_lt) = self.buf[cursor..].iter().position(|&b| b == b'<') {
-                // Capture text preceding '<' if inside a text leaf tag
-                if rel_lt > 0 && self.capturing_tag.is_some() {
-                    let text_slice = &self.buf[cursor..cursor + rel_lt];
-                    // Guard against splitting a multi-byte UTF-8 sequence right before '<' (always valid since '<' is ASCII 0x3C)
-                    self.text_acc
-                        .push_str(&String::from_utf8_lossy(text_slice));
-                }
-                cursor += rel_lt;
+impl XmltvState {
+    fn handle_start(&mut self, e: &BytesStart<'_>, is_self_closing: bool) {
+        let tag_buf = e.name();
+        let tag = String::from_utf8_lossy(tag_buf.as_ref()).to_ascii_lowercase();
 
-                // Check comments `<!-- ... -->` and `<![CDATA[ ... ]]>`
-                let rem = &self.buf[cursor..];
-                if rem.starts_with(b"<!--") {
-                    if let Some(end_c) = find_subslice(&rem[4..], b"-->") {
-                        cursor += 4 + end_c + 3;
-                        continue;
-                    } else {
-                        break; // Wait for more bytes
-                    }
-                }
-                if rem.starts_with(b"<![CDATA[") {
-                    if let Some(end_cd) = find_subslice(&rem[9..], b"]]>") {
-                        if self.capturing_tag.is_some() {
-                            self.text_acc
-                                .push_str(&String::from_utf8_lossy(&rem[9..9 + end_cd]));
+        match tag.as_str() {
+            "channel" if !is_self_closing => {
+                let id = extract_attr_ci(e, "id").unwrap_or_default().trim().to_string();
+                self.in_channel = Some(EpgChannelDef {
+                    id,
+                    display_names: Vec::new(),
+                    icon_url: None,
+                });
+                self.capturing_tag = None;
+                self.text_acc.clear();
+            }
+            "display-name" if self.in_channel.is_some() && !is_self_closing => {
+                self.capturing_tag = Some("display-name");
+                self.text_acc.clear();
+            }
+            "icon" => {
+                if let Some(ch) = self.in_channel.as_mut() {
+                    if ch.icon_url.is_none() {
+                        if let Some(src) = extract_attr_ci(e, "src") {
+                            let s = src.trim().to_string();
+                            if !s.is_empty() {
+                                ch.icon_url = Some(s);
+                            }
                         }
-                        cursor += 9 + end_cd + 3;
-                        continue;
-                    } else {
-                        break; // Wait for more bytes
                     }
-                }
-
-                // Normal XML tag `<...>`
-                let Some(tag_end) = find_tag_close_outside_quotes(rem) else {
-                    break; // Incomplete tag across chunk boundary; retain in `self.buf`
-                };
-                let tag_raw = String::from_utf8_lossy(&rem[1..tag_end]).into_owned();
-                cursor += tag_end + 1;
-                self.handle_tag(&tag_raw, on_channel, on_programme)?;
-            } else {
-                // No '<' in remaining bytes. If capturing text, keep up to last UTF-8 char boundary.
-                if self.capturing_tag.is_some() {
-                    let valid_len = utf8_complete_prefix_len(&self.buf[cursor..]);
-                    if valid_len > 0 {
-                        let s = std::str::from_utf8(&self.buf[cursor..cursor + valid_len])
-                            .unwrap_or("");
-                        self.text_acc.push_str(s);
-                        cursor += valid_len;
-                    }
-                    break;
-                } else {
-                    cursor = self.buf.len();
                 }
             }
+            "programme" if !is_self_closing => {
+                let channel_id = extract_attr_ci(e, "channel")
+                    .unwrap_or_default()
+                    .trim()
+                    .to_string();
+                let start_ts = extract_attr_ci(e, "start")
+                    .and_then(|s| parse_xmltv_timestamp(&s))
+                    .unwrap_or(0);
+                let stop_ts = extract_attr_ci(e, "stop")
+                    .and_then(|s| parse_xmltv_timestamp(&s))
+                    .unwrap_or(start_ts);
+                if !channel_id.is_empty() && start_ts > 0 {
+                    self.in_prog = Some(PendingProg {
+                        channel_id,
+                        start_ts,
+                        stop_ts: stop_ts.max(start_ts),
+                        ..PendingProg::default()
+                    });
+                } else {
+                    self.in_prog = None;
+                }
+                self.capturing_tag = None;
+                self.text_acc.clear();
+            }
+            "title" if self.in_prog.is_some() && !is_self_closing => {
+                self.capturing_tag = Some("title");
+                self.text_acc.clear();
+            }
+            "sub-title" if self.in_prog.is_some() && !is_self_closing => {
+                self.capturing_tag = Some("sub-title");
+                self.text_acc.clear();
+            }
+            "desc" if self.in_prog.is_some() && !is_self_closing => {
+                self.capturing_tag = Some("desc");
+                self.text_acc.clear();
+            }
+            "category" if self.in_prog.is_some() && !is_self_closing => {
+                self.capturing_tag = Some("category");
+                self.text_acc.clear();
+            }
+            _ => {}
         }
-
-        if cursor > 0 {
-            self.buf.drain(..cursor);
-        }
-        // Cap runaway malformed tags at 1 MB
-        if self.buf.len() > 1024 * 1024 {
-            self.buf.clear();
-        }
-        Ok(())
     }
 
-    fn handle_tag<FC, FP>(
+    fn handle_end<FC, FP>(
         &mut self,
-        tag_content: &str,
+        tag: &str,
         on_channel: &mut FC,
         on_programme: &mut FP,
     ) -> Result<(), String>
@@ -281,24 +386,33 @@ impl XmltvIncrementalState {
         FC: FnMut(EpgChannelDef) -> Result<(), String>,
         FP: FnMut(EpgProgramme) -> Result<(), String>,
     {
-        let trimmed = tag_content.trim();
-        if trimmed.is_empty() || trimmed.starts_with('?') || trimmed.starts_with('!') {
-            return Ok(());
-        }
-
-        if let Some(close_name) = trimmed.strip_prefix('/') {
-            let name = close_name.trim();
-            if name.eq_ignore_ascii_case("channel") {
+        match tag {
+            "channel" => {
+                self.capturing_tag = None;
+                self.text_acc.clear();
                 if let Some(ch) = self.in_channel.take() {
                     if !ch.id.is_empty() {
                         on_channel(ch)?;
                     }
                 }
+            }
+            "display-name" => {
+                if self.capturing_tag == Some("display-name") {
+                    let val = self.text_acc.trim().to_string();
+                    self.text_acc.clear();
+                    self.capturing_tag = None;
+                    if !val.is_empty() {
+                        if let Some(ch) = self.in_channel.as_mut() {
+                            ch.display_names.push(val);
+                        }
+                    }
+                }
+            }
+            "programme" => {
                 self.capturing_tag = None;
                 self.text_acc.clear();
-            } else if name.eq_ignore_ascii_case("programme") {
                 if let Some(p) = self.in_prog.take() {
-                    if !p.channel_id.is_empty() && !p.title.is_empty() && p.stop_ts > p.start_ts {
+                    if !p.title.is_empty() {
                         on_programme(EpgProgramme {
                             channel_id: p.channel_id,
                             start_ts: p.start_ts,
@@ -310,253 +424,75 @@ impl XmltvIncrementalState {
                         })?;
                     }
                 }
-                self.capturing_tag = None;
-                self.text_acc.clear();
-            } else if let Some(active) = self.capturing_tag {
-                if name.eq_ignore_ascii_case(active) {
-                    let decoded = decode_xml_entities(self.text_acc.trim());
+            }
+            "title" => {
+                if self.capturing_tag == Some("title") {
+                    let val = self.text_acc.trim().to_string();
                     self.text_acc.clear();
                     self.capturing_tag = None;
-
-                    if !decoded.is_empty() {
-                        match active {
-                            "display-name" => {
-                                if let Some(ref mut ch) = self.in_channel {
-                                    if !ch.display_names.contains(&decoded) {
-                                        ch.display_names.push(decoded);
-                                    }
-                                }
+                    if !val.is_empty() {
+                        if let Some(p) = self.in_prog.as_mut() {
+                            if p.title.is_empty() {
+                                p.title = val;
                             }
-                            "title" => {
-                                if let Some(ref mut p) = self.in_prog {
-                                    if p.title.is_empty() {
-                                        p.title = decoded;
-                                    }
-                                }
-                            }
-                            "sub-title" => {
-                                if let Some(ref mut p) = self.in_prog {
-                                    if p.subtitle.is_none() {
-                                        p.subtitle = Some(decoded);
-                                    }
-                                }
-                            }
-                            "desc" => {
-                                if let Some(ref mut p) = self.in_prog {
-                                    if p.description.is_none() {
-                                        p.description = Some(decoded);
-                                    }
-                                }
-                            }
-                            "category" => {
-                                if let Some(ref mut p) = self.in_prog {
-                                    if p.category.is_none() {
-                                        p.category = Some(decoded);
-                                    }
-                                }
-                            }
-                            _ => {}
                         }
                     }
                 }
             }
-            return Ok(());
-        }
-
-        let self_closing = trimmed.ends_with('/');
-        let body = if self_closing {
-            trimmed[..trimmed.len() - 1].trim()
-        } else {
-            trimmed
-        };
-
-        let (elem_name, attr_str) = match body.find(|c: char| c.is_ascii_whitespace()) {
-            Some(idx) => (&body[..idx], &body[idx + 1..]),
-            None => (body, ""),
-        };
-
-        if elem_name.eq_ignore_ascii_case("channel") {
-            let id = extract_xml_attr(attr_str, "id")
-                .map(|s| decode_xml_entities(&s))
-                .unwrap_or_default();
-            if !self_closing {
-                self.in_channel = Some(EpgChannelDef {
-                    id,
-                    display_names: Vec::new(),
-                    icon_url: None,
-                });
-            }
-        } else if elem_name.eq_ignore_ascii_case("icon") {
-            if let Some(ref mut ch) = self.in_channel {
-                if ch.icon_url.is_none() {
-                    ch.icon_url = extract_xml_attr(attr_str, "src").map(|s| decode_xml_entities(&s));
+            "sub-title" => {
+                if self.capturing_tag == Some("sub-title") {
+                    let val = self.text_acc.trim().to_string();
+                    self.text_acc.clear();
+                    self.capturing_tag = None;
+                    if !val.is_empty() {
+                        if let Some(p) = self.in_prog.as_mut() {
+                            if p.subtitle.is_none() {
+                                p.subtitle = Some(val);
+                            }
+                        }
+                    }
                 }
             }
-        } else if elem_name.eq_ignore_ascii_case("programme") {
-            if !self_closing {
-                let channel_id = extract_xml_attr(attr_str, "channel")
-                    .map(|s| decode_xml_entities(&s))
-                    .unwrap_or_default();
-                let start_ts = extract_xml_attr(attr_str, "start")
-                    .and_then(|s| parse_xmltv_timestamp(&s))
-                    .unwrap_or(0);
-                let stop_ts = extract_xml_attr(attr_str, "stop")
-                    .and_then(|s| parse_xmltv_timestamp(&s))
-                    .unwrap_or_else(|| if start_ts > 0 { start_ts + 3600 } else { 0 });
-
-                self.in_prog = Some(PendingProg {
-                    channel_id,
-                    start_ts,
-                    stop_ts,
-                    ..PendingProg::default()
-                });
-            }
-        } else if !self_closing {
-            let capture = if self.in_channel.is_some() && elem_name.eq_ignore_ascii_case("display-name") {
-                Some("display-name")
-            } else if self.in_prog.is_some() {
-                if elem_name.eq_ignore_ascii_case("title") {
-                    Some("title")
-                } else if elem_name.eq_ignore_ascii_case("sub-title") {
-                    Some("sub-title")
-                } else if elem_name.eq_ignore_ascii_case("desc") {
-                    Some("desc")
-                } else if elem_name.eq_ignore_ascii_case("category") {
-                    Some("category")
-                } else {
-                    None
+            "desc" => {
+                if self.capturing_tag == Some("desc") {
+                    let val = self.text_acc.trim().to_string();
+                    self.text_acc.clear();
+                    self.capturing_tag = None;
+                    if !val.is_empty() {
+                        if let Some(p) = self.in_prog.as_mut() {
+                            if p.description.is_none() {
+                                p.description = Some(val);
+                            }
+                        }
+                    }
                 }
-            } else {
-                None
-            };
-            if let Some(tag) = capture {
-                self.capturing_tag = Some(tag);
-                self.text_acc.clear();
             }
+            "category" => {
+                if self.capturing_tag == Some("category") {
+                    let val = self.text_acc.trim().to_string();
+                    self.text_acc.clear();
+                    self.capturing_tag = None;
+                    if !val.is_empty() {
+                        if let Some(p) = self.in_prog.as_mut() {
+                            if p.category.is_none() {
+                                p.category = Some(val);
+                            }
+                        }
+                    }
+                }
+            }
+            _ => {}
         }
-
         Ok(())
     }
 }
 
-fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
-    haystack.windows(needle.len()).position(|w| w == needle)
-}
-
-fn find_tag_close_outside_quotes(rem: &[u8]) -> Option<usize> {
-    let mut quote: Option<u8> = None;
-    for (i, &b) in rem.iter().enumerate().skip(1) {
-        match quote {
-            Some(q) if b == q => quote = None,
-            Some(_) => {}
-            None if b == b'"' || b == b'\'' => quote = Some(b),
-            None if b == b'>' => return Some(i),
-            None => {}
-        }
-    }
-    None
-}
-
-fn utf8_complete_prefix_len(bytes: &[u8]) -> usize {
-    match std::str::from_utf8(bytes) {
-        Ok(_) => bytes.len(),
-        Err(e) => e.valid_up_to(),
-    }
-}
-
-fn extract_xml_attr(attrs: &str, target_key: &str) -> Option<String> {
-    let bytes = attrs.as_bytes();
-    let len = bytes.len();
-    let mut i = 0usize;
-
-    while i < len {
-        while i < len && bytes[i].is_ascii_whitespace() {
-            i += 1;
-        }
-        let k_start = i;
-        while i < len && !bytes[i].is_ascii_whitespace() && bytes[i] != b'=' {
-            i += 1;
-        }
-        let key = &attrs[k_start..i];
-        while i < len && bytes[i].is_ascii_whitespace() {
-            i += 1;
-        }
-        if i >= len || bytes[i] != b'=' {
-            continue;
-        }
-        i += 1;
-        while i < len && bytes[i].is_ascii_whitespace() {
-            i += 1;
-        }
-        if i >= len {
-            break;
-        }
-        let val = if bytes[i] == b'"' || bytes[i] == b'\'' {
-            let q = bytes[i];
-            i += 1;
-            let v_start = i;
-            while i < len && bytes[i] != q {
-                i += 1;
-            }
-            let v = &attrs[v_start..i];
-            if i < len && bytes[i] == q {
-                i += 1;
-            }
-            v
-        } else {
-            let v_start = i;
-            while i < len && !bytes[i].is_ascii_whitespace() {
-                i += 1;
-            }
-            &attrs[v_start..i]
-        };
-
-        if key.eq_ignore_ascii_case(target_key) {
-            return Some(val.to_string());
-        }
-    }
-    None
-}
-
+/// Decodes XML character entities using `quick-xml`.
 pub fn decode_xml_entities(input: &str) -> String {
     if !input.contains('&') {
         return input.to_string();
     }
-    let mut out = String::with_capacity(input.len());
-    let mut rest = input;
-
-    while let Some(amp) = rest.find('&') {
-        out.push_str(&rest[..amp]);
-        let after_amp = &rest[amp + 1..];
-        if let Some(semi) = after_amp.find(';') {
-            let entity = &after_amp[..semi];
-            let decoded = match entity {
-                "amp" => Some('&'),
-                "lt" => Some('<'),
-                "gt" => Some('>'),
-                "quot" => Some('"'),
-                "apos" => Some('\''),
-                _ if entity.starts_with("#x") || entity.starts_with("#X") => {
-                    u32::from_str_radix(&entity[2..], 16)
-                        .ok()
-                        .and_then(char::from_u32)
-                }
-                _ if entity.starts_with('#') => entity[1..]
-                    .parse::<u32>()
-                    .ok()
-                    .and_then(char::from_u32),
-                _ => None,
-            };
-
-            if let Some(ch) = decoded {
-                out.push(ch);
-                rest = &after_amp[semi + 1..];
-                continue;
-            }
-        }
-        out.push('&');
-        rest = after_amp;
-    }
-    out.push_str(rest);
-    out
+    quick_xml::escape::unescape(input)
+        .map(|s| s.into_owned())
+        .unwrap_or_else(|_| input.to_string())
 }

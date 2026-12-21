@@ -346,6 +346,14 @@ extension RustCatalogBridge {
         ferrite_mpv_is_available()
     }
 
+    public static func fetchEngineCapabilities() -> EngineCapabilitiesRecord? {
+        guard let ptr = ferrite_engine_capabilities_json() else { return nil }
+        defer { ferrite_string_free(ptr) }
+        let json = String(cString: ptr)
+        guard let data = json.data(using: .utf8) else { return nil }
+        return try? JSONDecoder().decode(EngineCapabilitiesRecord.self, from: data)
+    }
+
     public func startSendToTvServer(port: UInt16, deviceName: String) -> RustSendToTvBridge? {
         let docs = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
         let inbox = docs?.appendingPathComponent("Ferrite/Inbox").path ?? NSTemporaryDirectory()

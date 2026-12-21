@@ -720,3 +720,14 @@ pub unsafe extern "C" fn Java_io_ngjames_ferrite_NativeBridge_nativePluginsTrigg
     }))
     .unwrap_or_else(|_| jni_err(env, "panic_in_plugins_trigger"))
 }
+
+#[no_mangle]
+pub unsafe extern "C" fn Java_io_ngjames_ferrite_NativeBridge_nativeEngineCapabilitiesJson(
+    env: JNIEnv,
+    _cls: JClass,
+) -> JString {
+    catch_unwind(AssertUnwindSafe(|| {
+        jni_new_str(env, &ferrite_media::engine_capabilities_json())
+    }))
+    .unwrap_or_else(|_| jni_err(env, "panic_in_engine_capabilities"))
+}

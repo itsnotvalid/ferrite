@@ -541,6 +541,7 @@ char *ferrite_plugins_trigger_json(
     const char *payload_json
 );
 bool ferrite_mpv_is_available(void);
+char *ferrite_engine_capabilities_json(void);
 
 #ifdef __cplusplus
 }

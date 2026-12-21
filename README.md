@@ -3,7 +3,7 @@
 [![License: MITNC-1.0](https://img.shields.io/badge/License-MITNC--1.0-red.svg)](LICENSE)
 [![Repository: ngjames/ferrite](https://img.shields.io/badge/GitHub-ngjames%2Fferrite-181717?logo=github)](https://github.com/ngjames/ferrite)
 
-**Ferrite v0.3** (`io.ngjames.ferrite`) is a fast, lightweight, 100% free & open-source **Universal Media & IPTV Player** (inspired by **Infuse** and **IINA** — zero Pro paywall, zero tracking, zero telemetry) powered by a **zero-external-crate Rust media, container, metadata, cloud VFS, plugin, HDR, subtitle, dual-stack network/proxy, cast, EPG, catalog & MCP engine** paired with native hardware- and software-accelerated clients across **macOS, iOS, iPadOS, Apple TV (tvOS), Android, Android TV, Windows, and Linux**.
+**Ferrite v0.3** (`io.ngjames.ferrite`) is a fast, lightweight, 100% free & open-source **Universal Media & IPTV Player** (inspired by **Infuse** and **IINA** — zero Pro paywall, zero tracking, zero telemetry) powered by a **high-efficiency SIMD & pure-Rust crate-accelerated engine** (`memchr`, `bytes`, `crc32fast`, `rustc-hash`, `symphonia`, `serde_json`, `flate2`, `quick-xml`, `sha2`, `base64`) paired with native hardware- and software-accelerated UI clients across **macOS, iOS, iPadOS, Apple TV (tvOS), Android, Android TV, Windows, and Linux**.
 
 For deep-dive system diagrams, crate boundaries, container/bitstream normalizers, subtitle & cast protocols, dual-stack Happy Eyeballs & SOCKS5 routing, SQLite FTS5 schema, IINA-style plugin architecture, and FFI/JNI memory layout, see **[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)**.
 
@@ -124,7 +124,7 @@ Ferrite supports **17 software/OS-decoded audio format families** (plus live ISO
 
 ### 7. Broadcast & Streaming Subtitle Options
 
-- **Zero-Dependency Multi-Format Subtitle Parsers & Decoders (`ferrite-media/src/subtitles.rs`)**:
+- **Multi-Format Subtitle Parsers & Decoders (`ferrite-media/src/subtitles.rs`)**:
   - **CEA-608 (`ATSC A/53 GA94`) Closed Captions**: Extracted directly from H.264/HEVC ITU-T T.35 Prefix SEI and AV1 Metadata OBUs (supports Pop-On & Roll-Up CC1 buffers, PAC row/indent addressing, special North American characters, and erase-display commands).
   - **EBU / DVB Teletext Subtitles (`ETS 300 706`)**: Decodes MPEG-TS PES `0x06` Teletext subtitle pages (such as **Page 888** and PMT descriptor `0x56` pages) using Hamming `8/4` and odd-parity decoding.
   - **DVB Subtitles (`ETSI EN 300 743`)**: Automatic PMT descriptor `0x59` language & hearing-impaired track discovery.
@@ -149,15 +149,15 @@ Ferrite supports **17 software/OS-decoded audio format families** (plus live ISO
   - **`prefer_ipv6`** / **`prefer_ipv4`**: Ordered dual-stack preference with automatic cross-family fallback.
   - **`ipv4_only`** / **`ipv6_only`**: Strict `AF_INET` or `AF_INET6` enforcement across HTTP(S), SOCKS5, and multicast/SSM `udp://` / `rtp://` sockets.
 - **HTTP, HTTPS, SOCKS5 & SOCKS5h Proxy Support (`proxyMode`, `proxyUrl`, `noProxy`)**:
-  - Full zero-dependency **RFC 1928 / RFC 1929 Username/Password `socks5://` and `socks5h://` (remote proxy-side DNS resolution preventing DNS leaks)** plus **`http://` / `https://` `CONNECT` & Basic-Auth proxies**.
+  - Full **RFC 1928 / RFC 1929 Username/Password `socks5://` and `socks5h://` (remote proxy-side DNS resolution preventing DNS leaks)** plus **`http://` / `https://` `CONNECT` & Basic-Auth proxies**.
   - Automatic RFC 1918 private LAN, loopback (`127.0.0.1`, `::1`), link-local (`169.254.0.0/16`, `fe80::/10`), multicast, and custom `noProxy` domain suffix bypass (`.local`, `.lan`).
 - **Smart Multi-Route Probing & Split-Proxy Geo-Unblock (`smartRoutingEnabled`, `proxyMode: "smart"`)**:
-  - **`SmartRouter`**: Probes candidate primary/backup channel routes in parallel, maintains EWMA latency and consecutive-failure scores per URL and CDN host, and automatically fails over mid-session if an upstream line drops.
+  - **`SmartRouter`**: Probes candidate primary/backup channel routes in parallel, maintains EWMA latency and consecutive-failure scores per URL and CDN host (`FxHashMap`), and automatically fails over mid-session if an upstream line drops.
   - **Smart Split-Proxy (`proxyMode: "smart"`)**: Streams reachable CDNs directly at full line speed while automatically routing timed-out or geo-blocked (`HTTP 401 / 403 / 451`) hosts through the configured proxy.
 
 ### 10. Embedded Model Context Protocol (MCP) Server
 
-Ferrite embeds a zero-dependency **Model Context Protocol** server inside `ferrite-core` supporting:
+Ferrite embeds a **`serde_json`-backed Model Context Protocol** server inside `ferrite-core` supporting:
 - **`2025-03-26` Streamable HTTP**: `POST` / `GET` / `DELETE` on `http://127.0.0.1:9876/mcp`
 - **`2024-11-05` Legacy HTTP + SSE**: `GET /sse` + `POST /messages`
 - **Desktop `stdio` Proxy**: `--mcp-stdio` (`--mcp-port <port>`) on macOS, Windows, and Linux
@@ -223,7 +223,7 @@ Everything is **100% free & open source** under `MITNC-1.0` — no Pro subscript
   - **33 Default Video Formats (+ Opt-in `H.266 / VVC`)**: `3GP`, `ASF`, `AV1`, `AVI`, `BDMV`, `DivX`, `DVDMEDIA`, `DVR-MS`, `FLV`, `H.264 (AVC)`, `H.265 (HEVC)`, `ISO/IMG`, `M4V`, `MKV`, `MOV`, `MP4`, `MPEG-1/2`, `MTS/M2TS`, `MXF`, `OGM`, `OGV`, `RMVB`, `STRM`, `STRMLNK`, `TS`, `VC-1`, `VIDEO_TS`, `VOB`, `VP8`, `VP9`, `WebM`, `WMV`, `WTV` (`H.266 / VVC` is gated behind compile-time `--features vvc` / `--enable-vvc` / `-EnableVvc`, OFF in default pre-compiled releases).
   - **17 Software/OS-Decoded Audio Formats + `IEC 61937` Bitstream Passthrough**: `AAC`, `HE-AAC v1/v2`, `AIFF`, `ALAC`, `Dolby Digital (AC-3)`, `Dolby Digital Plus (E-AC-3 5.1/7.1 Bed / Atmos Passthrough)`, `Dolby TrueHD (Core 7.1 / Passthrough)`, `DTS`, `DTS-HD MA (Core 7.1 / Passthrough)`, `FLAC`, `MP2`, `MP3`, `Ogg/Vorbis`, `Opus`, `24-bit PCM`, `TTA`, `WAV`, `WMA`, plus **`Dolby AC-4` (HDMI Bitstream Passthrough Only)**.
   - **15 Subtitle Formats + One-Tap OpenSubtitles**: `DVB`, `DVDSub`, `MicroDVD`, `MPL2`, `PGS/SUP`, `SAMI/SMI`, `SRT`, `SSA/ASS`, `SUB`, `Timed Text (TTML)`, `TMP`, `TXT`, `VobSub`, `WebVTT`, `XSUB`, plus embedded `CEA-608`/`Teletext`, automatic `OpenSubtitles` file-hash search & download.
-  - **Unencrypted Discs, Links & Optional `libmpv`**: `.strm`/`.strmlnk` resolver (with Kodi pipe headers), **unencrypted** `BDMV`/`VIDEO_TS`/ISO UDF detection (zero bundled `AACS`/`BD+`/`CSS` decryption keys or libraries; `detect_disc_encryption()` flags encrypted commercial discs and instructs users to install external system decryption libraries), zero-dependency `EBML/MKV` & `ISO-BMFF/MP4` track/metadata/chapter parsers, and an IINA-style runtime `dlopen`/`LoadLibraryA` **`libmpv` (`FFmpeg` / `libavcodec`)** backend.
+  - **Unencrypted Discs, Links & Optional `libmpv`**: `.strm`/`.strmlnk` resolver (with Kodi pipe headers), **unencrypted** `BDMV`/`VIDEO_TS`/ISO UDF detection (zero bundled `AACS`/`BD+`/`CSS` decryption keys or libraries; `detect_disc_encryption()` flags encrypted commercial discs and instructs users to install external system decryption libraries), **Symphonia** pure-Rust container/metadata prober plus fast `EBML/MKV` & `ISO-BMFF/MP4` track/metadata/chapter parsers, and an IINA-style runtime `dlopen`/`LoadLibraryA` **`libmpv` (`FFmpeg` / `libavcodec`)** backend.
 - **Stream from Anywhere (`crates/ferrite-core/src/vfs.rs` & `media_servers.rs`)**:
   - Local folders, `SMB`, `NFS`, `SFTP`, `WebDAV`, `OpenList`, `UPnP/DLNA`, `FTP`/`FTPS`/`FTPES`, `HTTP/HTTPS` autoindex, Wi-Fi Travel Drives (`AirStash`, `SanDisk Connect`).
   - **Media Servers**: **Plex**, **Emby**, and **Jellyfin** browsing plus 2-way watched/progress sync.
@@ -231,10 +231,10 @@ Everything is **100% free & open source** under `MITNC-1.0` — no Pro subscript
 - **Get Organized, Automagically (`crates/ferrite-core/src/enrichment.rs` & `library.rs`)**:
   - Automatic metadata, posters, backdrops, ratings & HD video trailers (TMDB API or zero-key Apple iTunes / TVMaze).
   - **Skip Intros & Credits**: Powered by MKV/MP4 chapters, **TheIntroDB.org**, and **IntroDB.app** (floating `Skip Intro` button or automatic skip).
-  - **Trakt.tv Scrobbling**, **Custom Collections & Playlists** (Shuffle & Loop), **AI / Spatial CAS & Lanczos-3 Video Upscaling**, and **Parental Controls** (salted SHA-256 PIN + max rating filter).
-- **Dedicated 2D TV Guide & Settings Tab (All 6 Platforms)**:
+  - **Trakt.tv Scrobbling**, **Custom Collections & Playlists** (Shuffle & Loop), **AI / Spatial CAS & Lanczos-3 Video Upscaling**, and **Parental Controls** (salted `sha2` SHA-256 PIN + max rating filter).
+- **Dedicated 2D TV Guide & Settings Tab (Native UI on All 6 Platforms)**:
   - **2D TV Guide Grid**: Multi-channel × timeline EPG with live indicator, instant tune, and 6-mode catch-up replay.
-  - **Settings Tab**: **Send to TV** (`:8765` HTML5 Drag-and-Drop Web Transfer Portal, `/api/upload`, `/api/import-m3u`, `/api/restore-backup`, HTTP 206 Range local file streamer, and UDP `:8766` LAN peer handoff), **Backup & Restore** (`.ferritebackup.json` read/write local file via native panels/SAF), **Player Engine Selector** (`Auto Hybrid` / `Ferrite Rust` / `Native OS` / `libmpv`), **HW/SW Decode**, **Background Playback**, **Picture-in-Picture (PiP)**, **Audio Output** (`Auto` / `Stereo` / `Surround` / `Passthrough` / `Spatial`), **Preview On/Off**, **Themes** (`Dark Cinema` / `AMOLED Pure Black` / `Light` + accent), **iCloud / WebDAV Cloud Sync**, **Parental Controls**, **Plugins**, **Network IPv4/IPv6 & Proxy**, and **MCP Server**.
+  - **Settings Tab**: **Send to TV** (`:8765` HTML5 Drag-and-Drop Web Transfer Portal, `/api/upload`, `/api/import-m3u`, `/api/restore-backup`, HTTP 206 Range local file streamer, and UDP `:8766` LAN peer handoff), **Backup & Restore** (`.ferritebackup.json` read/write local file via native panels/SAF), **Player Engine Selector** (`Auto Hybrid` / `Ferrite Rust` / `Native OS` / `libmpv`), **HW/SW Decode**, **Background Playback**, **Picture-in-Picture (PiP)**, **Audio Output** (`Auto` / `Stereo` / `Surround 5.1/7.1 Bed` / `HDMI Passthrough (IEC 61937)` / `Spatial`), **Preview On/Off**, **Themes** (`Dark Cinema` / `AMOLED Pure Black` / `Light` + accent), **iCloud / WebDAV Cloud Sync**, **Parental Controls**, **Plugins**, **Network IPv4/IPv6 & Proxy**, **MCP Server**, and the live **Codec Policy & Engine Capabilities** panel (backed by `ferrite_engine_capabilities_json()`).
 - **IINA-Style Cross-Platform Plugin System (`crates/ferrite-core/src/plugins.rs`)**:
   - Standard `Info.json` manifest loader supporting 4 built-in free plugins (`opensubtitles`, `introdb`, `trakt`, `metadata-trailers`) and installing custom plugin directories from disk.
 
@@ -246,7 +246,20 @@ Ferrite follows a strict **3-tier codec/decoder & patent-compliance policy** so 
 | :--- | :--- | :--- |
 | **Tier 1 — Cut from SW Decode / Core Repo** | `Dolby AC-4`, `Dolby Atmos JOC` / `DTS:X` 3D spatial objects, `Dolby Vision Profile 7 FEL` (`UNSPEC63`), `AACS` / `BD+` / `CSS` disc decryption | `AC-4` software decode removed (`IEC 61937` passthrough only); `Atmos`/`DTS:X` decode strictly the **5.1/7.1 bed** locally + `IEC 61937` passthrough for intact 3D objects; DV P7 `UNSPEC63` stripped (falls back to 10-bit `HDR10`); encrypted discs detected via `detect_disc_encryption()` with **zero bundled decryption libraries**. |
 | **Tier 2 — Opt-In Build Flags (Default OFF)** | `VVC / H.266` (`--features vvc`), `SL-HDR1/2` & `HDR Vivid` (`--features patent-hdr`) | Disabled in default binary releases (`--enable-vvc` / `--enable-patent-hdr` or `-EnableVvc` / `-EnablePatentHdr` to opt in); `libmpv` passes `vd=-vvc,-libvvdec` when `vvc` is off; `SL-HDR` and `HDR Vivid` gracefully fall back to open `HDR10` / `HLG` base transfers. |
-| **Tier 3 — Safe Default Pipeline** | 33 video formats (`H.264`, `HEVC`, `AV1`, `VP8/9`, `MPEG-1/2`, `WMV/VC-1`, `RMVB`, `DivX`...), 5 HDR (`SDR`, `HLG`, `HDR10`, `HDR10+`, single-layer DV P5/P8), 17 SW/bed audio (`AC-3`, `E-AC-3` bed, `TrueHD Core 7.1`, `DTS`, `DTS-HD MA Core 7.1`, `WMA`, `AAC`/`HE-AAC`, `FLAC`, `Opus`, `Vorbis`, `MP2/3`, `ALAC`, `TTA`, `PCM`/`WAV`/`AIFF`), 15 subtitles, unencrypted `BDMV`/`DVD` | Shipped enabled across all 6 platforms with zero external Rust crates and unchanged C-ABI / JNI integer IDs. |
+| **Tier 3 — Safe Default Pipeline** | 33 video formats (`H.264`, `HEVC`, `AV1`, `VP8/9`, `MPEG-1/2`, `WMV/VC-1`, `RMVB`, `DivX`...), 5 HDR (`SDR`, `HLG`, `HDR10`, `HDR10+`, single-layer DV P5/P8), 17 SW/bed audio (`AC-3`, `E-AC-3` bed, `TrueHD Core 7.1`, `DTS`, `DTS-HD MA Core 7.1`, `WMA`, `AAC`/`HE-AAC`, `FLAC`, `Opus`, `Vorbis`, `MP2/3`, `ALAC`, `TTA`, `PCM`/`WAV`/`AIFF`), 15 subtitles, unencrypted `BDMV`/`DVD` | Shipped enabled across all 6 platforms with pure-Rust crate acceleration and unchanged C-ABI / JNI integer IDs. |
+
+**Crate-Accelerated Pure-Rust Engine Stack (`[workspace.dependencies]`):**
+
+| Crate | Purpose |
+| :--- | :--- |
+| `memchr` (`2`) | AVX2/SSE2/NEON SIMD scanning for MPEG-TS `0x47` sync lock, Annex-B `00 00 01` NAL splitting, and container searches |
+| `bytes` (`1`) | Zero-copy `BytesMut` TS residual buffer with O(1) `advance()` |
+| `crc32fast` (`1`) | Hardware-accelerated IEEE 802.3 CRC-32 (`crc32_ieee`) |
+| `symphonia` (`0.5`, patent-safe) | Pure-Rust container & metadata probing (`mkv`, `isomp4`, `ogg`, `wav`, `aiff`, `flac`, `mp3`, `aac`, `pcm`, `alac`, `vorbis`, `adpcm`) |
+| `serde` / `serde_json` (`1`) | Fast RFC 8259 JSON parsing/serialization (`EngineCapabilities`, MCP, catalog, Xtream, cloud, plugins) |
+| `flate2` (`1`, `rust_backend`) | Pure-Rust streaming `MultiGzDecoder` (`miniz_oxide`) replacing hand-rolled DEFLATE & Unix `libz` FFI |
+| `quick-xml` (`0.37`) | Streaming XMLTV EPG parser & XML entity unescaping |
+| `sha2` (`0.10`) · `base64` (`0.22`) · `rustc-hash` (`2`) | Hardware-accelerated SHA-256 parental PINs, RFC 4648 proxy auth encoding, and fast `FxHashMap` `SmartRouter` lookups |
 
 **Why Ferrite uses BOTH `IEC 61937` HDMI Bitstream Passthrough AND Runtime `FFmpeg` (`libmpv` / `gst-libav`) Fallback:**
 1. **`IEC 61937` HDMI / eARC / S/PDIF Bitstream Passthrough** (`pack_iec61937_burst`, `Pa=0xF872, Pb=0x4E1F`) is required for `Dolby AC-4` and intact 3D `Dolby Atmos` / `DTS:X` spatial object layers, because mainline **`FFmpeg` (`libavcodec`) cannot decode `AC-4` in software and cannot render 3D Atmos/DTS:X objects**.
@@ -254,7 +267,7 @@ Ferrite follows a strict **3-tier codec/decoder & patent-compliance policy** so 
 
 ### 11. Real-Time Diagnostics HUD & Controls
 
-- **Live Telemetry Overlay**: Toggleable monospace HUD displaying active engine & decode mode badge (`[HW]`, `[SW]`, `[AUDIO]`), video codec, resolution/scan (`3840x2160p`), HDR badge (`Dolby Vision P8`, `HDR10 · 1000 nits`, `HDR10+`, `HLG · BT.2100`), audio codec/kHz/channels (`Dolby Digital Plus (5.1/7.1 Bed / Atmos Passthrough) · 48 kHz · 6ch`), PI clock rate (`1.00x`), buffer cushion (`ms`), live bitrate (`Mbps`), TS packet count, continuity-counter errors, active network stack/proxy/route (`NET : AUTO · PROXY · Route #1`), and fast-zap first-keyframe latency (`ms`).
+- **Live Telemetry Overlay**: Toggleable monospace HUD displaying active engine & decode mode badge (`[HW]`, `[SW]`, `[AUDIO]`, **`SIMD`**), video codec, resolution/scan (`3840x2160p`), HDR badge (`Dolby Vision P8`, `HDR10 · 1000 nits`, `HDR10+`, `HLG · BT.2100`), audio codec/kHz/channels + active output mode (`[IEC 61937 HDMI]` / `[5.1/7.1 BED]`), PI clock rate (`1.00x`), buffer cushion (`ms`), live bitrate (`Mbps`), TS packet count, continuity-counter errors, active network stack/proxy/route (`NET : AUTO · PROXY · Route #1`), and fast-zap first-keyframe latency (`ms`).
 - **Keyboard & Remote Shortcuts**:
   - **Desktop (`macOS` / `Windows` / `Linux`)**: `Space` Play/Pause · `↑` / `↓` Instant Channel Zap · `C` Cycle Subtitles (Windows) · `Ctrl+P` Toggle Topmost PiP (Windows) · `⌘I` / `Ctrl+I` Toggle Diagnostics HUD · `⌘G` / `Ctrl+G` Toggle EPG Guide · `⇧⌘M` / `Ctrl+Shift+M` Toggle MCP Server · `F11` Fullscreen (Windows).
   - **Living-Room TV (`tvOS` & `Android TV`)**: D-pad `Up`/`Down` & `CH+`/`CH-` instant zapping while fullscreen · `0–9` direct numeric channel jump OSD (`CH 12`) · `CAPTIONS` button direct subtitle toggle · `Menu`/`Back`/`Center` translucent Live Guide overlay · Quick tabs (`Lib`/`Guide`/`Shares`/`Plug`/`Set`), `Cast`, and `Net` remote dialogs.

@@ -1039,26 +1039,18 @@ fn pack_length_prefixed(nals: &[&[u8]]) -> Vec<u8> {
     out
 }
 
-/// Splits an Annex-B byte buffer into raw NAL unit slices (start codes and trailing zero padding stripped).
+/// Splits an Annex-B byte buffer into raw NAL unit slices (start codes and trailing zero padding stripped)
+/// using SIMD `memchr::memmem` scanning.
 pub fn split_annex_b_nals(buf: &[u8]) -> Vec<&[u8]> {
     let mut nals = Vec::new();
-    let len = buf.len();
+    let finder = memchr::memmem::Finder::new(b"\x00\x00\x01");
     let mut cur_nal_start: Option<usize> = None;
-    let mut i = 0usize;
 
-    while i + 3 <= len {
-        let start_code_len = if buf[i] == 0 && buf[i + 1] == 0 && buf[i + 2] == 1 {
-            3
-        } else if i + 4 <= len && buf[i] == 0 && buf[i + 1] == 0 && buf[i + 2] == 0 && buf[i + 3] == 1
-        {
-            4
-        } else {
-            i += 1;
-            continue;
-        };
-
+    for pos in finder.find_iter(buf) {
         if let Some(start) = cur_nal_start {
-            let mut end = i;
+            // Trimming trailing zeros handles both 3-byte (`00 00 01`) and 4-byte (`00 00 00 01`)
+            // start codes as well as trailing zero padding between NAL units.
+            let mut end = pos;
             while end > start && buf[end - 1] == 0 {
                 end -= 1;
             }
@@ -1066,13 +1058,11 @@ pub fn split_annex_b_nals(buf: &[u8]) -> Vec<&[u8]> {
                 nals.push(&buf[start..end]);
             }
         }
-
-        cur_nal_start = Some(i + start_code_len);
-        i += start_code_len;
+        cur_nal_start = Some(pos + 3);
     }
 
     if let Some(start) = cur_nal_start {
-        let mut end = len;
+        let mut end = buf.len();
         while end > start && buf[end - 1] == 0 {
             end -= 1;
         }

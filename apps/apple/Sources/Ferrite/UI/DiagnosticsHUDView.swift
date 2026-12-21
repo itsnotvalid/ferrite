@@ -29,6 +29,14 @@ public struct DiagnosticsHUDView: View {
                     .foregroundStyle(.purple)
                     .clipShape(Capsule())
 
+                Text("SIMD")
+                    .font(.system(size: 10, weight: .bold, design: .monospaced))
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 2)
+                    .background(Color.blue.opacity(0.22))
+                    .foregroundStyle(.blue)
+                    .clipShape(Capsule())
+
                 if !diagnostics.hdrBadge.isEmpty {
                     Text(diagnostics.hdrBadge)
                         .font(.system(size: 10, weight: .bold, design: .monospaced))

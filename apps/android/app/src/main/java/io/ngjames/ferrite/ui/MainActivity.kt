@@ -664,6 +664,12 @@ class MainActivity : AppCompatActivity() {
             append("VIDEO : ${t.videoCodec} · $res\n")
             if (t.engineName.startsWith("RUST")) {
                 append("AUDIO : ${t.audioSummary}\n")
+                val outMode = when (player.audioOutputMode) {
+                    "passthrough" -> "HDMI IEC 61937 PASSTHROUGH"
+                    "surround" -> "5.1/7.1 BED"
+                    else -> player.audioOutputMode.uppercase(Locale.US)
+                }
+                append("OUT   : $outMode · ENGINE: Rust SIMD\n")
                 append(String.format(Locale.US, "CLOCK : %.2fx PI · Buf %.0f ms\n", t.playbackRate, t.bufferedMs))
                 append(String.format(Locale.US, "STREAM: %.2f Mbps · %d TS · %d CC", t.bitrateMbps, t.tsPackets, t.ccDiscontinuities))
                 if (t.networkBadge.isNotEmpty()) {
@@ -1773,6 +1779,12 @@ class MainActivity : AppCompatActivity() {
 
     private fun showSettingsDialog() {
         val st = runCatching { catalog.getRawSettingsJson() }.getOrNull() ?: JSONObject()
+        val audioOutLabel = when (st.optString("audioOutputMode", "auto")) {
+            "passthrough" -> "HDMI IEC 61937 Passthrough"
+            "surround" -> "Surround 5.1/7.1 Bed"
+            "spatial" -> "Spatial Audio (OS Output)"
+            else -> st.optString("audioOutputMode", "auto")
+        }
         val opts = arrayOf(
             "Send to TV: Discover LAN Ferrite TVs",
             "Backup: Export Local File (.ferritebackup.json)",
@@ -1781,14 +1793,15 @@ class MainActivity : AppCompatActivity() {
             "Player Engine: ${st.optString("enginePreference", "auto")} (tap to cycle)",
             "Background Play: ${if (player.backgroundPlayOffscreen) "ON" else "OFF"}",
             "Picture-in-Picture: Enter PiP Now",
-            "Audio Output: ${st.optString("audioOutputMode", "auto")} (tap to cycle)",
+            "Audio Output: $audioOutLabel (tap to cycle)",
             "AI / Sharp Upscaling: ${st.optString("upscalingMode", "off")} (tap to cycle)",
             "Preview On/Off: ${if (st.optBoolean("previewEnabled", true)) "ON" else "OFF"}",
             "Skip Intros (IntroDB): ${st.optString("skipIntroMode", "button")} (tap to cycle)",
             "Parental Controls: Set 4-Digit PIN",
             "Cloud Sync (WebDAV): Push Now",
             "Cloud Sync (WebDAV): Pull Now",
-            "Network, IPv4/IPv6 & Proxy Settings"
+            "Network, IPv4/IPv6 & Proxy Settings",
+            "Codec Policy & Engine Capabilities"
         )
         AlertDialog.Builder(this)
             .setTitle("Ferrite Settings (v0.3 · Free & Open Source)")
@@ -1876,9 +1889,31 @@ class MainActivity : AppCompatActivity() {
                         }
                     }
                     14 -> showNetworkProxyDialog()
+                    15 -> showEngineCapabilitiesDialog()
                 }
             }
             .setNegativeButton("Close", null)
+            .show()
+    }
+
+    private fun showEngineCapabilitiesDialog() {
+        val c = CatalogRepository.getEngineCapabilitiesJson()
+        val msg = buildString {
+            append("Engine Core:\n${c.optString("engineBackend", "Rust SIMD")}\n\n")
+            append("Video & HDR: ${c.optInt("videoFormatCount", 33)} Video · ${c.optInt("hdrDefaultCount", 5)} HDR\n")
+            append("Opt-In Patent Flags: VVC=${if (c.optBoolean("vvcEnabled")) "ON" else "OFF"} · SL-HDR/Vivid=${if (c.optBoolean("patentHdrEnabled")) "ON" else "OFF"}\n\n")
+            append("Dolby Vision: ${c.optString("dolbyVisionPolicy")}\n")
+            append("Discs: ${c.optString("discPolicy")}\n\n")
+            append("Audio (${c.optInt("audioSoftwareBedCount", 17)} SW/Bed):\n")
+            append("• ${c.optString("ac4Policy")}\n")
+            append("• ${c.optString("spatialObjectsPolicy")}\n\n")
+            append("Fallback: ${c.optString("ffmpegFallbackPolicy")}\n")
+            append("License: 100% Free & Open Source (MITNC-1.0)")
+        }
+        AlertDialog.Builder(this)
+            .setTitle("Codec Policy & Engine Capabilities")
+            .setMessage(msg)
+            .setPositiveButton("Close", null)
             .show()
     }
 }

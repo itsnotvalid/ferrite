@@ -19,7 +19,8 @@ pub use audio::{
     NormalizedAudioFrame,
 };
 pub use containers::{
-    classify_media_path_or_magic, detect_disc_encryption, extract_extension, inspect_ebml_mkv,
+    classify_media_path_or_magic, detect_disc_encryption, extract_extension,
+    inspect_container_bytes, inspect_container_with_symphonia, inspect_ebml_mkv,
     inspect_isobmff_mp4, is_audio_extension, is_iso_or_udf_magic, is_media_extension,
     is_mpeg_ps_vob_css_scrambled, is_subtitle_extension, is_video_extension, parse_strm_pointer,
     resolve_disc_folder, resolve_unencrypted_disc_title, ChapterMarker, ContainerMetadata,
@@ -44,12 +45,54 @@ pub use subtitles::{
     parse_webvtt, Cea608Decoder, SubtitleCue, SubtitleFormat, SubtitleTrackInfo,
     TeletextSubtitleDecoder,
 };
-pub use ts::{AudioTrackInfo, DemuxPacket, MpegTsDemuxer, PtsUnwrapper, TsDemuxStats};
+pub use ts::{crc32_ieee, AudioTrackInfo, DemuxPacket, MpegTsDemuxer, PtsUnwrapper, TsDemuxStats};
 pub use video::{
     classify_itu_t_t35_hdr, is_supported_single_layer_dovi_profile, split_annex_b_nals, HdrFormat,
     HdrStaticMetadata, NormalizedVideoFrame, VideoBitstreamNormalizer, VideoCodec,
     VideoColorimetry, VideoFormat, PATENT_HDR_ENABLED,
 };
+
+/// Live snapshot of Ferrite's SIMD/crate engine stack, patent-clean build flags, and codec policy,
+/// surfaced directly in Settings & Diagnostics UIs across Apple, Android/TV, Linux, and Windows.
+#[derive(Debug, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EngineCapabilities {
+    pub version: &'static str,
+    pub engine_backend: &'static str,
+    pub vvc_enabled: bool,
+    pub patent_hdr_enabled: bool,
+    pub mpv_runtime_available: bool,
+    pub video_format_count: usize,
+    pub hdr_default_count: usize,
+    pub audio_software_bed_count: usize,
+    pub ac4_policy: &'static str,
+    pub spatial_objects_policy: &'static str,
+    pub dolby_vision_policy: &'static str,
+    pub disc_policy: &'static str,
+    pub ffmpeg_fallback_policy: &'static str,
+}
+
+pub fn engine_capabilities() -> EngineCapabilities {
+    EngineCapabilities {
+        version: env!("CARGO_PKG_VERSION"),
+        engine_backend: "Rust SIMD (memchr · bytes · crc32fast · Symphonia · quick-xml · flate2 · serde_json)",
+        vvc_enabled: VVC_ENABLED,
+        patent_hdr_enabled: PATENT_HDR_ENABLED,
+        mpv_runtime_available: MpvRuntimeEngine::is_library_available(),
+        video_format_count: if VVC_ENABLED { 34 } else { 33 },
+        hdr_default_count: 5,
+        audio_software_bed_count: 17,
+        ac4_policy: "HDMI IEC 61937 Passthrough Only (SW Decode Cut)",
+        spatial_objects_policy: "5.1/7.1 Bed Decode Locally · 3D Atmos/DTS:X via IEC 61937 Passthrough",
+        dolby_vision_policy: "Single-Layer P5 & P8 (P7 FEL UNSPEC63 -> HDR10 Base)",
+        disc_policy: "Unencrypted BDMV/DVD/ISO Only (AACS/BD+/CSS Rejected)",
+        ffmpeg_fallback_policy: "Auto Runtime libmpv / gst-libav Fallback",
+    }
+}
+
+pub fn engine_capabilities_json() -> String {
+    serde_json::to_string(&engine_capabilities()).unwrap_or_else(|_| "{}".to_string())
+}
 
 #[cfg(test)]
 mod tests {
@@ -1057,5 +1100,52 @@ mod tests {
         assert_eq!(detect_disc_encryption(&bdplus_dir), DiscEncryptionStatus::EncryptedBdPlus);
         assert!(resolve_unencrypted_disc_title(&bdplus_dir).is_err());
         let _ = std::fs::remove_dir_all(&tmp_base);
+    }
+
+    #[test]
+    fn simd_crates_symphonia_and_engine_capabilities_work() {
+        // 1. EngineCapabilities JSON serialization via serde_json
+        let cap_json = engine_capabilities_json();
+        assert!(cap_json.contains("\"engineBackend\""));
+        assert!(cap_json.contains("Symphonia"));
+        assert!(cap_json.contains("\"ac4Policy\""));
+        assert!(cap_json.contains("\"spatialObjectsPolicy\""));
+        assert!(cap_json.contains("\"dolbyVisionPolicy\""));
+        assert!(cap_json.contains("\"discPolicy\""));
+
+        // 2. crc32fast matches standard IEEE 802.3 vector
+        assert_eq!(crc32_ieee(b"123456789"), 0xCBF4_3926);
+
+        // 3. SIMD Annex-B splitting handles 3-byte, 4-byte, and trailing zero padding
+        let annex_b = [
+            0x00, 0x00, 0x00, 0x01, 0x67, 0x42, 0x00, 0x00, 0x01, 0x68, 0xCE, 0x00, 0x00, 0x00,
+            0x00, 0x01, 0x65, 0x88, 0x00, 0x00,
+        ];
+        let nals = split_annex_b_nals(&annex_b);
+        assert_eq!(nals.len(), 3);
+        assert_eq!(nals[0], &[0x67, 0x42]);
+        assert_eq!(nals[1], &[0x68, 0xCE]);
+        assert_eq!(nals[2], &[0x65, 0x88]);
+
+        // 4. Symphonia pure-Rust probe reads valid PCM WAV metadata & duration
+        let mut wav = Vec::with_capacity(44 + 8000 * 2);
+        wav.extend_from_slice(b"RIFF");
+        wav.extend_from_slice(&((36 + 8000 * 2) as u32).to_le_bytes());
+        wav.extend_from_slice(b"WAVEfmt ");
+        wav.extend_from_slice(&16u32.to_le_bytes()); // PCM fmt chunk size
+        wav.extend_from_slice(&1u16.to_le_bytes()); // PCM
+        wav.extend_from_slice(&1u16.to_le_bytes()); // mono
+        wav.extend_from_slice(&8000u32.to_le_bytes()); // 8 kHz
+        wav.extend_from_slice(&16000u32.to_le_bytes()); // byte rate
+        wav.extend_from_slice(&2u16.to_le_bytes()); // block align
+        wav.extend_from_slice(&16u16.to_le_bytes()); // bits per sample
+        wav.extend_from_slice(b"data");
+        wav.extend_from_slice(&((8000 * 2) as u32).to_le_bytes());
+        wav.resize(44 + 8000 * 2, 0);
+
+        let meta = inspect_container_with_symphonia(&wav, Some("wav")).expect("symphonia wav");
+        assert_eq!(meta.audio_codec.as_deref(), Some("PCM"));
+        assert_eq!(meta.duration_ms, Some(1000));
+        assert_eq!(meta.tracks.len(), 1);
     }
 }

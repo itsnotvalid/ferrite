@@ -151,10 +151,7 @@ pub fn detect_mpeg_ts_sync(buf: &[u8]) -> Option<(usize, usize)> {
         let required_locks = if buf.len() >= stride * 3 + 1 { 4 } else { 3 };
         let limit = max_scan.min(buf.len() - (required_locks - 1) * stride);
 
-        for offset in 0..limit {
-            if buf[offset] != 0x47 {
-                continue;
-            }
+        for offset in memchr::memchr_iter(0x47, &buf[..limit]) {
             let mut locked = true;
             for step in 1..required_locks {
                 if buf[offset + step * stride] != 0x47 {

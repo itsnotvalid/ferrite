@@ -1,6 +1,6 @@
 # Ferrite — Clean-Room Cross-Platform Architecture
 
-> **100% Clean-Room & Zero External Rust Crates**: Every Rust crate in **Ferrite** (`ferrite-core`, `ferrite-media`, `ferrite-ffi`, `ferrite-windows`, `ferrite-linux`) is implemented from public broadcast, container, colorimetry, subtitle, casting, and network specifications (`ISO/IEC 13818-1` MPEG-TS, `ISO/IEC 14496-3/10/15` AAC/AVC/HEVC, `AOMedia AV1`, `SMPTE ST 2084/2086/2094-40`, `ITU-R BT.2100`, `ATSC A/52` & `A/53` CEA-608, `ETS 300 706` Teletext, `ETSI EN 300 743` DVB Subtitles, `W3C WebVTT`, `ETSI TS 103 190` AC-4 syncframe framing for `IEC 61937` bitstream passthrough, `IEC 61937-1/3/5/13/14`, `RFC 7845` Opus, `RFC 8216bis` HLS, `RFC 3550` RTP, `RFC 8305` Happy Eyeballs Dual-Stack IPv6/IPv4, `RFC 1928/1929` SOCKS5/SOCKS5h, `UPnP AVTransport:1`, `RFC 6762/6763` mDNS/DNS-SD, `RFC 1951/1952` GZIP/DEFLATE, and `MCP 2025-03-26`) using **zero third-party Cargo dependencies** (`std` + native OS system frameworks only).
+> **High-Efficiency Pure-Rust Crate & Native UI Architecture**: Every Rust crate in **Ferrite** (`ferrite-core`, `ferrite-media`, `ferrite-ffi`, `ferrite-windows`, `ferrite-linux`) implements broadcast, container, colorimetry, subtitle, casting, and network specifications (`ISO/IEC 13818-1` MPEG-TS, `ISO/IEC 14496-3/10/15` AAC/AVC/HEVC, `AOMedia AV1`, `SMPTE ST 2084/2086/2094-40`, `ITU-R BT.2100`, `ATSC A/52` & `A/53` CEA-608, `ETS 300 706` Teletext, `ETSI EN 300 743` DVB Subtitles, `W3C WebVTT`, `ETSI TS 103 190` AC-4 syncframe framing for `IEC 61937` bitstream passthrough, `IEC 61937-1/3/5/13/14`, `RFC 7845` Opus, `RFC 8216bis` HLS, `RFC 3550` RTP, `RFC 8305` Happy Eyeballs Dual-Stack IPv6/IPv4, `RFC 1928/1929` SOCKS5/SOCKS5h, `UPnP AVTransport:1`, `RFC 6762/6763` mDNS/DNS-SD, `RFC 1951/1952` GZIP/DEFLATE, and `MCP 2025-03-26`) accelerated by **100% pure-Rust crates** (`memchr`, `bytes`, `crc32fast`, `rustc-hash`, `symphonia`, `serde`/`serde_json`, `flate2`/`miniz_oxide`, `quick-xml`, `sha2`, `base64`) — zero C build-script dependencies — paired with native OS UIs across all 6 platforms.
 
 ---
 
@@ -8,23 +8,23 @@
 
 ```text
 ferrite/
-├── Cargo.toml                        # Zero-external-crate Rust workspace
+├── Cargo.toml                        # Pure-Rust workspace dependencies (`[workspace.dependencies]`)
 ├── LICENSE                           # MIT + NO CLAUDE License (MITNC-1.0)
 ├── README.md                         # Feature & build reference
 ├── docs/
 │   └── ARCHITECTURE.md               # Cross-platform system, media, cast & network architecture
 ├── crates/
-│   ├── ferrite-core/                 # M3U/TXT/Xtream parsers, streaming .xml/.xml.gz EPG,
-│   │                                 # 6-mode catch-up resolver, SQLite WAL+FTS5 store,
+│   ├── ferrite-core/                 # M3U/TXT/Xtream parsers, quick-xml + flate2 streaming XMLTV EPG,
+│   │                                 # serde_json MCP/API engine, sha2 parental PIN, base64 & FxHashMap
 │   │                                 # Dual-Stack IPv4/IPv6 + SOCKS5/HTTP Proxy + SmartRouter,
 │   │                                 # DLNA / AirPlay / Google Cast manager, VFS/Cloud/Plugins,
 │   │                                 # Send-to-TV (:8765/:8766), 30-tool MCP server
-│   ├── ferrite-media/                # Stream prober, HLS HDR & SUBTITLES selector, IPv4/IPv6 UDP/RTP,
-│   │                                 # MPEG-TS & Enhanced FLV demuxers, 33 default video (+ opt-in vvc),
-│   │                                 # 5 default HDR (+ opt-in patent-hdr) normalizer, single-layer
-│   │                                 # DV P5/P8 (UNSPEC63 P7 FEL stripped), 17 SW/bed audio framers +
+│   ├── ferrite-media/                # SIMD memchr probe & Annex-B splitter, BytesMut TS demuxer,
+│   │                                 # crc32fast IEEE CRC-32, Symphonia container/metadata prober,
+│   │                                 # 33 default video (+ opt-in vvc), 5 default HDR (+ opt-in patent-hdr),
+│   │                                 # single-layer DV P5/P8 (UNSPEC63 P7 FEL stripped), 17 SW/bed audio +
 │   │                                 # IEC 61937 burst packer (AC-4 passthrough-only), disc encryption
-│   │                                 # detector, runtime libmpv/FFmpeg fallback, 15 subtitle formats
+│   │                                 # detector, EngineCapabilities JSON, runtime libmpv/FFmpeg fallback
 │   └── ferrite-ffi/                  # Panic-safe C-ABI (`ferrite.h`) + zero-GC Android JNI bridge
 ├── apps/
 │   ├── apple/                        # SwiftUI + CoreMedia/VideoToolbox/Metal/AirPlay 2 (macOS, iOS, tvOS)
@@ -46,7 +46,7 @@ ferrite/
 
 ```mermaid
 flowchart TB
-    subgraph Core["Shared Zero-Crate-Dependency Rust Engine (crates/)"]
+    subgraph Core["Shared Pure-Rust Crate-Accelerated Engine (crates/)"]
         FC["ferrite-core<br/>M3U/TXT · Xtream API · Streaming XMLTV (.gz)<br/>6-Mode Catch-up · SQLite WAL + Dual FTS5<br/>IPv4/IPv6 Happy Eyeballs · HTTP/SOCKS5/SOCKS5h Proxy · SmartRouter<br/>DLNA SOAP / AirPlay / Google Cast mDNS+DIAL<br/>VFS/Cloud/Plugins · Send-to-TV · Embedded 30-Tool MCP Server"]
         FM["ferrite-media<br/>Byte Probe · HLS HDR & SUBTITLES Selector · IPv4/IPv6 UDP/RTP<br/>33 Default Video (+ opt-in vvc) · 5 Default HDR (+ opt-in patent-hdr)<br/>Single-Layer DV P5/P8 (P7 UNSPEC63 FEL stripped → HDR10)<br/>17 SW/Bed Audio + IEC 61937 Passthrough (AC-4 / Atmos / DTS:X)<br/>15 Subtitles · Unencrypted Disc Detector · Runtime libmpv/FFmpeg"]
         FFI["ferrite-ffi<br/>C-ABI (ferrite.h) + DirectByteBuffer Android JNI"]
@@ -118,7 +118,7 @@ flowchart LR
 3. **Dual-Stack IPv4/IPv6 Happy Eyeballs, SOCKS5/SOCKS5h & Smart Split-Proxy Routing**:
    - [`network.rs`](../crates/ferrite-core/src/network.rs) implements RFC 8305 Happy Eyeballs dual-stack connection racing (`180 ms` IPv6 head start), strict `ipv4_only` / `ipv6_only` socket policies (including multicast/SSM `UdpEndpoint::parse_with_family`), and RFC 1928/1929 `socks5://` + `socks5h://` (remote DNS) and HTTP `CONNECT` proxies.
    - `SmartRouter` probes candidate channel routes in parallel, tracks EWMA latency and failure penalties, automatically fails over across backup M3U/Xtream lines, and in `"smart"` proxy mode routes healthy CDNs directly while tunneling timed-out or geo-fenced (`HTTP 401/403/451`) upstreams through the proxy.
-4. **Zero-Dependency AirPlay 2, DLNA `AVTransport:1` & Google Cast**:
+4. **AirPlay 2, DLNA `AVTransport:1` & Google Cast**:
    - [`cast.rs`](../crates/ferrite-core/src/cast.rs) combines IPv4/IPv6 SSDP `M-SEARCH` (DLNA `MediaRenderer:1` & DIAL `multiscreen-org:service:dial:1`) with multicast DNS-SD (`_googlecast._tcp.local.` & `_airplay._tcp.local.`), driving remote TVs via DLNA SOAP `AVTransport:1`/`RenderingControl:1`, AirPlay HTTP `/play`·`/rate`·`/stop`, Google Cast DIAL launch, and native Apple `AVRoutePickerView` AirPlay 2.
 5. **3-Tier Codec Licensing Policy, `IEC 61937` Burst Framer & Auto-Routed Runtime `libmpv`/`FFmpeg` Fallback**:
    - **Patent-Clean Compile-Time Flags** ([`Cargo.toml`](../crates/ferrite-media/Cargo.toml)): `default = []` excludes active-patent `VVC / H.266` (`--features vvc`, `VVC_ENABLED`) and `SL-HDR` / `HDR Vivid` (`--features patent-hdr`, `PATENT_HDR_ENABLED`) from pre-compiled binaries. `video.rs` strips HEVC `UNSPEC63` (DV Profile 7 FEL) and restricts `UNSPEC62` to single-layer DV Profile 5/8/10 (`is_supported_single_layer_dovi_profile`), falling back Profile 7 streams to `HdrFormat::Hdr10`.
@@ -156,10 +156,11 @@ sequenceDiagram
 
 ## 5. Ferrite v0.3 Universal Media Player Extensions (Infuse + IINA Architecture)
 
-All v0.3 capabilities stay **100% zero-external-crate Rust** (`std` + OS system APIs only) and **100% free & open source** (`MITNC-1.0`, zero telemetry):
+All v0.3 capabilities use **100% pure-Rust crates** (zero C build-script dependencies — cross-compiles cleanly to `tvOS -Z build-std`, iOS, Android NDK, Windows `x86_64`/`ARM64`, and Linux `x86_64`/`arm64`) and stay **100% free & open source** (`MITNC-1.0`, zero telemetry):
 
 - **`crates/ferrite-media/`**:
-  - `containers.rs`: **33 default video formats** (`#[cfg(feature = "vvc")]` adds `H.266`/`VVC`) / **17 SW/bed audio formats + `IEC 61937` passthrough** (`AC-4` passthrough-only) / **15 subtitle formats**, `.strm`/`.strmlnk` resolver (with Kodi pipe headers), unencrypted `BDMV`/`VIDEO_TS`/ISO UDF resolver (`DiscEncryptionStatus` rejecting `AACS`/`BD+`/`CSS` without bundling decryption libraries), zero-dependency `EBML/MKV` & `ISO-BMFF/MP4` track/metadata/chapter parsers with Intro/Credits chapter matching.
+  - `containers.rs`: **33 default video formats** (`#[cfg(feature = "vvc")]` adds `H.266`/`VVC`) / **17 SW/bed audio formats + `IEC 61937` passthrough** (`AC-4` passthrough-only) / **15 subtitle formats**, `.strm`/`.strmlnk` resolver (with Kodi pipe headers), unencrypted `BDMV`/`VIDEO_TS`/ISO UDF resolver (`DiscEncryptionStatus` rejecting `AACS`/`BD+`/`CSS` without bundling decryption libraries), **Symphonia** pure-Rust container/metadata prober (`inspect_container_with_symphonia`, `inspect_container_bytes`), plus fast `EBML/MKV` & `ISO-BMFF/MP4` track/metadata/chapter parsers with Intro/Credits chapter matching.
+  - `probe.rs`, `ts.rs`, `video.rs`: SIMD `memchr` MPEG-TS `0x47` sync & Annex-B NAL start-code splitting, zero-copy `bytes::BytesMut` TS residual buffer with O(1) `advance()`, hardware-accelerated `crc32fast` (`crc32_ieee`), `serde_json` **`EngineCapabilities`**, and `ferrite_engine_capabilities_json()`.
   - `audio.rs` & `video.rs`: `supports_software_decode()`, `supports_iec61937_passthrough()`, `pack_iec61937_burst()`, JOC-stripped `E-AC-3` bed `dec3` cookie, single-layer DV P5/P8 `is_supported_single_layer_dovi_profile()` (`UNSPEC63` P7 FEL stripped → `Hdr10`), and `#[cfg(feature = "patent-hdr")]` gating for `HDR Vivid` and `SL-HDR`.
   - `mpv_backend.rs`: IINA-style optional runtime `dlopen` / `LoadLibraryA` loader for `libmpv` (`MpvConfig`, `MpvRuntimeEngine`) — configures `audio-spdif` passthrough vs `auto-safe` 5.1/7.1 bed decode, DV P5/P8 tone-mapping (`hdr-compute-peak=auto`, `vd-lavc-film-grain=auto`), `vd=-vvc,-libvvdec` when `not(feature = "vvc")`, and `requires_ffmpeg_fallback_for_path()` — zero build-time linker dependencies.
   - `subtitles.rs` & `probe.rs`: Extended to all 15 subtitle formats (`ASS/SSA`, `MicroDVD`, `MPL2`, `SAMI`, `TMP`, `TTML`, `VobSub`, `PGS/SUP`, `DVDSub`, `XSUB`), OpenSubtitles 64-bit hash helper, and `.m2ts`/`.mkv`/`.webm`/`.mov`/`.avi`/`.wmv`/`.mxf`/`.ogv`/`.rmvb`/`.vob`/`.iso`/`.wtv` detection.

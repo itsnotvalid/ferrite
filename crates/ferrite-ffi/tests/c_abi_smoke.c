@@ -269,6 +269,12 @@ int main(void) {
     assert(st.audio_frames == 1 && st.ts_packets == 2);
     ferrite_media_session_free(ms);
 
-    printf("All Ferrite C-ABI verifications (Catalog, MCP, HDR, Audio, Subtitles, Smart Routing, Cast) passed!\n");
+    char *caps = ferrite_engine_capabilities_json();
+    assert(caps != NULL && strstr(caps, "\"engineBackend\"") != NULL);
+    assert(strstr(caps, "\"ac4Policy\"") != NULL);
+    assert(strstr(caps, "\"dolbyVisionPolicy\"") != NULL);
+    ferrite_string_free(caps);
+
+    printf("All Ferrite C-ABI verifications (Catalog, MCP, HDR, Audio, Subtitles, Smart Routing, Cast, Capabilities) passed!\n");
     return 0;
 }

@@ -928,3 +928,9 @@ pub unsafe extern "C" fn ferrite_plugins_trigger_json(
 pub extern "C" fn ferrite_mpv_is_available() -> bool {
     catch_unwind(MpvRuntimeEngine::is_library_available).unwrap_or(false)
 }
+
+#[no_mangle]
+pub extern "C" fn ferrite_engine_capabilities_json() -> *mut c_char {
+    catch_unwind(|| into_c(ferrite_media::engine_capabilities_json()))
+        .unwrap_or_else(|_| err_c("panic_in_engine_capabilities"))
+}
