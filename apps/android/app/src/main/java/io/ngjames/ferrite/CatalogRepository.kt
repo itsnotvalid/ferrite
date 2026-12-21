@@ -553,7 +553,7 @@ class CatalogRepository(context: Context) : Closeable {
     )
 
     companion object {
-        const val DEFAULT_USER_AGENT = "Ferrite/0.2 (Android)"
+        const val DEFAULT_USER_AGENT = "Ferrite/0.3 (Android)"
 
         fun openConnectionWithPolicy(
             urlStr: String,

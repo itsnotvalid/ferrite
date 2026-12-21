@@ -14,7 +14,7 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT_DIR"
 
-VERSION="${FERRITE_VERSION:-0.2.0}"
+VERSION="${FERRITE_VERSION:-0.3.0}"
 NDK_HOME="${ANDROID_NDK_HOME:-${ANDROID_NDK_ROOT:-}}"
 if [[ -z "$NDK_HOME" ]]; then
     echo "ERROR: Set ANDROID_NDK_HOME to your Android NDK r26+ directory." >&2

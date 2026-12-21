@@ -92,7 +92,7 @@ public struct TVGuideGridView: View {
                 .foregroundStyle(.secondary)
                 .frame(width: channelColWidth, height: 34, alignment: .leading)
                 .padding(.horizontal, 10)
-                .background(.bar)
+                .ferriteBarBackground()
 
             ZStack(alignment: .leading) {
                 HStack(spacing: 0) {
@@ -114,7 +114,7 @@ public struct TVGuideGridView: View {
                 liveNeedle(height: 34)
             }
             .frame(width: timelineWidth, height: 34)
-            .background(.bar)
+            .ferriteBarBackground()
         }
     }
 

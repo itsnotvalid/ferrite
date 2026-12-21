@@ -349,16 +349,16 @@ extension RustCatalogBridge {
     public func startSendToTvServer(port: UInt16, deviceName: String) -> RustSendToTvBridge? {
         let docs = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
         let inbox = docs?.appendingPathComponent("Ferrite/Inbox").path ?? NSTemporaryDirectory()
-        guard let ptr = try? withHandleInternal({ h in
-            inbox.withCString { dir in
+        return try? withHandleInternal { h in
+            guard let serverPtr = inbox.withCString({ dir in
                 deviceName.withCString { name in
                     ferrite_send_to_tv_start(h, port, dir, name)
                 }
+            }) else {
+                return nil
             }
-        }), let serverPtr = ptr else {
-            return nil
+            return RustSendToTvBridge(handle: serverPtr)
         }
-        return RustSendToTvBridge(handle: serverPtr)
     }
 }
 

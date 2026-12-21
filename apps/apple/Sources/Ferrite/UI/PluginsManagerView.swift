@@ -92,7 +92,7 @@ public struct PluginsManagerView: View {
                                             }
                                         }
                                         .buttonStyle(.bordered)
-                                        .controlSize(.small)
+                                        .ferriteSmallControl()
                                     }
                                 }
                                 .padding(.top, 2)
@@ -118,10 +118,14 @@ public struct PluginsManagerView: View {
                         Text("Paste an IINA-compatible Info.json manifest to install a cross-platform Ferrite plugin:")
                             .font(.callout)
                             .foregroundStyle(.secondary)
+                        #if os(tvOS)
+                        TextField("Info.json manifest", text: $manifestDraft)
+                        #else
                         TextEditor(text: $manifestDraft)
                             .font(.system(.caption, design: .monospaced))
                             .frame(minHeight: 220)
                             .overlay(RoundedRectangle(cornerRadius: 8).stroke(Color.secondary.opacity(0.3)))
+                        #endif
                         Spacer()
                     }
                     .padding()

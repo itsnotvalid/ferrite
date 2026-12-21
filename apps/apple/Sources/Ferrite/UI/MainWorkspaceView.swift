@@ -57,7 +57,7 @@ public struct MainWorkspaceView: View {
                 }
                 .padding(.horizontal, 12)
                 .padding(.vertical, 6)
-                .background(.bar)
+                .ferriteBarBackground()
                 Divider()
             }
 
@@ -101,7 +101,7 @@ public struct MainWorkspaceView: View {
                         .buttonStyle(.plain)
                     }
                 }
-                .background(.bar)
+                .ferriteBarBackground()
             }
         }
         .preferredColorScheme(viewModel.universal.themeMode.colorScheme)

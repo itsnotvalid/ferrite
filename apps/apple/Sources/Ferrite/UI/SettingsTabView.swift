@@ -84,7 +84,7 @@ public struct SettingsTabView: View {
                                 }
                             }
                             .buttonStyle(.borderedProminent)
-                            .controlSize(.small)
+                            .ferriteSmallControl()
                         }
                     }
 

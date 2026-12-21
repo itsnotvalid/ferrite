@@ -181,7 +181,13 @@ jobs:
             export ANDROID_NDK_HOME="$(ls -d "$ANDROID_HOME"/ndk/* | sort -V | tail -n 1)"
           fi
           chmod +x ./scripts/build-android.sh
-          ./scripts/build-android.sh
+          set -o pipefail
+          if ! ./scripts/build-android.sh 2>&1 | tee /tmp/android-build.log; then
+            grep -E "(^e:|FAILURE:|error:|Execution failed|BUILD FAILED)" /tmp/android-build.log | tail -n 25 | while IFS= read -r line; do
+              echo "::error::$line"
+            done
+            exit 1
+          fi
           ls -lh dist/
       - name: Upload Android & Android TV APKs
         uses: actions/upload-artifact@v4

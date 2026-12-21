@@ -21,7 +21,7 @@ public final class AppViewModel {
     public let catalog: RustCatalogBridge?
     public let primaryPlayer = HybridPlayerCoordinator()
     public let snapshots = ChannelSnapshotService()
-    public let universal = UniversalMediaState()
+    public var universal = UniversalMediaState()
 
     // Embedded Model Context Protocol (MCP) Server state
     public var isMcpEnabled: Bool = false

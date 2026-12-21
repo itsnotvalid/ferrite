@@ -613,7 +613,7 @@ public struct FilesAndSharesView: View {
                                 }
                             }
                             .buttonStyle(.borderedProminent)
-                            .controlSize(.small)
+                            .ferriteSmallControl()
 
                             Button(role: .destructive) {
                                 viewModel.catalog?.deleteMediaShare(id: share.id)
@@ -622,7 +622,7 @@ public struct FilesAndSharesView: View {
                                 Image(systemName: "trash")
                             }
                             .buttonStyle(.bordered)
-                            .controlSize(.small)
+                            .ferriteSmallControl()
                         }
                     }
                 }

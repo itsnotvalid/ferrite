@@ -17,7 +17,7 @@ public enum FerritePlatform {
     }
 
     public static var defaultUserAgent: String {
-        "Ferrite/0.2 (\(osLabel))"
+        "Ferrite/0.3 (\(osLabel))"
     }
 }
 
@@ -64,6 +64,15 @@ public extension View {
         self
         #else
         self.controlSize(.mini)
+        #endif
+    }
+
+    @ViewBuilder
+    func ferriteBarBackground() -> some View {
+        #if os(tvOS)
+        self.background(.thinMaterial)
+        #else
+        self.background(.bar)
         #endif
     }
 }
