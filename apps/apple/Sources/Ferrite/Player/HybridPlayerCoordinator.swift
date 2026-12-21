@@ -13,9 +13,12 @@ public final class HybridPlayerCoordinator: Identifiable {
     public let avEngine = AVPlayerFallbackEngine()
 
     public var enginePreference: EnginePreference = .autoHybrid
+    public var hdrPreference: HdrModePreference = .auto
     public var currentChannel: ChannelRecord?
     public var availableRoutes: [StreamRoute] = []
     public var activeRouteIndex: Int = 0
+    public var availableAudioTracks: [AudioTrackItem] = []
+    public var selectedAudioTrackIndex: Int = 0
     public var activeCatchup: CatchupPlaybackContext?
 
     public var isPlaying: Bool = false
@@ -125,6 +128,29 @@ public final class HybridPlayerCoordinator: Identifiable {
         }
     }
 
+    public func setHdrPreference(_ pref: HdrModePreference, persistIn catalog: RustCatalogBridge? = nil) {
+        guard hdrPreference != pref else { return }
+        hdrPreference = pref
+        if let catalog {
+            _ = try? catalog.updateSettings(patchJSON: "{\"hdrPreference\":\"\(pref.code)\"}")
+        }
+        if let ch = currentChannel {
+            if let catchup = activeCatchup {
+                playCatchup(channel: ch, routes: availableRoutes, context: catchup)
+            } else {
+                play(channel: ch, routes: availableRoutes, routeIndex: activeRouteIndex)
+            }
+        }
+    }
+
+    public func selectAudioTrack(_ index: Int) {
+        guard index >= 0 else { return }
+        selectedAudioTrackIndex = index
+        if diagnostics.activeEngine == .rustSampleBuffer {
+            rustEngine.selectAudioTrack(index)
+        }
+    }
+
     public func togglePlayPause() {
         guard diagnostics.activeEngine != .idle else { return }
         isPlaying.toggle()
@@ -150,6 +176,8 @@ public final class HybridPlayerCoordinator: Identifiable {
         rustEngine.stop()
         avEngine.stop()
         activeCatchup = nil
+        availableAudioTracks = []
+        selectedAudioTrackIndex = 0
         isPlaying = false
         isLoading = false
         diagnostics = PlaybackDiagnostics()
@@ -173,6 +201,8 @@ public final class HybridPlayerCoordinator: Identifiable {
         activeAttemptURL = url
         activeUserAgent = userAgent
         activeReferer = referer
+        availableAudioTracks = []
+        selectedAudioTrackIndex = 0
         isLoading = true
         isPlaying = true
         diagnostics = PlaybackDiagnostics()
@@ -182,7 +212,6 @@ public final class HybridPlayerCoordinator: Identifiable {
             ferrite_probe_stream(uCStr, nil, nil, 0)
         }
 
-        // Note: AVPlayer cannot play raw UDP/RTP multicast or HTTP-FLV at all, so always prefer Rust for those.
         if enginePreference == .forceAVPlayer
             && probeCode != FERRITE_ROUTE_RUST_UDP_RTP
             && probeCode != FERRITE_ROUTE_RUST_FLV
@@ -212,9 +241,14 @@ public final class HybridPlayerCoordinator: Identifiable {
     private func launchRustEngine(url: URL, mode: Int32, userAgent: String?, referer: String?) {
         diagnostics.activeEngine = .rustSampleBuffer
         diagnostics.fallbackReason = nil
-        rustEngine.start(url: url, mode: mode, userAgent: userAgent, referer: referer)
+        rustEngine.start(
+            url: url,
+            mode: mode,
+            userAgent: userAgent,
+            referer: referer,
+            hdrPreference: hdrPreference
+        )
 
-        // Only fall back to AVPlayer for HTTP/HTTPS URLs (AVPlayer cannot open udp://, rtp://, or .flv)
         let canFallbackToAVPlayer = enginePreference == .autoHybrid
             && mode != FERRITE_ROUTE_RUST_UDP_RTP
             && mode != FERRITE_ROUTE_RUST_FLV
@@ -286,7 +320,10 @@ extension HybridPlayerCoordinator: RustSampleBufferEngineDelegate {
         bitDepth: UInt8,
         isInterlaced: Bool,
         usingMetalDeinterlacer: Bool,
+        hdrBadge: String,
         audioSummary: String,
+        audioTracks: [AudioTrackItem],
+        selectedAudioTrackIndex: Int,
         rate: Float,
         bufferedMs: Double,
         bitrateMbps: Double,
@@ -300,7 +337,12 @@ extension HybridPlayerCoordinator: RustSampleBufferEngineDelegate {
             self.diagnostics.bitDepth = bitDepth
             self.diagnostics.isInterlaced = isInterlaced
             self.diagnostics.usingMetalDeinterlacer = usingMetalDeinterlacer
+            self.diagnostics.hdrBadge = hdrBadge
             self.diagnostics.audioSummary = audioSummary
+            if self.availableAudioTracks != audioTracks {
+                self.availableAudioTracks = audioTracks
+            }
+            self.selectedAudioTrackIndex = selectedAudioTrackIndex
             self.diagnostics.playbackRate = rate
             self.diagnostics.bufferedMs = bufferedMs
             self.diagnostics.bitrateMbps = bitrateMbps

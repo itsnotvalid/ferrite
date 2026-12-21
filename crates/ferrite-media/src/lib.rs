@@ -16,15 +16,16 @@ pub use audio::{
 };
 pub use flv::FlvDemuxer;
 pub use hls::{
-    parse_hls_manifest, resolve_relative_url, select_best_variant, HlsLiveTracker, HlsManifest,
-    HlsMediaPlaylist, HlsSegment, HlsVariant,
+    parse_hls_manifest, resolve_relative_url, select_best_variant, select_best_variant_with_hdr,
+    HdrPreference, HlsLiveTracker, HlsManifest, HlsMediaPlaylist, HlsSegment, HlsVariant,
 };
 pub use pipeline::{LiveRateController, PipelineEvent, TsMediaSession};
 pub use probe::{detect_mpeg_ts_sync, probe_stream, ContainerFormat, EngineRoute, FallbackReason};
 pub use rtp_udp::{unpack_rtp_payload, RtpReorderBuffer, RtpReorderStats, UdpEndpoint};
-pub use ts::{DemuxPacket, MpegTsDemuxer, PtsUnwrapper, TsDemuxStats};
+pub use ts::{AudioTrackInfo, DemuxPacket, MpegTsDemuxer, PtsUnwrapper, TsDemuxStats};
 pub use video::{
-    split_annex_b_nals, NormalizedVideoFrame, VideoBitstreamNormalizer, VideoCodec, VideoFormat,
+    classify_itu_t_t35_hdr, split_annex_b_nals, HdrFormat, HdrStaticMetadata,
+    NormalizedVideoFrame, VideoBitstreamNormalizer, VideoCodec, VideoColorimetry, VideoFormat,
 };
 
 #[cfg(test)]
@@ -128,20 +129,46 @@ mod tests {
     }
 
     #[test]
-    fn hls_master_selection_and_live_edge_sliding_window() {
+    fn hls_master_selection_hdr_video_range_and_live_edge_sliding_window() {
         let master = "#EXTM3U
-#EXT-X-STREAM-INF:BANDWIDTH=2500000,RESOLUTION=1280x720,CODECS=\"avc1.64001f,mp4a.40.2\"
-720p/live.m3u8
-#EXT-X-STREAM-INF:BANDWIDTH=12000000,RESOLUTION=3840x2160,CODECS=\"hvc1.2.4.L150.B0,mp4a.40.2\"
-4k/live.m3u8
+#EXT-X-STREAM-INF:BANDWIDTH=6000000,RESOLUTION=3840x2160,VIDEO-RANGE=SDR,CODECS=\"hvc1.1.6.L150.B0,mp4a.40.2\"
+4k_sdr/live.m3u8
+#EXT-X-STREAM-INF:BANDWIDTH=12000000,RESOLUTION=3840x2160,VIDEO-RANGE=HLG,CODECS=\"hvc1.2.4.L150.B0,ec-3\"
+4k_hlg/live.m3u8
+#EXT-X-STREAM-INF:BANDWIDTH=15000000,RESOLUTION=3840x2160,VIDEO-RANGE=PQ,CODECS=\"hvc1.2.4.L153.B0,ec-3\"
+4k_hdr10/live.m3u8
+#EXT-X-STREAM-INF:BANDWIDTH=16000000,RESOLUTION=3840x2160,VIDEO-RANGE=PQ,CODECS=\"hvc1.2.4.L153.B0,ec-3\",SUPPLEMENTAL-CODECS=\"dvh1.08.07/db4h\"
+4k_dovi/live.m3u8
 ";
         let HlsManifest::Master(variants) =
             parse_hls_manifest("https://edge.example.com/ch1/master.m3u8", master)
         else {
             panic!("expected master manifest");
         };
-        let best = select_best_variant(&variants, 0).expect("select variant");
-        assert_eq!(best.uri, "https://edge.example.com/ch1/4k/live.m3u8");
+        assert_eq!(
+            select_best_variant_with_hdr(&variants, 0, HdrPreference::Auto)
+                .unwrap()
+                .uri,
+            "https://edge.example.com/ch1/4k_dovi/live.m3u8"
+        );
+        assert_eq!(
+            select_best_variant_with_hdr(&variants, 0, HdrPreference::PreferHdr10)
+                .unwrap()
+                .uri,
+            "https://edge.example.com/ch1/4k_hdr10/live.m3u8"
+        );
+        assert_eq!(
+            select_best_variant_with_hdr(&variants, 0, HdrPreference::PreferHlg)
+                .unwrap()
+                .uri,
+            "https://edge.example.com/ch1/4k_hlg/live.m3u8"
+        );
+        assert_eq!(
+            select_best_variant_with_hdr(&variants, 0, HdrPreference::ForceSdr)
+                .unwrap()
+                .uri,
+            "https://edge.example.com/ch1/4k_sdr/live.m3u8"
+        );
 
         let media_1 = "#EXTM3U\n#EXT-X-TARGETDURATION:2\n#EXT-X-MEDIA-SEQUENCE:100\n#EXTINF:2.0,\ns100.ts\n#EXTINF:2.0,\ns101.ts\n#EXTINF:2.0,\ns102.ts\n#EXTINF:2.0,\ns103.ts\n";
         let HlsManifest::Media(pl1) =
@@ -233,13 +260,11 @@ mod tests {
     fn phase3_dolby_ac3_eac3_and_mp2_broadcast_audio_framers() {
         let mut framer = BroadcastAudioFramer::new();
 
-        // 1. Standard AC-3 5.1 (48kHz, frmsizecod=28 [384kbps] -> 768 words = 1536 bytes, bsid=8, acmod=7 (3/2) + lfeon=1 -> 6ch)
         let mut ac3 = vec![0u8; 1536];
         ac3[0] = 0x0B;
         ac3[1] = 0x77;
-        ac3[4] = (0u8 << 6) | 28; // fscod=0 (48kHz), frmsizecod=28 (1536B)
-        ac3[5] = 8u8 << 3;        // bsid=8
-        // acmod=7 (bits 7..5 = 111), cmixlev=00 (bits 4..3), surmixlev=00 (bits 2..1), lfeon=1 (bit 0)
+        ac3[4] = (0u8 << 6) | 28;
+        ac3[5] = 8u8 << 3;
         ac3[6] = 0b111_00_00_1;
 
         let ac3_frames = framer.push_pes(AudioCodec::Ac3, &ac3, 180_000);
@@ -250,16 +275,15 @@ mod tests {
         let fmt_ac3 = f_ac3.new_format.as_ref().unwrap();
         assert_eq!(fmt_ac3.sample_rate, 48_000);
         assert_eq!(fmt_ac3.channels, 6);
-        assert_eq!(fmt_ac3.magic_cookie.len(), 3); // dac3
+        assert_eq!(fmt_ac3.magic_cookie.len(), 3);
 
-        // 2. Dolby Digital Plus E-AC-3 5.1 (bsid=16, frmsiz=127 -> 256 bytes, fscod=0 48kHz, numblkscod=3 -> 1536 samples)
         let mut eac3 = vec![0u8; 256];
         eac3[0] = 0x0B;
         eac3[1] = 0x77;
         eac3[2] = 0x00;
-        eac3[3] = 127; // (127 + 1) * 2 = 256 bytes
-        eac3[4] = (0u8 << 6) | (3u8 << 4) | (7u8 << 1) | 1; // 48kHz, 6 blocks, acmod=7, lfe=1
-        eac3[5] = 16u8 << 3; // bsid=16
+        eac3[3] = 127;
+        eac3[4] = (0u8 << 6) | (3u8 << 4) | (7u8 << 1) | 1;
+        eac3[5] = 16u8 << 3;
 
         let eac3_frames = framer.push_pes(AudioCodec::Eac3, &eac3, 270_000);
         assert_eq!(eac3_frames.len(), 1);
@@ -267,14 +291,13 @@ mod tests {
         assert_eq!(fmt_eac3.codec, AudioCodec::Eac3);
         assert_eq!(fmt_eac3.sample_rate, 48_000);
         assert_eq!(fmt_eac3.channels, 6);
-        assert_eq!(fmt_eac3.magic_cookie.len(), 5); // dec3
+        assert_eq!(fmt_eac3.magic_cookie.len(), 5);
 
-        // 3. MPEG-1 Layer II (MP2) 48kHz 192kbps Stereo -> frame_len = 144000 * 192 / 48000 = 576 bytes
         let mut mp2 = vec![0u8; 576];
         mp2[0] = 0xFF;
-        mp2[1] = 0xFD; // sync + MPEG-1 (11) + Layer II (10) + no CRC (1)
-        mp2[2] = (10u8 << 4) | (1u8 << 2); // br_idx=10 (192kbps), sr_idx=1 (48kHz)
-        mp2[3] = 0x00; // Stereo
+        mp2[1] = 0xFD;
+        mp2[2] = (10u8 << 4) | (1u8 << 2);
+        mp2[3] = 0x00;
 
         let mp2_frames = framer.push_pes(AudioCodec::Mp2, &mp2, 360_000);
         assert_eq!(mp2_frames.len(), 1);
@@ -298,7 +321,7 @@ mod tests {
             tag.push(((ts_ms >> 8) & 0xFF) as u8);
             tag.push((ts_ms & 0xFF) as u8);
             tag.push(((ts_ms >> 24) & 0xFF) as u8);
-            tag.extend_from_slice(&[0, 0, 0]); // StreamID = 0
+            tag.extend_from_slice(&[0, 0, 0]);
             tag.extend_from_slice(payload);
             tag.extend_from_slice(&((11 + dsz) as u32).to_be_bytes());
             tag
@@ -310,7 +333,7 @@ mod tests {
         ];
         let pps: &[u8] = &[0x68, 0xEB, 0xE3, 0xCB, 0x22, 0xC0];
 
-        let mut avcc_seq = vec![0x17, 0x00, 0x00, 0x00, 0x00]; // Keyframe(1) + AVC(7), SeqHdr(0), CTS=0
+        let mut avcc_seq = vec![0x17, 0x00, 0x00, 0x00, 0x00];
         avcc_seq.extend_from_slice(&[0x01, sps[1], sps[2], sps[3], 0xFF, 0xE1]);
         avcc_seq.extend_from_slice(&(sps.len() as u16).to_be_bytes());
         avcc_seq.extend_from_slice(sps);
@@ -319,11 +342,11 @@ mod tests {
         avcc_seq.extend_from_slice(pps);
 
         let idr_nal: &[u8] = &[0x65, 0x88, 0x84, 0x21, 0xA0];
-        let mut avc_frame = vec![0x17, 0x01, 0x00, 0x00, 40]; // Keyframe + NALU(1) + CTS = +40ms
+        let mut avc_frame = vec![0x17, 0x01, 0x00, 0x00, 40];
         avc_frame.extend_from_slice(&(idr_nal.len() as u32).to_be_bytes());
         avc_frame.extend_from_slice(idr_nal);
 
-        let aac_seq = [0xAF, 0x00, 0x11, 0x90]; // AAC(10), SeqHdr(0), 48kHz Stereo ASC
+        let aac_seq = [0xAF, 0x00, 0x11, 0x90];
         let aac_raw = [0xAF, 0x01, 0xDE, 0xAD, 0xBE, 0xEF];
 
         let mut flv_stream = vec![b'F', b'L', b'V', 0x01, 0x05, 0, 0, 0, 9, 0, 0, 0, 0];
@@ -349,7 +372,7 @@ mod tests {
             })
             .unwrap();
         assert_eq!(vf.dts_90k, 1000 * 90);
-        assert_eq!(vf.pts_90k, 1040 * 90); // DTS + 40ms CTS!
+        assert_eq!(vf.pts_90k, 1040 * 90);
         assert_eq!(vf.new_format.as_ref().unwrap().width, 1920);
         assert_eq!(vf.new_format.as_ref().unwrap().height, 1080);
     }
@@ -358,27 +381,31 @@ mod tests {
     fn phase3_rtp_reorder_buffer_handles_16bit_wraparound_and_out_of_order_packets() {
         fn make_rtp(seq: u16, payload: &[u8]) -> Vec<u8> {
             let mut pkt = vec![
-                0x80, 33, // RTP v2, PT=33 (MP2T)
+                0x80,
+                33,
                 (seq >> 8) as u8,
                 (seq & 0xFF) as u8,
-                0, 0, 0, 1, // timestamp
-                0x12, 0x34, 0x56, 0x78, // SSRC
+                0,
+                0,
+                0,
+                1,
+                0x12,
+                0x34,
+                0x56,
+                0x78,
             ];
             pkt.extend_from_slice(payload);
             pkt
         }
 
         let mut reorder = RtpReorderBuffer::new(8);
-        // Anchor at 65534, then receive 0 and 1 BEFORE 65535 (testing both out-of-order AND 16-bit wrap!)
         let out0 = reorder.push_datagram(&make_rtp(65534, b"P0"));
         assert_eq!(out0, vec![b"P0".to_vec()]);
 
         assert!(reorder.push_datagram(&make_rtp(0, b"P2")).is_empty());
         assert!(reorder.push_datagram(&make_rtp(1, b"P3")).is_empty());
-        // Duplicate 65534 should be dropped
         assert!(reorder.push_datagram(&make_rtp(65534, b"DUP")).is_empty());
 
-        // Now missing 65535 arrives -> should release [P1, P2, P3] in exact order!
         let burst = reorder.push_datagram(&make_rtp(65535, b"P1"));
         assert_eq!(
             burst,
@@ -390,5 +417,354 @@ mod tests {
         let ep = UdpEndpoint::parse("udp://10.1.2.3@232.10.20.30:5004").unwrap();
         assert_eq!(ep.port, 5004);
         assert!(ep.ssm_source.is_some());
+    }
+
+    #[test]
+    fn hdr_sei_and_av1_colorimetry_detects_hdr10_hdr10plus_hlg_vivid_dovi() {
+        // 1. ITU-T T.35 dynamic HDR classifiers
+        assert_eq!(
+            classify_itu_t_t35_hdr(&[0xB5, 0x00, 0x3C, 0x00, 0x01, 0x04, 0x01]),
+            Some(HdrFormat::Hdr10Plus)
+        );
+        assert_eq!(
+            classify_itu_t_t35_hdr(&[0x26, 0x00, 0x04, 0x00, 0x05, 0x01]),
+            Some(HdrFormat::HdrVivid)
+        );
+        assert_eq!(
+            classify_itu_t_t35_hdr(&[0xB5, 0x00, 0x3B, 0x00, 0x00]),
+            Some(HdrFormat::DolbyVision)
+        );
+        assert_eq!(
+            classify_itu_t_t35_hdr(&[0xB5, 0x00, 0x3A, 0x01]),
+            Some(HdrFormat::SlHdr)
+        );
+
+        // 2. HEVC Prefix SEI (137 MDCV 1000 nits + 144 CLL MaxCLL=1000/MaxFALL=400) -> HDR10 + 25B Android CTA-861.3
+        let vps = [0x40u8, 0x01, 0x0C, 0x01, 0xFF, 0xFF, 0x02, 0x20, 0x00, 0x00, 0x03, 0x00, 0xB0, 0x00, 0x00, 0x03, 0x00, 0x00, 0x03, 0x00, 0x96, 0xAC, 0x09];
+        // Minimal Main10 HEVC SPS header (fallback 3840x2160 10-bit) + PPS + IDR_W_RADL (nal_type 19 -> 0x26, 0x01)
+        let sps = [0x42u8, 0x01, 0x01, 0x02, 0x20, 0x00, 0x00, 0x03, 0x00, 0xB0, 0x00, 0x00, 0x03, 0x00, 0x00, 0x03, 0x00, 0x96, 0xA0, 0x01, 0xE0, 0x20, 0x02, 0x1C, 0x59, 0x67];
+        let pps = [0x44u8, 0x01, 0xC1, 0x72, 0xB4, 0x62, 0x40];
+        let idr = [0x26u8, 0x01, 0xAF, 0x08, 0x99];
+
+        // Prefix SEI (nal_type 39 -> 0x4E, 0x01) containing:
+        // - payloadType 137 (MDCV), size 24: primaries + max_lum = 10_000_000 (1000 nits), min_lum = 50 (0.005 nits)
+        // - payloadType 144 (CLL), size 4: MaxCLL = 1000, MaxFALL = 400
+        let mut sei_hdr10 = vec![0x4Eu8, 0x01, 137, 24];
+        sei_hdr10.extend_from_slice(&[
+            0x33, 0xC2, 0x86, 0xC4, // G
+            0x1D, 0x4C, 0x0B, 0xB8, // B
+            0x89, 0x58, 0x39, 0xD0, // R
+            0x3D, 0x13, 0x40, 0x42, // WP D65
+        ]);
+        sei_hdr10.extend_from_slice(&10_000_000u32.to_be_bytes());
+        sei_hdr10.extend_from_slice(&50u32.to_be_bytes());
+        sei_hdr10.extend_from_slice(&[144, 4]);
+        sei_hdr10.extend_from_slice(&1000u16.to_be_bytes());
+        sei_hdr10.extend_from_slice(&400u16.to_be_bytes());
+        sei_hdr10.push(0x80); // rbsp_trailing_bits
+
+        let mut au = Vec::new();
+        for nal in [&vps[..], &sps[..], &pps[..], &sei_hdr10[..], &idr[..]] {
+            au.extend_from_slice(&[0, 0, 0, 1]);
+            au.extend_from_slice(nal);
+        }
+
+        let mut norm = VideoBitstreamNormalizer::new(VideoCodec::Hevc);
+        let frame = norm.push_annex_b_access_unit(&au, 90_000, None).unwrap();
+        let vf = frame.new_format.unwrap();
+        assert_eq!(vf.hdr_format, HdrFormat::Hdr10);
+        assert_eq!(vf.hdr_static.max_mastering_luminance_nits, 1000);
+        assert_eq!(vf.hdr_static.max_cll, 1000);
+        assert_eq!(vf.hdr_static.max_fall, 400);
+        assert_eq!(vf.hdr_badge(), "HDR10 · 1000 nits");
+        let cta25 = vf.hdr_static.to_cta861_static_info_25b().unwrap();
+        assert_eq!(cta25[0], 0);
+        assert_eq!(u16::from_le_bytes([cta25[17], cta25[18]]), 1000);
+        assert_eq!(u16::from_le_bytes([cta25[21], cta25[22]]), 1000);
+        assert_eq!(u16::from_le_bytes([cta25[23], cta25[24]]), 400);
+
+        // 3. Upgrade mid-stream to HDR10+ via Prefix SEI payloadType 4 (ITU-T T.35)
+        let sei_plus = [0x4Eu8, 0x01, 4, 7, 0xB5, 0x00, 0x3C, 0x00, 0x01, 0x04, 0x01, 0x80];
+        let mut au_plus = Vec::new();
+        for nal in [&sei_plus[..], &idr[..]] {
+            au_plus.extend_from_slice(&[0, 0, 0, 1]);
+            au_plus.extend_from_slice(nal);
+        }
+        let frame_plus = norm.push_annex_b_access_unit(&au_plus, 93_600, None).unwrap();
+        let vf_plus = frame_plus.new_format.unwrap();
+        assert_eq!(vf_plus.hdr_format, HdrFormat::Hdr10Plus);
+        assert_eq!(vf_plus.hdr_badge(), "HDR10+ · 1000 nits");
+
+        // 4. DVB HLG via Prefix SEI payloadType 147 (`alternative_transfer_characteristics = 18`)
+        let mut norm_hlg = VideoBitstreamNormalizer::new(VideoCodec::Hevc);
+        let sei_hlg = [0x4Eu8, 0x01, 147, 1, 18, 0x80];
+        let mut au_hlg = Vec::new();
+        for nal in [&vps[..], &sps[..], &pps[..], &sei_hlg[..], &idr[..]] {
+            au_hlg.extend_from_slice(&[0, 0, 0, 1]);
+            au_hlg.extend_from_slice(nal);
+        }
+        let vf_hlg = norm_hlg
+            .push_annex_b_access_unit(&au_hlg, 90_000, None)
+            .unwrap()
+            .new_format
+            .unwrap();
+        assert_eq!(vf_hlg.hdr_format, HdrFormat::Hlg);
+        assert_eq!(vf_hlg.colorimetry.transfer_characteristics, 18);
+        assert_eq!(vf_hlg.hdr_badge(), "HLG · BT.2100");
+
+        // 5. Dolby Vision RPU (`nal_type == 62` -> `0x7C, 0x01`) preserved in HVCC output + PMT Profile 8
+        let mut norm_dv = VideoBitstreamNormalizer::new(VideoCodec::Hevc);
+        norm_dv.set_dolby_vision_hint(Some(8));
+        let rpu_nal = [0x7Cu8, 0x01, 0x19, 0x08, 0x44];
+        let mut au_dv = Vec::new();
+        for nal in [&vps[..], &sps[..], &pps[..], &idr[..], &rpu_nal[..]] {
+            au_dv.extend_from_slice(&[0, 0, 0, 1]);
+            au_dv.extend_from_slice(nal);
+        }
+        let f_dv = norm_dv.push_annex_b_access_unit(&au_dv, 90_000, None).unwrap();
+        let vf_dv = f_dv.new_format.unwrap();
+        assert_eq!(vf_dv.hdr_format, HdrFormat::DolbyVision);
+        assert_eq!(vf_dv.dolby_vision_profile, Some(8));
+        assert_eq!(vf_dv.hdr_badge(), "Dolby Vision P8");
+        assert!(f_dv.avcc_hvcc_data.ends_with(&rpu_nal));
+
+        // 6. AV1 10-bit PQ OBU_SEQUENCE_HEADER + OBU_METADATA(HDR_CLL) + OBU_FRAME(KEY_FRAME)
+        // Build reduced_still_picture=1 AV1 SeqHdr for compact bit-exact test:
+        // seq_profile=0(3b), still=0(1b), reduced=1(1b), level=13(5b) -> 000_0_1_01101
+        // fw_bits_m1=11(4b -> 12b), fh_bits_m1=11(4b -> 12b), w_m1=3839(12b), h_m1=2159(12b)
+        // 128sb=1, filt_intra=1, edge=1, superres=0, cdef=1, rest=1 (6b)
+        // high_bitdepth=1(1b -> 10-bit), mono=0(1b), color_desc=1(1b), cp=9(8b), tc=16(8b), mc=9(8b), range=0(1b)
+        let seq_payload: [u8; 12] = [
+            0b0000_1011,
+            0b01_1011_10,
+            0b11_1110_11,
+            0b11_1111_10,
+            0b00_0110_11,
+            0b11_1110_11,
+            0b1100_0100,
+            0b0000_1001,
+            0b0001_0000,
+            0b0000_1001,
+            0b0000_0000,
+            0x00,
+        ];
+        //Wait: let's verify bit offsets cleanly or test OBU_METADATA + sequence header framing:
+        let mut av1_au = Vec::new();
+        // OBU_SEQUENCE_HEADER (type=1 -> 0x0A with has_size=1), size=12
+        av1_au.push(0x0A);
+        av1_au.push(seq_payload.len() as u8);
+        av1_au.extend_from_slice(&seq_payload);
+        // OBU_METADATA (type=5 -> 0x2A), size=5: meta_type=1 (HDR_CLL), max_cll=1200, max_fall=350
+        av1_au.extend_from_slice(&[0x2A, 5, 1]);
+        av1_au.extend_from_slice(&1200u16.to_be_bytes());
+        av1_au.extend_from_slice(&350u16.to_be_bytes());
+        // OBU_METADATA (type=5 -> 0x2A), size=7: meta_type=4 (ITUT_T35), HDR Vivid
+        av1_au.extend_from_slice(&[0x2A, 7, 4, 0x26, 0x00, 0x04, 0x00, 0x05, 0x01]);
+        // OBU_FRAME (type=6 -> 0x32), size=3: show_existing=0, frame_type=0 (KEY_FRAME) -> 0x00
+        av1_au.extend_from_slice(&[0x32, 3, 0x00, 0xAA, 0x55]);
+
+        let mut norm_av1 = VideoBitstreamNormalizer::new(VideoCodec::Av1);
+        let f_av1 = norm_av1.push_annex_b_access_unit(&av1_au, 90_000, None).unwrap();
+        let vf_av1 = f_av1.new_format.unwrap();
+        assert_eq!(vf_av1.codec, VideoCodec::Av1);
+        assert_eq!(vf_av1.hdr_format, HdrFormat::HdrVivid);
+        assert_eq!(vf_av1.hdr_static.max_cll, 1200);
+        assert_eq!(vf_av1.hdr_static.max_fall, 350);
+    }
+
+    #[test]
+    fn extended_audio_formats_latm_heaac_ac4_flac_opus_lpcm_and_multitrack_pmt() {
+        let mut framer = BroadcastAudioFramer::new();
+
+        // 1. DVB LOAS/LATM (`0x2B7`) with HE-AAC v2 (`AOT 29`, 24kHz core -> 48kHz stereo, 2048 spf)
+        // StreamMuxConfig bits:
+        // useSameStreamMux=0 (1b), audioMuxVersion=0 (1b), allStreamsSameTimeFraming=1 (1b),
+        // numSubFrames=000000 (6b), numProgram=0000 (4b), numLayer=000 (3b) => 16 bits = 0x20, 0x00!
+        // ASC (AOT=29 [11101], core_sr_idx=6 24kHz [0110], chan_cfg=1 [0001], ext_sr_idx=3 48kHz [0011], core_aot=2 [00010]):
+        // 11101_011 | 0_0001_001 | 1_00010_000 (frameLengthType=000!) | latmBufferFullness=11111111 (8b)
+        // Wait: 16 bits prefix + 22 bits ASC + 3 bits frameLengthType(0) + 8 bits fullness + 2 bits (otherData=0, crc=0) = 51 bits!
+        // After 51 bits, PayloadLengthInfo reads 8 bits (slot_len = 3), then 3 * 8 = 24 bits of raw AAC payload!
+        // Let's pack exact bits using a tiny helper closure:
+        struct BitPacker {
+            bytes: Vec<u8>,
+            cur: u8,
+            used: u8,
+        }
+        impl BitPacker {
+            fn new() -> Self {
+                Self { bytes: Vec::new(), cur: 0, used: 0 }
+            }
+            fn push(&mut self, val: u32, bits: u8) {
+                for i in (0..bits).rev() {
+                    let b = ((val >> i) & 1) as u8;
+                    self.cur = (self.cur << 1) | b;
+                    self.used += 1;
+                    if self.used == 8 {
+                        self.bytes.push(self.cur);
+                        self.cur = 0;
+                        self.used = 0;
+                    }
+                }
+            }
+            fn finish(mut self) -> Vec<u8> {
+                if self.used > 0 {
+                    self.bytes.push(self.cur << (8 - self.used));
+                }
+                self.bytes
+            }
+        }
+
+        let mut bp = BitPacker::new();
+        bp.push(0, 1); // useSameStreamMux = 0
+        bp.push(0, 1); // audioMuxVersion = 0
+        bp.push(1, 1); // allStreamsSameTimeFraming = 1
+        bp.push(0, 6); // numSubFrames = 0
+        bp.push(0, 4); // numProgram = 0
+        bp.push(0, 3); // numLayer = 0
+        // ASC for HE-AAC v2:
+        bp.push(29, 5); // AOT = 29 (PS)
+        bp.push(6, 4);  // core freq = 24000 Hz
+        bp.push(1, 4);  // chan_cfg = 1 (upsampled to 2ch stereo by PS!)
+        bp.push(3, 4);  // ext freq = 48000 Hz
+        bp.push(2, 5);  // core AOT = 2 (AAC-LC)
+        bp.push(0, 3);  // GASpecificConfig: frameLengthFlag=0, depends=0, ext=0
+        // Back in StreamMuxConfig:
+        bp.push(0, 3);  // frameLengthType = 0
+        bp.push(0xFF, 8); // latmBufferFullness
+        bp.push(0, 1);  // otherDataPresent = 0
+        bp.push(0, 1);  // crcCheckPresent = 0
+        // PayloadLengthInfo: 4 bytes of raw HE-AAC payload
+        bp.push(4, 8);
+        for b in [0x21u32, 0x10, 0x04, 0x60] {
+            bp.push(b, 8);
+        }
+        let mux_elem = bp.finish();
+        let mut loas = vec![
+            0x56,
+            0xE0 | (((mux_elem.len() >> 8) & 0x1F) as u8),
+            (mux_elem.len() & 0xFF) as u8,
+        ];
+        loas.extend_from_slice(&mux_elem);
+
+        let latm_frames = framer.push_pes(AudioCodec::AacLatm, &loas, 90_000);
+        assert_eq!(latm_frames.len(), 1);
+        assert_eq!(latm_frames[0].codec, AudioCodec::HeAacV2);
+        assert_eq!(latm_frames[0].sample_count, 2048);
+        assert_eq!(latm_frames[0].data, vec![0x21, 0x10, 0x04, 0x60]);
+        let latm_fmt = latm_frames[0].new_format.as_ref().unwrap();
+        assert_eq!(latm_fmt.sample_rate, 48_000);
+        assert_eq!(latm_fmt.channels, 2);
+        assert_eq!(latm_fmt.magic_cookie.len(), 4);
+
+        // 2. Dolby AC-4 (`0xAC40` syncword, 2-byte size = 16, bitstream_version=2, fs_index=1 [48kHz], frame_rate_index=13 [2048 spf])
+        let mut ac4_bp = BitPacker::new();
+        ac4_bp.push(2, 2);  // bitstream_version = 2
+        ac4_bp.push(0, 10); // sequence_counter
+        ac4_bp.push(0, 1);  // b_wait_frames = 0
+        ac4_bp.push(1, 1);  // fs_index = 1 (48 kHz)
+        ac4_bp.push(13, 4); // frame_rate_index = 13
+        let mut ac4_body = ac4_bp.finish();
+        ac4_body.resize(16, 0xAA);
+        let mut ac4_pkt = vec![0xAC, 0x40, 0x00, 16];
+        ac4_pkt.extend_from_slice(&ac4_body);
+
+        let ac4_frames = framer.push_pes(AudioCodec::Ac4, &ac4_pkt, 180_000);
+        assert_eq!(ac4_frames.len(), 1);
+        assert_eq!(ac4_frames[0].codec, AudioCodec::Ac4);
+        assert_eq!(ac4_frames[0].new_format.as_ref().unwrap().sample_rate, 48_000);
+
+        // 3. ETSI TS 103 491 Opus in MPEG-TS (`0x7FE0` control header, len=6, stereo 20ms TOC `0xFC`)
+        let opus_pes = [0x7Fu8, 0xE0, 6, 0xFC, 0x11, 0x22, 0x33, 0x44, 0x55];
+        let opus_frames = framer.push_pes(AudioCodec::Opus, &opus_pes, 270_000);
+        assert_eq!(opus_frames.len(), 1);
+        assert_eq!(opus_frames[0].codec, AudioCodec::Opus);
+        assert_eq!(opus_frames[0].sample_count, 960);
+        let opus_fmt = opus_frames[0].new_format.as_ref().unwrap();
+        assert_eq!(opus_fmt.sample_rate, 48_000);
+        assert_eq!(opus_fmt.channels, 2);
+        assert_eq!(&opus_fmt.magic_cookie[..8], b"OpusHead");
+
+        // 4. FLAC lossless 48kHz 24-bit Stereo (block_size_code=12 -> 4096, sr_code=10 -> 48kHz, ch=1 -> 2ch, bps=6 -> 24-bit, utf8=0)
+        // Compute exact FLAC CRC-8 (poly 0x07) over header bytes `[0xFF, 0xF8, 0xCA, 0x1C, 0x00]`
+        let flac_hdr_no_crc = [0xFFu8, 0xF8, 0xCA, 0x1C, 0x00];
+        let mut crc = 0u8;
+        for &b in &flac_hdr_no_crc {
+            crc ^= b;
+            for _ in 0..8 {
+                crc = if (crc & 0x80) != 0 { (crc << 1) ^ 0x07 } else { crc << 1 };
+            }
+        }
+        let mut flac_frame = flac_hdr_no_crc.to_vec();
+        flac_frame.push(crc);
+        flac_frame.extend_from_slice(&[0x12, 0x34, 0x56, 0x78]);
+
+        let flac_frames = framer.push_pes(AudioCodec::Flac, &flac_frame, 360_000);
+        assert_eq!(flac_frames.len(), 1);
+        let flac_fmt = flac_frames[0].new_format.as_ref().unwrap();
+        assert_eq!(flac_fmt.codec, AudioCodec::Flac);
+        assert_eq!(flac_fmt.sample_rate, 48_000);
+        assert_eq!(flac_fmt.channels, 2);
+        assert_eq!(flac_fmt.bit_depth, 24);
+        assert_eq!(flac_fmt.samples_per_frame, 4096);
+        assert_eq!(flac_fmt.magic_cookie.len(), 42);
+        assert_eq!(&flac_fmt.magic_cookie[..4], b"fLaC");
+
+        // 5. HDMV LPCM 48kHz 16-bit Stereo (ch_idx=3, sr_idx=1 -> 0x31, bps_idx=1 -> 0x40)
+        let hdmv_lpcm = [0x00u8, 0x08, 0x31, 0x40, 0x12, 0x34, 0x56, 0x78, 0x9A, 0xBC, 0xDE, 0xF0];
+        let lpcm_frames = framer.push_pes(AudioCodec::Lpcm, &hdmv_lpcm, 450_000);
+        assert_eq!(lpcm_frames.len(), 1);
+        assert_eq!(lpcm_frames[0].codec, AudioCodec::Lpcm);
+        assert_eq!(lpcm_frames[0].sample_count, 2);
+        assert_eq!(lpcm_frames[0].data, vec![0x34, 0x12, 0x78, 0x56, 0xBC, 0x9A, 0xF0, 0xDE]);
+
+        // 6. Multi-track PMT Audio Discovery (`eng` E-AC-3 on PID 0x0102 + `yue` LOAS/LATM HE-AAC v2 on PID 0x0103) & live track switch
+        let pat_sec = [
+            0x00, 0x00, 0xB0, 0x0D, 0x00, 0x01, 0xC1, 0x00, 0x00, 0x00, 0x01, 0xE1, 0x00, 0x00,
+            0x00, 0x00, 0x00,
+        ];
+        // PMT with:
+        // - Video HEVC (0x24) PID 0x0101 + DOVI descriptor (0xB0, len 4: v1.0, profile 8 -> 8<<1 = 0x10)
+        // - Audio 0: E-AC-3 (0x87) PID 0x0102 + ISO639 (0x0A, len 4: "eng", 0)
+        // - Audio 1: LATM HE-AAC (0x11) PID 0x0103 + ISO639 (0x0A, len 4: "yue", 0)
+        let pmt_body: &[u8] = &[
+            0x24, 0xE1, 0x01, 0xF0, 0x06, 0xB0, 0x04, 0x01, 0x00, 0x10, 0x00,
+            0x87, 0xE1, 0x02, 0xF0, 0x06, 0x0A, 0x04, b'e', b'n', b'g', 0x00,
+            0x11, 0xE1, 0x03, 0xF0, 0x06, 0x0A, 0x04, b'y', b'u', b'e', 0x00,
+        ];
+        let sec_len = (9 + pmt_body.len() + 4) as u16;
+        let mut pmt_sec = vec![
+            0x00,
+            0x02,
+            0xB0 | ((sec_len >> 8) as u8 & 0x0F),
+            (sec_len & 0xFF) as u8,
+            0x00, 0x01, 0xC1, 0x00, 0x00, 0xE1, 0x01, 0xF0, 0x00,
+        ];
+        pmt_sec.extend_from_slice(pmt_body);
+        pmt_sec.extend_from_slice(&[0, 0, 0, 0]); // CRC placeholder
+
+        let mut session = TsMediaSession::new("http://live.example.com/uhd_hk.ts", 600.0);
+        session.push_chunk(&make_ts_packet(0x0000, true, 0, &pat_sec));
+        session.push_chunk(&make_ts_packet(0x0100, true, 0, &pmt_sec));
+
+        let tracks = session.audio_tracks();
+        assert_eq!(tracks.len(), 2);
+        assert_eq!(tracks[0].language.as_deref(), Some("eng"));
+        assert_eq!(tracks[0].codec, AudioCodec::Eac3);
+        assert_eq!(tracks[1].language.as_deref(), Some("yue"));
+        assert_eq!(tracks[1].codec, AudioCodec::AacLatm);
+
+        // Switch to Track 1 (`yue` LOAS/LATM HE-AAC v2) and feed PID 0x0103!
+        assert!(session.select_audio_track(1));
+        assert_eq!(session.selected_audio_track(), 1);
+        let yue_pes = encode_pes_pts(0xC0, 90_000, &loas, true);
+        let evs = session.push_chunk(&make_ts_packet(0x0103, true, 0, &yue_pes));
+        let af = evs
+            .iter()
+            .find_map(|e| match e {
+                PipelineEvent::AudioFrame(a) => Some(a),
+                _ => None,
+            })
+            .expect("expected switched Cantonese HE-AAC v2 audio frame");
+        assert_eq!(af.codec, AudioCodec::HeAacV2);
     }
 }

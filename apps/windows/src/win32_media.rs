@@ -15,8 +15,9 @@ use std::thread::{self, JoinHandle};
 use std::time::Instant;
 
 use ferrite_media::{
-    parse_hls_manifest, probe_stream, select_best_variant, ContainerFormat, EngineRoute,
-    HlsLiveTracker, HlsManifest, PipelineEvent, TsMediaSession, UdpEndpoint, VideoCodec,
+    parse_hls_manifest, probe_stream, select_best_variant_with_hdr, ContainerFormat, EngineRoute,
+    HdrPreference, HlsLiveTracker, HlsManifest, PipelineEvent, TsMediaSession, UdpEndpoint,
+    VideoCodec,
 };
 
 use crate::state::{avcc_to_annex_b, WinPlaybackHud};
@@ -72,6 +73,12 @@ const MF_VIDEO_FORMAT_H264: GUID = GUID {
 };
 const MF_VIDEO_FORMAT_HEVC: GUID = GUID {
     data1: 0x43564548, // 'HEVC'
+    data2: 0x0000,
+    data3: 0x0010,
+    data4: [0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71],
+};
+const MF_VIDEO_FORMAT_AV1: GUID = GUID {
+    data1: 0x31305641, // 'AV01'
     data2: 0x0000,
     data3: 0x0010,
     data4: [0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71],
@@ -150,10 +157,11 @@ pub struct GpuCapabilities {
     pub d3d11_video_ready: bool,
     pub hw_h264_mft: bool,
     pub hw_hevc_mft: bool,
+    pub hw_av1_mft: bool,
 }
 
 /// Initializes D3D11 Video + Media Foundation on the worker thread and probes
-/// silicon-vendor hardware MFT decoders (`D3D11VA` H.264 & HEVC).
+/// silicon-vendor hardware MFT decoders (`D3D11VA` H.264, HEVC & AV1).
 fn init_d3d11_and_probe_hw_mfts() -> (GpuCapabilities, *mut c_void, *mut c_void, *mut c_void) {
     unsafe {
         let _ = CoInitializeEx(ptr::null_mut(), COINIT_MULTITHREADED);
@@ -184,12 +192,14 @@ fn init_d3d11_and_probe_hw_mfts() -> (GpuCapabilities, *mut c_void, *mut c_void,
 
         let hw_h264 = mf_ok && has_hardware_video_mft(MF_VIDEO_FORMAT_H264);
         let hw_hevc = mf_ok && has_hardware_video_mft(MF_VIDEO_FORMAT_HEVC);
+        let hw_av1 = mf_ok && has_hardware_video_mft(MF_VIDEO_FORMAT_AV1);
 
         (
             GpuCapabilities {
                 d3d11_video_ready: hr == S_OK && !d3d_dev.is_null(),
                 hw_h264_mft: hw_h264,
                 hw_hevc_mft: hw_hevc,
+                hw_av1_mft: hw_av1,
             },
             d3d_dev,
             d3d_ctx,
@@ -226,6 +236,8 @@ unsafe fn has_hardware_video_mft(subtype: GUID) -> bool {
 pub struct WinHybridMediaController {
     stop_flag: Arc<AtomicBool>,
     paused_flag: Arc<AtomicBool>,
+    hdr_preference: Arc<Mutex<String>>,
+    pending_audio_track: Arc<Mutex<Option<usize>>>,
     shared_hud: Arc<Mutex<WinPlaybackHud>>,
     worker: Option<JoinHandle<()>>,
 }
@@ -235,8 +247,22 @@ impl WinHybridMediaController {
         Self {
             stop_flag: Arc::new(AtomicBool::new(false)),
             paused_flag: Arc::new(AtomicBool::new(false)),
+            hdr_preference: Arc::new(Mutex::new("auto".to_string())),
+            pending_audio_track: Arc::new(Mutex::new(None)),
             shared_hud,
             worker: None,
+        }
+    }
+
+    pub fn set_hdr_preference(&self, code: &str) {
+        if let Ok(mut slot) = self.hdr_preference.lock() {
+            *slot = code.to_string();
+        }
+    }
+
+    pub fn select_audio_track(&self, index: usize) {
+        if let Ok(mut slot) = self.pending_audio_track.lock() {
+            *slot = Some(index);
         }
     }
 
@@ -251,6 +277,9 @@ impl WinHybridMediaController {
         }
         if let Ok(mut hud) = self.shared_hud.lock() {
             hud.engine_label = "IDLE".to_string();
+            hud.hdr_format.clear();
+            hud.audio_codec_name.clear();
+            hud.audio_track_index = 0;
         }
     }
 
@@ -263,15 +292,29 @@ impl WinHybridMediaController {
         self.stop();
         self.stop_flag = Arc::new(AtomicBool::new(false));
         self.paused_flag.store(false, Ordering::Relaxed);
+        if let Ok(mut slot) = self.pending_audio_track.lock() {
+            *slot = None;
+        }
 
         let stop = Arc::clone(&self.stop_flag);
         let paused = Arc::clone(&self.paused_flag);
+        let hdr_pref = Arc::clone(&self.hdr_preference);
+        let pending_track = Arc::clone(&self.pending_audio_track);
         let hud = Arc::clone(&self.shared_hud);
 
         self.worker = thread::Builder::new()
             .name("ferrite-win-media".to_string())
             .spawn(move || {
-                run_windows_hybrid_session(url, user_agent, referer, stop, paused, hud);
+                run_windows_hybrid_session(
+                    url,
+                    user_agent,
+                    referer,
+                    stop,
+                    paused,
+                    hdr_pref,
+                    pending_track,
+                    hud,
+                );
             })
             .ok();
     }
@@ -289,6 +332,8 @@ fn run_windows_hybrid_session(
     referer: Option<String>,
     stop: Arc<AtomicBool>,
     paused: Arc<AtomicBool>,
+    hdr_pref_arc: Arc<Mutex<String>>,
+    pending_audio_track: Arc<Mutex<Option<usize>>>,
     hud_arc: Arc<Mutex<WinPlaybackHud>>,
 ) {
     let start_instant = Instant::now();
@@ -303,6 +348,8 @@ fn run_windows_hybrid_session(
         };
         h.video_summary = "Probing stream…".to_string();
         h.audio_summary = "—".to_string();
+        h.hdr_format.clear();
+        h.audio_codec_name.clear();
         h.startup_ms = None;
         h.status_banner = None;
     }
@@ -316,15 +363,25 @@ fn run_windows_hybrid_session(
     let mut last_bytes = 0u64;
 
     let mut process_events = |events: &[PipelineEvent], sess: &mut TsMediaSession| -> Option<String> {
+        if let Ok(mut pending) = pending_audio_track.lock() {
+            if let Some(track_idx) = pending.take() {
+                let _ = sess.select_audio_track(track_idx);
+            }
+        }
+
         for ev in events {
             match ev {
                 PipelineEvent::VideoFrame(vf) => {
                     let hw_supported = match vf.codec {
                         VideoCodec::H264 => gpu_caps.hw_h264_mft || gpu_caps.d3d11_video_ready,
                         VideoCodec::Hevc => gpu_caps.hw_hevc_mft,
+                        VideoCodec::Av1 => gpu_caps.hw_av1_mft,
                     };
                     if !hw_supported && vf.codec == VideoCodec::Hevc {
                         return Some("no_hw_hevc_mft".to_string());
+                    }
+                    if !hw_supported && vf.codec == VideoCodec::Av1 {
+                        return Some("no_hw_av1_mft".to_string());
                     }
 
                     if let Some(fmt) = &vf.new_format {
@@ -332,20 +389,31 @@ fn run_windows_hybrid_session(
                         let codec_str = match vf.codec {
                             VideoCodec::H264 => "H.264 (D3D11VA)",
                             VideoCodec::Hevc => "HEVC (D3D11VA)",
+                            VideoCodec::Av1 => "AV1 (D3D11VA)",
                         };
                         let scan = if fmt.is_interlaced { "i→p D3D11VP" } else { "p" };
-                        let hdr = if fmt.bit_depth > 8 {
-                            format!(" {}b-HDR", fmt.bit_depth)
+                        let badge = fmt.hdr_badge();
+                        let hdr_suffix = if badge != "SDR" {
+                            format!(" · {}", badge)
+                        } else if fmt.bit_depth > 8 {
+                            format!(" · {}b", fmt.bit_depth)
                         } else {
                             String::new()
                         };
                         if let Ok(mut h) = hud_arc.lock() {
-                            h.video_summary = format!("{} · {}x{}{}{}", codec_str, fmt.width, fmt.height, scan, hdr);
+                            h.hdr_format = badge;
+                            h.video_summary = format!(
+                                "{} · {}x{}{}{}",
+                                codec_str, fmt.width, fmt.height, scan, hdr_suffix
+                            );
                         }
                     }
 
-                    // Convert AVCC/HVCC -> Annex-B access unit for Windows Media Foundation MFT input
-                    let _annex_b_au = avcc_to_annex_b(&cached_param_sets, &vf.avcc_hvcc_data, vf.is_keyframe);
+                    // Convert AVCC/HVCC -> Annex-B access unit for Windows Media Foundation H.264/HEVC MFTs
+                    if vf.codec != VideoCodec::Av1 {
+                        let _annex_b_au =
+                            avcc_to_annex_b(&cached_param_sets, &vf.avcc_hvcc_data, vf.is_keyframe);
+                    }
 
                     if base_pts_90k.is_none() {
                         base_pts_90k = Some(vf.pts_90k);
@@ -363,9 +431,10 @@ fn run_windows_hybrid_session(
                 PipelineEvent::AudioFrame(af) => {
                     if let Some(fmt) = &af.new_format {
                         if let Ok(mut h) = hud_arc.lock() {
+                            h.audio_codec_name = af.codec.display_name().to_string();
                             h.audio_summary = format!(
-                                "{:?} · {} kHz · {}ch (WASAPI)",
-                                af.codec,
+                                "{} · {} kHz · {}ch (WASAPI)",
+                                af.codec.display_name(),
                                 fmt.sample_rate / 1000,
                                 fmt.channels
                             );
@@ -406,6 +475,7 @@ fn run_windows_hybrid_session(
                 h.bitrate_mbps = mbps;
                 h.ts_packets = ds.packets_processed;
                 h.cc_errors = ds.cc_discontinuities;
+                h.audio_track_index = sess.selected_audio_track();
             }
         }
         None
@@ -466,7 +536,15 @@ fn run_windows_hybrid_session(
                         let text = String::from_utf8_lossy(&body_bytes);
                         match parse_hls_manifest(&manifest_url, &text) {
                             HlsManifest::Master(vars) => {
-                                if let Some(best) = select_best_variant(&vars, 0) {
+                                let pref_code = hdr_pref_arc
+                                    .lock()
+                                    .map(|s| s.clone())
+                                    .unwrap_or_else(|_| "auto".to_string());
+                                if let Some(best) = select_best_variant_with_hdr(
+                                    &vars,
+                                    0,
+                                    HdrPreference::from_code(&pref_code),
+                                ) {
                                     manifest_url = best.uri.clone();
                                     continue;
                                 } else {

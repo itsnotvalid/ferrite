@@ -18,9 +18,9 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use ferrite_media::{
-    parse_hls_manifest, probe_stream, select_best_variant, AudioCodec, ContainerFormat,
-    EngineRoute, HlsLiveTracker, HlsManifest, PipelineEvent, TsMediaSession, UdpEndpoint,
-    VideoCodec,
+    parse_hls_manifest, probe_stream, select_best_variant_with_hdr, AudioCodec, AudioTrackInfo,
+    ContainerFormat, EngineRoute, HdrPreference, HlsLiveTracker, HlsManifest, PipelineEvent,
+    TsMediaSession, UdpEndpoint, VideoCodec,
 };
 
 use crate::curl_net::{http_get_bytes, http_stream_chunks};
@@ -131,6 +131,13 @@ impl GstApi {
                 "v4l2slh265dec",
                 "v4l2h265dec",
             ],
+            VideoCodec::Av1 => &[
+                "vaav1dec",
+                "vaapiav1dec",
+                "nvav1dec",
+                "v4l2slav1dec",
+                "v4l2av1dec",
+            ],
         };
         for &cand in hw_candidates {
             if self.has_factory(cand) {
@@ -140,6 +147,13 @@ impl GstApi {
         match codec {
             VideoCodec::H264 => ("avdec_h264", false),
             VideoCodec::Hevc => ("avdec_h265", false),
+            VideoCodec::Av1 => {
+                if self.has_factory("dav1ddec") {
+                    ("dav1ddec", false)
+                } else {
+                    ("av1dec", false)
+                }
+            }
         }
     }
 }
@@ -176,16 +190,22 @@ pub fn avcc_to_annex_b(parameter_sets: &[Vec<u8>], avcc_hvcc: &[u8], prepend_ps:
     out
 }
 
-/// Prepends a 7-byte ADTS header onto a raw AAC-LC frame so GStreamer `aacparse ! avdec_aac`
-/// can synchronize mid-stream without requiring out-of-band codec_data caps negotiation.
+/// Prepends a 7-byte ADTS header onto a raw AAC-LC / HE-AAC v1 (SBR) / HE-AAC v2 (SBR+PS) frame
+/// so GStreamer `aacparse ! decodebin` can synchronize mid-stream without out-of-band caps.
 pub fn wrap_raw_aac_in_adts(asc: &[u8], raw_aac: &[u8]) -> Vec<u8> {
     let frame_len = raw_aac.len() + 7;
-    // Extract objectType (5b), freqIdx (4b), chanCfg (4b) from 2-byte AudioSpecificConfig
     let (profile_minus_1, freq_idx, chan_cfg) = if asc.len() >= 2 {
-        let obj_type = ((asc[0] >> 3) & 0x1F).saturating_sub(1) & 0x03;
+        let aot = (asc[0] >> 3) & 0x1F;
         let f_idx = ((asc[0] & 0x07) << 1) | ((asc[1] >> 7) & 0x01);
         let c_cfg = (asc[1] >> 3) & 0x07;
-        (obj_type, f_idx, c_cfg)
+        // Explicit HE-AAC v1 (AOT 5) / HE-AAC v2 (AOT 29) puts extension sample rate first;
+        // ADTS header always signals AAC-LC core profile (1) with the core sample rate!
+        let adts_profile = if aot == 5 || aot == 29 || aot == 0 {
+            1u8
+        } else {
+            aot.saturating_sub(1) & 0x03
+        };
+        (adts_profile, f_idx, c_cfg)
     } else {
         (1u8, 3u8, 2u8) // AAC-LC 48 kHz Stereo default
     };
@@ -207,6 +227,9 @@ pub struct LinuxHudMetrics {
     pub engine_label: String,
     pub video_summary: String,
     pub audio_summary: String,
+    pub hdr_format: String,
+    pub audio_codec_name: String,
+    pub audio_track_index: usize,
     pub rate: f32,
     pub buffered_ms: f64,
     pub bitrate_mbps: f64,
@@ -247,6 +270,9 @@ impl ActiveGstGraph {
 pub struct LinuxHybridPlayer {
     stop_flag: Arc<AtomicBool>,
     paused_flag: Arc<AtomicBool>,
+    hdr_preference: Arc<Mutex<String>>,
+    pending_audio_track: Arc<Mutex<Option<usize>>>,
+    audio_tracks: Arc<Mutex<Vec<AudioTrackInfo>>>,
     pub hud: Arc<Mutex<LinuxHudMetrics>>,
     pub pending_paintable: Arc<Mutex<Option<usize>>>,
     worker: Option<JoinHandle<()>>,
@@ -257,6 +283,9 @@ impl LinuxHybridPlayer {
         Self {
             stop_flag: Arc::new(AtomicBool::new(false)),
             paused_flag: Arc::new(AtomicBool::new(false)),
+            hdr_preference: Arc::new(Mutex::new("auto".to_string())),
+            pending_audio_track: Arc::new(Mutex::new(None)),
+            audio_tracks: Arc::new(Mutex::new(Vec::new())),
             hud: Arc::new(Mutex::new(LinuxHudMetrics {
                 engine_label: "IDLE".to_string(),
                 rate: 1.0,
@@ -264,6 +293,35 @@ impl LinuxHybridPlayer {
             })),
             pending_paintable: Arc::new(Mutex::new(None)),
             worker: None,
+        }
+    }
+
+    pub fn set_hdr_preference(&self, code: &str) {
+        if let Ok(mut pref) = self.hdr_preference.lock() {
+            *pref = code.to_string();
+        }
+    }
+
+    pub fn hdr_preference(&self) -> String {
+        self.hdr_preference
+            .lock()
+            .map(|p| p.clone())
+            .unwrap_or_else(|_| "auto".to_string())
+    }
+
+    pub fn audio_tracks(&self) -> Vec<AudioTrackInfo> {
+        self.audio_tracks
+            .lock()
+            .map(|t| t.clone())
+            .unwrap_or_default()
+    }
+
+    pub fn select_audio_track(&self, index: usize) {
+        if let Ok(mut slot) = self.pending_audio_track.lock() {
+            *slot = Some(index);
+        }
+        if let Ok(mut h) = self.hud.lock() {
+            h.audio_track_index = index;
         }
     }
 
@@ -278,8 +336,14 @@ impl LinuxHybridPlayer {
         if let Some(w) = self.worker.take() {
             let _ = w.join();
         }
+        if let Ok(mut t) = self.audio_tracks.lock() {
+            t.clear();
+        }
         if let Ok(mut h) = self.hud.lock() {
             h.engine_label = "IDLE".to_string();
+            h.hdr_format.clear();
+            h.audio_codec_name.clear();
+            h.audio_track_index = 0;
         }
     }
 
@@ -292,16 +356,33 @@ impl LinuxHybridPlayer {
         self.stop();
         self.stop_flag = Arc::new(AtomicBool::new(false));
         self.paused_flag.store(false, Ordering::Relaxed);
+        if let Ok(mut slot) = self.pending_audio_track.lock() {
+            *slot = None;
+        }
 
         let stop = Arc::clone(&self.stop_flag);
         let paused = Arc::clone(&self.paused_flag);
+        let hdr_pref = Arc::clone(&self.hdr_preference);
+        let pending_track = Arc::clone(&self.pending_audio_track);
+        let tracks_out = Arc::clone(&self.audio_tracks);
         let hud = Arc::clone(&self.hud);
         let paintable_slot = Arc::clone(&self.pending_paintable);
 
         self.worker = thread::Builder::new()
             .name("ferrite-linux-gst".to_string())
             .spawn(move || {
-                run_gst_hybrid_worker(url, user_agent, referer, stop, paused, hud, paintable_slot);
+                run_gst_hybrid_worker(
+                    url,
+                    user_agent,
+                    referer,
+                    stop,
+                    paused,
+                    hdr_pref,
+                    pending_track,
+                    tracks_out,
+                    hud,
+                    paintable_slot,
+                );
             })
             .ok();
     }
@@ -338,11 +419,14 @@ unsafe fn build_rust_appsrc_graph(
     api: &GstApi,
     v_codec: VideoCodec,
     a_codec: Option<AudioCodec>,
+    lpcm_rate: u32,
+    lpcm_channels: u8,
     paintable_slot: &Mutex<Option<usize>>,
 ) -> Result<(ActiveGstGraph, String), String> {
     let parser = match v_codec {
         VideoCodec::H264 => "h264parse",
         VideoCodec::Hevc => "h265parse",
+        VideoCodec::Av1 => "av1parse",
     };
     let (dec_elem, is_hw) = api.select_best_video_decoder(v_codec);
     let use_gtk4_sink = api.has_factory("gtk4paintablesink");
@@ -352,17 +436,53 @@ unsafe fn build_rust_appsrc_graph(
         "autovideosink name=vsink sync=true"
     };
 
-    let audio_branch = match a_codec {
-        Some(AudioCodec::AacLc) => {
-            " appsrc name=asrc is-live=true do-timestamp=true format=time ! aacparse ! decodebin ! audioconvert ! audioresample ! autoaudiosink"
+    let audio_branch: String = match a_codec {
+        Some(AudioCodec::AacLc)
+        | Some(AudioCodec::HeAacV1)
+        | Some(AudioCodec::HeAacV2)
+        | Some(AudioCodec::AacLatm) => {
+            " appsrc name=asrc is-live=true do-timestamp=true format=time ! aacparse ! decodebin ! audioconvert ! audioresample ! autoaudiosink".to_string()
         }
-        Some(AudioCodec::Ac3) | Some(AudioCodec::Eac3) => {
-            " appsrc name=asrc is-live=true do-timestamp=true format=time ! ac3parse ! decodebin ! audioconvert ! audioresample ! autoaudiosink"
+        Some(AudioCodec::Ac3) | Some(AudioCodec::Eac3) | Some(AudioCodec::Eac3Atmos) => {
+            " appsrc name=asrc is-live=true do-timestamp=true format=time ! ac3parse ! decodebin ! audioconvert ! audioresample ! autoaudiosink".to_string()
         }
         Some(AudioCodec::Mp2) | Some(AudioCodec::Mp3) => {
-            " appsrc name=asrc is-live=true do-timestamp=true format=time ! mpegaudioparse ! decodebin ! audioconvert ! audioresample ! autoaudiosink"
+            " appsrc name=asrc is-live=true do-timestamp=true format=time ! mpegaudioparse ! decodebin ! audioconvert ! audioresample ! autoaudiosink".to_string()
         }
-        None => "",
+        Some(AudioCodec::Dts) | Some(AudioCodec::DtsHd) => {
+            if api.has_factory("dcaparse") {
+                " appsrc name=asrc is-live=true do-timestamp=true format=time ! dcaparse ! decodebin ! audioconvert ! audioresample ! autoaudiosink".to_string()
+            } else {
+                " appsrc name=asrc is-live=true do-timestamp=true format=time ! decodebin ! audioconvert ! audioresample ! autoaudiosink".to_string()
+            }
+        }
+        Some(AudioCodec::Flac) => {
+            if api.has_factory("flacparse") {
+                " appsrc name=asrc is-live=true do-timestamp=true format=time ! flacparse ! decodebin ! audioconvert ! audioresample ! autoaudiosink".to_string()
+            } else {
+                " appsrc name=asrc is-live=true do-timestamp=true format=time ! decodebin ! audioconvert ! audioresample ! autoaudiosink".to_string()
+            }
+        }
+        Some(AudioCodec::Opus) => {
+            let sr = lpcm_rate.max(48_000);
+            let ch = lpcm_channels.max(2);
+            format!(
+                " appsrc name=asrc is-live=true do-timestamp=true format=time caps=\"audio/x-opus,channel-mapping-family=(int)0,rate=(int){},channels=(int){}\" ! decodebin ! audioconvert ! audioresample ! autoaudiosink",
+                sr, ch
+            )
+        }
+        Some(AudioCodec::Lpcm) => {
+            let sr = lpcm_rate.max(8_000);
+            let ch = lpcm_channels.max(1);
+            format!(
+                " appsrc name=asrc is-live=true do-timestamp=true format=time caps=\"audio/x-raw,format=(string)S16LE,layout=(string)interleaved,rate=(int){},channels=(int){}\" ! audioconvert ! audioresample ! autoaudiosink",
+                sr, ch
+            )
+        }
+        Some(AudioCodec::Ac4) | Some(AudioCodec::TrueHd) => {
+            " appsrc name=asrc is-live=true do-timestamp=true format=time ! decodebin ! audioconvert ! audioresample ! autoaudiosink".to_string()
+        }
+        None => String::new(),
     };
 
     let launch_desc = format!(
@@ -430,6 +550,9 @@ fn run_gst_hybrid_worker(
     referer: Option<String>,
     stop: Arc<AtomicBool>,
     paused: Arc<AtomicBool>,
+    hdr_pref_arc: Arc<Mutex<String>>,
+    pending_audio_track: Arc<Mutex<Option<usize>>>,
+    audio_tracks_out: Arc<Mutex<Vec<AudioTrackInfo>>>,
     hud_arc: Arc<Mutex<LinuxHudMetrics>>,
     paintable_slot: Arc<Mutex<Option<usize>>>,
 ) {
@@ -450,6 +573,8 @@ fn run_gst_hybrid_worker(
     };
     let mut active_vcodec: Option<VideoCodec> = None;
     let mut active_acodec: Option<AudioCodec> = None;
+    let mut active_sample_rate: u32 = 48_000;
+    let mut active_channels: u8 = 2;
     let mut param_sets: Vec<Vec<u8>> = Vec::new();
     let mut aac_asc: Vec<u8> = Vec::new();
     let mut first_keyframe = false;
@@ -462,11 +587,19 @@ fn run_gst_hybrid_worker(
         h.engine_label = "RUST + GSTREAMER".to_string();
         h.video_summary = "Probing stream…".to_string();
         h.audio_summary = "—".to_string();
+        h.hdr_format.clear();
+        h.audio_codec_name.clear();
         h.startup_ms = None;
         h.status_banner = None;
     }
 
     let mut handle_events = |events: &[PipelineEvent], sess: &mut TsMediaSession| -> Option<String> {
+        if let Ok(mut pending) = pending_audio_track.lock() {
+            if let Some(track_idx) = pending.take() {
+                let _ = sess.select_audio_track(track_idx);
+            }
+        }
+
         let now_paused = paused.load(Ordering::Relaxed);
         if now_paused != was_paused && !graph.pipeline.is_null() {
             was_paused = now_paused;
@@ -484,13 +617,24 @@ fn run_gst_hybrid_worker(
                     if let Some(fmt) = &vf.new_format {
                         param_sets = fmt.parameter_sets.clone();
                         let scan = if fmt.is_interlaced { "i" } else { "p" };
-                        let hdr = if fmt.bit_depth > 8 {
-                            format!(" {}b-HDR", fmt.bit_depth)
+                        let badge = fmt.hdr_badge();
+                        let hdr_suffix = if badge != "SDR" {
+                            format!(" · {}", badge)
+                        } else if fmt.bit_depth > 8 {
+                            format!(" · {}b", fmt.bit_depth)
                         } else {
                             String::new()
                         };
                         if let Ok(mut h) = hud_arc.lock() {
-                            h.video_summary = format!("{:?} · {}x{}{}{}", vf.codec, fmt.width, fmt.height, scan, hdr);
+                            h.hdr_format = badge;
+                            h.video_summary = format!(
+                                "{} · {}x{}{}{}",
+                                vf.codec.display_name(),
+                                fmt.width,
+                                fmt.height,
+                                scan,
+                                hdr_suffix
+                            );
                         }
                     }
 
@@ -498,7 +642,14 @@ fn run_gst_hybrid_worker(
                         active_vcodec = Some(vf.codec);
                         unsafe {
                             graph.teardown(api);
-                            match build_rust_appsrc_graph(api, vf.codec, active_acodec, &paintable_slot) {
+                            match build_rust_appsrc_graph(
+                                api,
+                                vf.codec,
+                                active_acodec,
+                                active_sample_rate,
+                                active_channels,
+                                &paintable_slot,
+                            ) {
                                 Ok((g, badge)) => {
                                     graph = g;
                                     if let Ok(mut h) = hud_arc.lock() {
@@ -510,9 +661,31 @@ fn run_gst_hybrid_worker(
                         }
                     }
 
-                    let annex_b = avcc_to_annex_b(&param_sets, &vf.avcc_hvcc_data, vf.is_keyframe);
-                    unsafe {
-                        push_slice_to_appsrc(api, graph.vsrc, &annex_b);
+                    if vf.codec == VideoCodec::Av1 {
+                        // AV1 expects raw OBUs (prepend Sequence Header OBU on keyframes if absent)
+                        let has_seq_hdr = vf
+                            .avcc_hvcc_data
+                            .first()
+                            .map_or(false, |b0| ((b0 >> 3) & 0x0F) == 1);
+                        if vf.is_keyframe && !has_seq_hdr && !param_sets.is_empty() {
+                            let mut obus =
+                                Vec::with_capacity(param_sets[0].len() + vf.avcc_hvcc_data.len());
+                            obus.extend_from_slice(&param_sets[0]);
+                            obus.extend_from_slice(&vf.avcc_hvcc_data);
+                            unsafe {
+                                push_slice_to_appsrc(api, graph.vsrc, &obus);
+                            }
+                        } else {
+                            unsafe {
+                                push_slice_to_appsrc(api, graph.vsrc, &vf.avcc_hvcc_data);
+                            }
+                        }
+                    } else {
+                        let annex_b =
+                            avcc_to_annex_b(&param_sets, &vf.avcc_hvcc_data, vf.is_keyframe);
+                        unsafe {
+                            push_slice_to_appsrc(api, graph.vsrc, &annex_b);
+                        }
                     }
 
                     if vf.is_keyframe && !first_keyframe {
@@ -525,23 +698,31 @@ fn run_gst_hybrid_worker(
                 PipelineEvent::AudioFrame(af) => {
                     if let Some(fmt) = &af.new_format {
                         aac_asc = fmt.magic_cookie.clone();
+                        active_sample_rate = fmt.sample_rate;
+                        active_channels = fmt.channels;
                         if let Ok(mut h) = hud_arc.lock() {
+                            h.audio_codec_name = af.codec.display_name().to_string();
                             h.audio_summary = format!(
-                                "{:?} · {} kHz · {}ch",
-                                af.codec,
+                                "{} · {} kHz · {}ch",
+                                af.codec.display_name(),
                                 fmt.sample_rate / 1000,
                                 fmt.channels
                             );
                         }
                     }
-                    if active_acodec.is_none() {
+                    if active_acodec != Some(af.codec) {
                         active_acodec = Some(af.codec);
                         if let Some(vc) = active_vcodec {
                             unsafe {
                                 graph.teardown(api);
-                                if let Ok((g, badge)) =
-                                    build_rust_appsrc_graph(api, vc, active_acodec, &paintable_slot)
-                                {
+                                if let Ok((g, badge)) = build_rust_appsrc_graph(
+                                    api,
+                                    vc,
+                                    active_acodec,
+                                    active_sample_rate,
+                                    active_channels,
+                                    &paintable_slot,
+                                ) {
                                     graph = g;
                                     if let Ok(mut h) = hud_arc.lock() {
                                         h.engine_label = badge;
@@ -552,11 +733,21 @@ fn run_gst_hybrid_worker(
                     }
 
                     unsafe {
-                        if af.codec == AudioCodec::AacLc {
-                            let adts = wrap_raw_aac_in_adts(&aac_asc, &af.data);
-                            push_slice_to_appsrc(api, graph.asrc, &adts);
-                        } else {
-                            push_slice_to_appsrc(api, graph.asrc, &af.data);
+                        match af.codec {
+                            AudioCodec::AacLc | AudioCodec::HeAacV1 | AudioCodec::HeAacV2 => {
+                                let adts = wrap_raw_aac_in_adts(&aac_asc, &af.data);
+                                push_slice_to_appsrc(api, graph.asrc, &adts);
+                            }
+                            AudioCodec::Flac if !aac_asc.is_empty() && af.new_format.is_some() => {
+                                let mut with_hdr =
+                                    Vec::with_capacity(aac_asc.len() + af.data.len());
+                                with_hdr.extend_from_slice(&aac_asc);
+                                with_hdr.extend_from_slice(&af.data);
+                                push_slice_to_appsrc(api, graph.asrc, &with_hdr);
+                            }
+                            _ => {
+                                push_slice_to_appsrc(api, graph.asrc, &af.data);
+                            }
                         }
                     }
                 }
@@ -575,12 +766,16 @@ fn run_gst_hybrid_worker(
             let mbps = (delta as f64 * 8.0) / (dt * 1_000_000.0);
             let rec_rate = sess.compute_recommended_rate(550.0, dt);
             let ds = sess.demux_stats();
+            if let Ok(mut tracks) = audio_tracks_out.lock() {
+                *tracks = sess.audio_tracks().to_vec();
+            }
             if let Ok(mut h) = hud_arc.lock() {
                 h.rate = if now_paused { 0.0 } else { rec_rate };
                 h.buffered_ms = 550.0;
                 h.bitrate_mbps = mbps;
                 h.ts_packets = ds.packets_processed;
                 h.cc_errors = ds.cc_discontinuities;
+                h.audio_track_index = sess.selected_audio_track();
             }
         }
         None
@@ -641,7 +836,15 @@ fn run_gst_hybrid_worker(
                         let text = String::from_utf8_lossy(&bytes);
                         match parse_hls_manifest(&manifest_url, &text) {
                             HlsManifest::Master(vars) => {
-                                if let Some(best) = select_best_variant(&vars, 0) {
+                                let pref_code = hdr_pref_arc
+                                    .lock()
+                                    .map(|s| s.clone())
+                                    .unwrap_or_else(|_| "auto".to_string());
+                                if let Some(best) = select_best_variant_with_hdr(
+                                    &vars,
+                                    0,
+                                    HdrPreference::from_code(&pref_code),
+                                ) {
                                     manifest_url = best.uri.clone();
                                     continue;
                                 } else {

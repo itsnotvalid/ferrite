@@ -21,6 +21,16 @@ public struct DiagnosticsHUDView: View {
                     .foregroundStyle(badgeColor)
                     .clipShape(Capsule())
 
+                if !diagnostics.hdrBadge.isEmpty {
+                    Text(diagnostics.hdrBadge)
+                        .font(.system(size: 10, weight: .bold, design: .monospaced))
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 2)
+                        .background(Color.cyan.opacity(0.22))
+                        .foregroundStyle(.cyan)
+                        .clipShape(Capsule())
+                }
+
                 if let startup = diagnostics.startupLatencyMs {
                     Text(String(format: "Zap %.0f ms", startup))
                         .font(.system(size: 11, weight: .semibold, design: .monospaced))

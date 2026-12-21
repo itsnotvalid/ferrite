@@ -32,6 +32,7 @@ pub struct McpPlayerSnapshot {
     pub is_muted: bool,
     pub volume: f32,
     pub engine_preference: String,
+    pub hdr_preference: String,
     pub active_engine: String,
     pub is_multiview: bool,
     pub focused_slot: usize,
@@ -45,6 +46,9 @@ pub struct McpPlayerSnapshot {
     pub catchup_title: Option<String>,
     pub bitrate_mbps: f64,
     pub resolution: Option<String>,
+    pub hdr_format: Option<String>,
+    pub audio_codec: Option<String>,
+    pub audio_track_index: usize,
 }
 
 impl Default for McpPlayerSnapshot {
@@ -54,6 +58,7 @@ impl Default for McpPlayerSnapshot {
             is_muted: false,
             volume: 1.0,
             engine_preference: "auto".to_string(),
+            hdr_preference: "auto".to_string(),
             active_engine: "IDLE".to_string(),
             is_multiview: false,
             focused_slot: 0,
@@ -67,6 +72,9 @@ impl Default for McpPlayerSnapshot {
             catchup_title: None,
             bitrate_mbps: 0.0,
             resolution: None,
+            hdr_format: None,
+            audio_codec: None,
+            audio_track_index: 0,
         }
     }
 }
@@ -81,6 +89,8 @@ impl McpPlayerSnapshot {
         out.push_str(&format!("{:.3}", self.volume.clamp(0.0, 1.0)));
         out.push_str(",\"enginePreference\":");
         push_json_str(out, &self.engine_preference);
+        out.push_str(",\"hdrPreference\":");
+        push_json_str(out, &self.hdr_preference);
         out.push_str(",\"activeEngine\":");
         push_json_str(out, &self.active_engine);
         out.push_str(",\"multiViewEnabled\":");
@@ -110,6 +120,12 @@ impl McpPlayerSnapshot {
         out.push_str(&format!("{:.2}", self.bitrate_mbps));
         out.push_str(",\"resolution\":");
         push_json_opt_str(out, self.resolution.as_deref());
+        out.push_str(",\"hdrFormat\":");
+        push_json_opt_str(out, self.hdr_format.as_deref());
+        out.push_str(",\"audioCodec\":");
+        push_json_opt_str(out, self.audio_codec.as_deref());
+        out.push_str(",\"audioTrackIndex\":");
+        out.push_str(&self.audio_track_index.to_string());
         out.push('}');
     }
 
@@ -131,6 +147,9 @@ impl McpPlayerSnapshot {
         }
         if let Some(v) = obj.get("enginePreference").and_then(JsonValue::as_str) {
             self.engine_preference = v.to_string();
+        }
+        if let Some(v) = obj.get("hdrPreference").and_then(JsonValue::as_str) {
+            self.hdr_preference = v.to_string();
         }
         if let Some(v) = obj.get("activeEngine").and_then(JsonValue::as_str) {
             self.active_engine = v.to_string();
@@ -170,6 +189,15 @@ impl McpPlayerSnapshot {
         }
         if let Some(val) = obj.get("resolution") {
             self.resolution = val.as_str().filter(|s| !s.is_empty()).map(String::from);
+        }
+        if let Some(val) = obj.get("hdrFormat") {
+            self.hdr_format = val.as_str().filter(|s| !s.is_empty()).map(String::from);
+        }
+        if let Some(val) = obj.get("audioCodec") {
+            self.audio_codec = val.as_str().filter(|s| !s.is_empty()).map(String::from);
+        }
+        if let Some(v) = obj.get("audioTrackIndex").and_then(JsonValue::as_flexible_i64) {
+            self.audio_track_index = v.max(0) as usize;
         }
     }
 }
@@ -878,7 +906,7 @@ fn build_tools_list_json() -> String {
 {"name":"playback_play_channel","description":"Start playing a channel by channel_id or fuzzy channel_name search, optionally targeting a backup stream route or Multi-View tile slot.","inputSchema":{"type":"object","properties":{"channel_id":{"type":"integer","description":"Exact channel ID"},"channel_name":{"type":"string","description":"Channel name search query if channel_id is omitted"},"route_index":{"type":"integer","description":"Optional backup stream line index (0-based)"},"slot":{"type":"integer","description":"Optional Multi-View slot index (0..3)"}}}},
 {"name":"playback_control","description":"Control live playback transport: play, pause, toggle_play_pause, stop, next_channel, previous_channel, return_to_live, or toggle_pip.","inputSchema":{"type":"object","properties":{"action":{"type":"string","enum":["play","pause","toggle_play_pause","stop","next_channel","previous_channel","return_to_live","toggle_pip"]}},"required":["action"]}},
 {"name":"playback_set_audio","description":"Set player audio volume (0.0 to 1.0) and/or mute state.","inputSchema":{"type":"object","properties":{"volume":{"type":"number","description":"Volume level from 0.0 to 1.0"},"muted":{"type":"boolean","description":"Mute or unmute audio"}}}},
-{"name":"playback_set_options","description":"Change play options including hardware engine preference (auto, rust, native_fallback), backup stream route_index, 4-stream multi_view_enabled, focused_slot, show_diagnostics_hud, or show_epg.","inputSchema":{"type":"object","properties":{"engine_preference":{"type":"string","enum":["auto","rust","native_fallback"]},"route_index":{"type":"integer"},"multi_view_enabled":{"type":"boolean"},"focused_slot":{"type":"integer"},"show_diagnostics_hud":{"type":"boolean"},"show_epg":{"type":"boolean"}}}},
+{"name":"playback_set_options","description":"Change play options including hardware engine preference (auto, rust, native_fallback), HDR mode (auto, dolby_vision, hdr10, hlg, sdr), audio_track_index, backup stream route_index, 4-stream multi_view_enabled, focused_slot, show_diagnostics_hud, or show_epg.","inputSchema":{"type":"object","properties":{"engine_preference":{"type":"string","enum":["auto","rust","native_fallback"]},"hdr_preference":{"type":"string","enum":["auto","dolby_vision","hdr10","hlg","sdr"]},"audio_track_index":{"type":"integer","description":"0-based MPEG-TS PMT audio track index"},"route_index":{"type":"integer"},"multi_view_enabled":{"type":"boolean"},"focused_slot":{"type":"integer"},"show_diagnostics_hud":{"type":"boolean"},"show_epg":{"type":"boolean"}}}},
 {"name":"playback_play_catchup","description":"Play an archived catch-up TV programme on a channel by programme_id or [start_ts, stop_ts] Unix timestamps.","inputSchema":{"type":"object","properties":{"channel_id":{"type":"integer"},"programme_id":{"type":"integer"},"start_ts":{"type":"integer"},"stop_ts":{"type":"integer"}},"required":["channel_id"]}},
 {"name":"sources_list","description":"List all configured IPTV sources/playlists (M3U, Xtream Codes, and custom playlists).","inputSchema":{"type":"object","properties":{}}},
 {"name":"sources_add_m3u","description":"Add an M3U/M3U8 or #genre# TXT IPTV source from a remote url or inline raw_text, or create an empty custom source.","inputSchema":{"type":"object","properties":{"name":{"type":"string","description":"Display name for the source"},"url":{"type":"string","description":"Remote M3U/M3U8 URL"},"raw_text":{"type":"string","description":"Inline #EXTM3U or #genre# playlist content"},"epg_url":{"type":"string","description":"Optional XMLTV (.xml or .xml.gz) guide URL"}},"required":["name"]}},
@@ -891,8 +919,8 @@ fn build_tools_list_json() -> String {
 {"name":"channels_add","description":"Add a new channel to an existing playlist_id (or automatically into 'Custom Channels').","inputSchema":{"type":"object","properties":{"playlist_id":{"type":"integer"},"name":{"type":"string"},"group_name":{"type":"string"},"stream_url":{"type":"string"},"logo_url":{"type":"string"},"tvg_id":{"type":"string"},"user_agent":{"type":"string"},"referer":{"type":"string"}},"required":["name","stream_url"]}},
 {"name":"channels_update","description":"Modify a channel's name, group_name, stream_url, logo_url, tvg_id, is_favorite, is_hidden, or preferred_stream_idx.","inputSchema":{"type":"object","properties":{"channel_id":{"type":"integer"},"name":{"type":"string"},"group_name":{"type":"string"},"stream_url":{"type":"string"},"logo_url":{"type":"string"},"tvg_id":{"type":"string"},"is_favorite":{"type":"boolean"},"is_hidden":{"type":"boolean"},"preferred_stream_idx":{"type":"integer"}},"required":["channel_id"]}},
 {"name":"channels_remove","description":"Delete a channel by channel_id.","inputSchema":{"type":"object","properties":{"channel_id":{"type":"integer"}},"required":["channel_id"]}},
-{"name":"settings_get","description":"View all Ferrite application, playback, and MCP server settings.","inputSchema":{"type":"object","properties":{}}},
-{"name":"settings_update","description":"Update Ferrite application settings (enginePreference, defaultVolume, liveSnapshotsEnabled, showDiagnosticsHud, targetBufferMs, customUserAgent, mcpPort, mcpAllowLan, mcpEnabled).","inputSchema":{"type":"object","properties":{"enginePreference":{"type":"string","enum":["auto","rust","native_fallback"]},"defaultVolume":{"type":"number"},"liveSnapshotsEnabled":{"type":"boolean"},"showDiagnosticsHud":{"type":"boolean"},"targetBufferMs":{"type":"integer"},"customUserAgent":{"type":"string"},"mcpPort":{"type":"integer"},"mcpAllowLan":{"type":"boolean"},"mcpEnabled":{"type":"boolean"}}}}
+{"name":"settings_get","description":"View all Ferrite application, playback, HDR, audio, and MCP server settings.","inputSchema":{"type":"object","properties":{}}},
+{"name":"settings_update","description":"Update Ferrite application settings (enginePreference, hdrPreference, preferredAudioLanguage, defaultVolume, liveSnapshotsEnabled, showDiagnosticsHud, targetBufferMs, customUserAgent, mcpPort, mcpAllowLan, mcpEnabled).","inputSchema":{"type":"object","properties":{"enginePreference":{"type":"string","enum":["auto","rust","native_fallback"]},"hdrPreference":{"type":"string","enum":["auto","dolby_vision","hdr10","hlg","sdr"]},"preferredAudioLanguage":{"type":"string","description":"Preferred 3-letter ISO 639-2 language code such as eng, yue, jpn"},"defaultVolume":{"type":"number"},"liveSnapshotsEnabled":{"type":"boolean"},"showDiagnosticsHud":{"type":"boolean"},"targetBufferMs":{"type":"integer"},"customUserAgent":{"type":"string"},"mcpPort":{"type":"integer"},"mcpAllowLan":{"type":"boolean"},"mcpEnabled":{"type":"boolean"}}}}
 ]}"#,
     )
 }
@@ -1056,11 +1084,27 @@ fn handle_tool_impl(
 
         "playback_set_options" => {
             let eng = args.get("engine_preference").and_then(JsonValue::as_str);
+            let hdr_pref = args.get("hdr_preference").and_then(JsonValue::as_str);
+            let audio_trk = args
+                .get("audio_track_index")
+                .and_then(JsonValue::as_flexible_i64);
             let route_idx = args.get("route_index").and_then(JsonValue::as_flexible_i64);
             let mv = args.get("multi_view_enabled").and_then(JsonValue::as_bool);
             let slot = args.get("focused_slot").and_then(JsonValue::as_flexible_i64);
             let hud = args.get("show_diagnostics_hud").and_then(JsonValue::as_bool);
             let epg = args.get("show_epg").and_then(JsonValue::as_bool);
+
+            if let Some(hp) = hdr_pref {
+                let mut patch = String::from("{\"hdrPreference\":");
+                push_json_str(&mut patch, hp);
+                patch.push('}');
+                let _ = ctx.backend.with_store(|store| {
+                    store
+                        .update_settings_json(&patch)
+                        .map(|_| ())
+                        .map_err(|e| e.to_string())
+                });
+            }
 
             if let Some(r_idx) = route_idx {
                 if let Ok(p) = ctx.player.lock() {
@@ -1077,6 +1121,12 @@ fn handle_tool_impl(
             if let Ok(mut p) = ctx.player.lock() {
                 if let Some(e) = eng {
                     p.engine_preference = e.to_string();
+                }
+                if let Some(hp) = hdr_pref {
+                    p.hdr_preference = hp.to_string();
+                }
+                if let Some(at) = audio_trk {
+                    p.audio_track_index = at.max(0) as usize;
                 }
                 if let Some(r) = route_idx {
                     p.active_route_idx = r.max(0) as usize;
@@ -1099,6 +1149,13 @@ fn handle_tool_impl(
             if let Some(e) = eng {
                 cmd.push_str(",\"enginePreference\":");
                 push_json_str(&mut cmd, e);
+            }
+            if let Some(hp) = hdr_pref {
+                cmd.push_str(",\"hdrPreference\":");
+                push_json_str(&mut cmd, hp);
+            }
+            if let Some(at) = audio_trk {
+                cmd.push_str(&format!(",\"audioTrackIndex\":{}", at.max(0)));
             }
             if let Some(r) = route_idx {
                 cmd.push_str(&format!(",\"routeIndex\":{}", r.max(0)));

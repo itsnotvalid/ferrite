@@ -3,6 +3,28 @@
 
 use std::collections::VecDeque;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum HdrPreference {
+    #[default]
+    Auto,
+    PreferDolbyVision,
+    PreferHdr10,
+    PreferHlg,
+    ForceSdr,
+}
+
+impl HdrPreference {
+    pub fn from_code(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "dolby_vision" | "dv" | "dovi" => Self::PreferDolbyVision,
+            "hdr10" | "hdr10+" | "pq" => Self::PreferHdr10,
+            "hlg" => Self::PreferHlg,
+            "sdr" | "force_sdr" => Self::ForceSdr,
+            _ => Self::Auto,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct HlsVariant {
     pub uri: String,
@@ -11,6 +33,33 @@ pub struct HlsVariant {
     pub height: Option<u32>,
     pub frame_rate: Option<f32>,
     pub codecs: Option<String>,
+    /// RFC 8216bis `VIDEO-RANGE`: `"SDR"`, `"PQ"`, or `"HLG"`.
+    pub video_range: Option<String>,
+    /// Apple HLS `SUPPLEMENTAL-CODECS` (e.g. `"dvh1.08.07/db4h"` for Dolby Vision).
+    pub supplemental_codecs: Option<String>,
+    pub audio_channels: Option<u8>,
+}
+
+impl HlsVariant {
+    pub fn is_dolby_vision(&self) -> bool {
+        let check = |s: &str| {
+            let l = s.to_ascii_lowercase();
+            l.contains("dvh1") || l.contains("dvhe") || l.contains("dav1")
+        };
+        self.codecs.as_deref().map_or(false, check)
+            || self.supplemental_codecs.as_deref().map_or(false, check)
+    }
+
+    pub fn effective_video_range(&self) -> &'static str {
+        if self.is_dolby_vision() {
+            return "DV";
+        }
+        match self.video_range.as_deref() {
+            Some(vr) if vr.eq_ignore_ascii_case("PQ") => "PQ",
+            Some(vr) if vr.eq_ignore_ascii_case("HLG") => "HLG",
+            _ => "SDR",
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -67,6 +116,9 @@ pub fn parse_hls_manifest(base_url: &str, text: &str) -> HlsManifest {
                 let mut height = None;
                 let mut frame_rate = None;
                 let mut codecs = None;
+                let mut video_range = None;
+                let mut supplemental_codecs = None;
+                let mut audio_channels = None;
 
                 for (k, v) in split_hls_attributes(attrs) {
                     match k {
@@ -82,6 +134,14 @@ pub fn parse_hls_manifest(base_url: &str, text: &str) -> HlsManifest {
                         }
                         "FRAME-RATE" => frame_rate = v.parse::<f32>().ok(),
                         "CODECS" => codecs = Some(v.trim_matches('"').to_string()),
+                        "VIDEO-RANGE" => video_range = Some(v.trim_matches('"').to_uppercase()),
+                        "SUPPLEMENTAL-CODECS" => {
+                            supplemental_codecs = Some(v.trim_matches('"').to_string())
+                        }
+                        "CHANNELS" => {
+                            let ch_str = v.trim_matches('"').split('/').next().unwrap_or("");
+                            audio_channels = ch_str.parse::<u8>().ok();
+                        }
                         _ => {}
                     }
                 }
@@ -93,6 +153,9 @@ pub fn parse_hls_manifest(base_url: &str, text: &str) -> HlsManifest {
                     height,
                     frame_rate,
                     codecs,
+                    video_range,
+                    supplemental_codecs,
+                    audio_channels,
                 });
             }
         }
@@ -190,27 +253,72 @@ pub fn parse_hls_manifest(base_url: &str, text: &str) -> HlsManifest {
     }
 }
 
-/// Picks the best hardware-decodable variant (H.264 / HEVC) up to `max_bandwidth_bps` (0 = unlimited).
+/// Picks the best hardware-decodable variant (H.264 / HEVC / Dolby Vision / AV1) up to `max_bandwidth_bps` (0 = unlimited).
 pub fn select_best_variant(variants: &[HlsVariant], max_bandwidth_bps: u64) -> Option<&HlsVariant> {
+    select_best_variant_with_hdr(variants, max_bandwidth_bps, HdrPreference::Auto)
+}
+
+pub fn select_best_variant_with_hdr(
+    variants: &[HlsVariant],
+    max_bandwidth_bps: u64,
+    hdr_pref: HdrPreference,
+) -> Option<&HlsVariant> {
     if variants.is_empty() {
         return None;
     }
     let compatible = variants.iter().filter(|v| {
+        if hdr_pref == HdrPreference::ForceSdr && v.effective_video_range() != "SDR" {
+            return false;
+        }
         v.codecs.as_deref().map_or(true, |c| {
             let lower = c.to_ascii_lowercase();
-            // Prefer AVC/HEVC or unspecified codecs for our Phase 1 TS hardware pipeline
             lower.contains("avc1")
                 || lower.contains("hvc1")
                 || lower.contains("hev1")
-                || (!lower.contains("vp09") && !lower.contains("av01"))
+                || lower.contains("dvh1")
+                || lower.contains("dvhe")
+                || lower.contains("dav1")
+                || lower.contains("av01")
+                || !lower.contains("vp09")
         })
     });
 
     let candidates: Vec<&HlsVariant> = compatible.collect();
-    let pool: &[&HlsVariant] = if candidates.is_empty() {
-        return variants.iter().max_by_key(|v| v.bandwidth);
+    let pool: Vec<&HlsVariant> = if candidates.is_empty() {
+        variants.iter().collect()
     } else {
-        &candidates
+        candidates
+    };
+
+    let hdr_rank = |v: &HlsVariant| -> u8 {
+        let range = v.effective_video_range();
+        match hdr_pref {
+            HdrPreference::Auto | HdrPreference::PreferDolbyVision => match range {
+                "DV" => 4,
+                "PQ" => 3,
+                "HLG" => 2,
+                _ => 1,
+            },
+            HdrPreference::PreferHdr10 => match range {
+                "PQ" => 4,
+                "DV" => 3,
+                "HLG" => 2,
+                _ => 1,
+            },
+            HdrPreference::PreferHlg => match range {
+                "HLG" => 4,
+                "DV" => 3,
+                "PQ" => 2,
+                _ => 1,
+            },
+            HdrPreference::ForceSdr => {
+                if range == "SDR" {
+                    4
+                } else {
+                    0
+                }
+            }
+        }
     };
 
     if max_bandwidth_bps > 0 {
@@ -218,15 +326,14 @@ pub fn select_best_variant(variants: &[HlsVariant], max_bandwidth_bps: u64) -> O
             .iter()
             .copied()
             .filter(|v| v.bandwidth <= max_bandwidth_bps)
-            .max_by_key(|v| (v.height.unwrap_or(0), v.bandwidth))
+            .max_by_key(|v| (v.height.unwrap_or(0), hdr_rank(v), v.bandwidth))
         {
             return Some(capped);
         }
     }
 
-    pool.iter()
-        .copied()
-        .max_by_key(|v| (v.height.unwrap_or(0), v.bandwidth))
+    pool.into_iter()
+        .max_by_key(|v| (v.height.unwrap_or(0), hdr_rank(v), v.bandwidth))
 }
 
 /// Maintains sliding-window state across live HLS playlist reloads,

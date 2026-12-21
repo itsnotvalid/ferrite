@@ -20,15 +20,14 @@ use std::thread::{self, JoinHandle};
 use ferrite_core::json::{push_json_opt_str, push_json_str};
 use ferrite_core::{build_xtream_api_urls, CatalogStore, McpServer};
 use ferrite_media::{
-    parse_hls_manifest, probe_stream, select_best_variant, ContainerFormat, EngineRoute,
-    HlsLiveTracker, HlsManifest, LiveRateController, PipelineEvent, TsMediaSession, UdpEndpoint,
-    VideoCodec,
+    parse_hls_manifest, probe_stream, select_best_variant_with_hdr, AudioTrackInfo,
+    ContainerFormat, EngineRoute, HdrPreference, HlsLiveTracker, HlsManifest, LiveRateController,
+    PipelineEvent, TsMediaSession, UdpEndpoint, VideoCodec,
 };
 
 use crate::{
-    FERRITE_ROUTE_NATIVE_FALLBACK, FERRITE_ROUTE_RUST_FLV, FERRITE_ROUTE_RUST_HLS,
-    FERRITE_ROUTE_RUST_MPEG_TS, FERRITE_ROUTE_RUST_UDP_RTP, FERRITE_VIDEO_CODEC_H264,
-    FERRITE_VIDEO_CODEC_HEVC,
+    serialize_audio_tracks_json, FERRITE_ROUTE_NATIVE_FALLBACK, FERRITE_ROUTE_RUST_FLV,
+    FERRITE_ROUTE_RUST_HLS, FERRITE_ROUTE_RUST_MPEG_TS, FERRITE_ROUTE_RUST_UDP_RTP,
 };
 
 // Standard JNI primitive & reference types
@@ -93,7 +92,6 @@ unsafe fn jni_new_string(env: JNIEnv, s: &str) -> JString {
     }
     let new_fn: unsafe extern "C" fn(JNIEnv, *const c_char) -> JString =
         std::mem::transmute(jni_fn(env, SLOT_NEW_STRING_UTF));
-    // Sanitize interior NULs if any so CString never fails
     let clean = if s.as_bytes().contains(&0) {
         CString::new(s.replace('\0', "")).unwrap()
     } else {
@@ -184,6 +182,8 @@ enum JniSessionBackend {
     Udp {
         stop_flag: Arc<AtomicBool>,
         stats: Arc<Mutex<JniStatsSnapshot>>,
+        tracks: Arc<Mutex<(usize, Vec<AudioTrackInfo>)>>,
+        pending_track_select: Arc<Mutex<Option<usize>>>,
         rate_ctrl: Mutex<LiveRateController>,
         worker: Mutex<Option<JoinHandle<()>>>,
     },
@@ -232,35 +232,49 @@ fn serialize_pipeline_events(events: &[PipelineEvent], queue: &Mutex<VecDeque<Ve
     for ev in events {
         match ev {
             PipelineEvent::VideoFrame(vf) => {
-                let codec_id = match vf.codec {
-                    VideoCodec::H264 => FERRITE_VIDEO_CODEC_H264,
-                    VideoCodec::Hevc => FERRITE_VIDEO_CODEC_HEVC,
-                };
+                let codec_id = vf.codec.ffi_id();
 
                 if let Some(fmt) = &vf.new_format {
                     // Android MediaCodec CSD conventions:
                     // - H.264 (`video/avc`): csd-0 = Annex-B SPS, csd-1 = Annex-B PPS
-                    // - HEVC (`video/hevc`): csd-0 = concatenated Annex-B VPS + SPS + PPS, csd-1 = empty
+                    // - HEVC (`video/hevc` / `video/dolby-vision`): csd-0 = Annex-B VPS + SPS + PPS
+                    // - AV1 (`video/av01`): csd-0 = raw SequenceHeaderOBU (no Annex-B start code!)
                     let mut csd0 = Vec::new();
                     let mut csd1 = Vec::new();
-                    if vf.codec == VideoCodec::H264 {
-                        if let Some(sps) = fmt.parameter_sets.first() {
-                            csd0.extend_from_slice(&[0, 0, 0, 1]);
-                            csd0.extend_from_slice(sps);
+                    match vf.codec {
+                        VideoCodec::H264 => {
+                            if let Some(sps) = fmt.parameter_sets.first() {
+                                csd0.extend_from_slice(&[0, 0, 0, 1]);
+                                csd0.extend_from_slice(sps);
+                            }
+                            if let Some(pps) = fmt.parameter_sets.get(1) {
+                                csd1.extend_from_slice(&[0, 0, 0, 1]);
+                                csd1.extend_from_slice(pps);
+                            }
                         }
-                        if let Some(pps) = fmt.parameter_sets.get(1) {
-                            csd1.extend_from_slice(&[0, 0, 0, 1]);
-                            csd1.extend_from_slice(pps);
+                        VideoCodec::Hevc => {
+                            for ps in &fmt.parameter_sets {
+                                csd0.extend_from_slice(&[0, 0, 0, 1]);
+                                csd0.extend_from_slice(ps);
+                            }
                         }
-                    } else {
-                        for ps in &fmt.parameter_sets {
-                            csd0.extend_from_slice(&[0, 0, 0, 1]);
-                            csd0.extend_from_slice(ps);
+                        VideoCodec::Av1 => {
+                            if let Some(seq_obu) = fmt.parameter_sets.first() {
+                                csd0.extend_from_slice(seq_obu);
+                            }
                         }
                     }
 
-                    let flags = (fmt.bit_depth as u32) | (if fmt.is_interlaced { 1 << 8 } else { 0 });
-                    let mut pkt = Vec::with_capacity(28 + csd0.len() + csd1.len());
+                    let hdr_id = fmt.hdr_format.ffi_id() & 0x0F;
+                    let dv_prof = u32::from(fmt.dolby_vision_profile.unwrap_or(0));
+                    let flags = u32::from(fmt.bit_depth)
+                        | (if fmt.is_interlaced { 1 << 8 } else { 0 })
+                        | (if fmt.colorimetry.full_range { 1 << 9 } else { 0 })
+                        | (hdr_id << 12)
+                        | (dv_prof << 16);
+
+                    let cta25 = fmt.hdr_static.to_cta861_static_info_25b();
+                    let mut pkt = Vec::with_capacity(28 + csd0.len() + csd1.len() + 29);
                     pkt.extend_from_slice(&JNI_EVENT_VIDEO_FORMAT.to_le_bytes());
                     pkt.extend_from_slice(&codec_id.to_le_bytes());
                     pkt.extend_from_slice(&fmt.width.to_le_bytes());
@@ -270,6 +284,16 @@ fn serialize_pipeline_events(events: &[PipelineEvent], queue: &Mutex<VecDeque<Ve
                     pkt.extend_from_slice(&(csd1.len() as u32).to_le_bytes());
                     pkt.extend_from_slice(&csd0);
                     pkt.extend_from_slice(&csd1);
+                    // Trailing HDR colorimetry & CTA-861.3 Static Metadata Type 0 descriptor
+                    pkt.push(fmt.colorimetry.color_primaries);
+                    pkt.push(fmt.colorimetry.transfer_characteristics);
+                    pkt.push(fmt.colorimetry.matrix_coefficients);
+                    if let Some(static_25) = &cta25 {
+                        pkt.push(1);
+                        pkt.extend_from_slice(static_25);
+                    } else {
+                        pkt.push(0);
+                    }
                     push_bounded(&mut q, pkt);
                 }
 
@@ -283,7 +307,11 @@ fn serialize_pipeline_events(events: &[PipelineEvent], queue: &Mutex<VecDeque<Ve
                 let len_offset = pkt.len();
                 pkt.extend_from_slice(&0u32.to_le_bytes());
                 let payload_start = pkt.len();
-                write_avcc_as_annex_b(&vf.avcc_hvcc_data, &mut pkt);
+                if vf.codec == VideoCodec::Av1 {
+                    pkt.extend_from_slice(&vf.avcc_hvcc_data);
+                } else {
+                    write_avcc_as_annex_b(&vf.avcc_hvcc_data, &mut pkt);
+                }
                 let payload_len = (pkt.len() - payload_start) as u32;
                 pkt[len_offset..len_offset + 4].copy_from_slice(&payload_len.to_le_bytes());
                 push_bounded(&mut q, pkt);
@@ -1006,11 +1034,32 @@ pub unsafe extern "C" fn Java_io_ngjames_ferrite_NativeBridge_nativeHlsCreate(
 #[no_mangle]
 pub unsafe extern "C" fn Java_io_ngjames_ferrite_NativeBridge_nativeHlsIngestJson(
     env: JNIEnv,
+    class: JClass,
+    hls_handle: JLong,
+    manifest_url: JString,
+    manifest_text: JString,
+    max_bandwidth_bps: JLong,
+) -> JString {
+    Java_io_ngjames_ferrite_NativeBridge_nativeHlsIngestWithHdrJson(
+        env,
+        class,
+        hls_handle,
+        manifest_url,
+        manifest_text,
+        max_bandwidth_bps,
+        ptr::null_mut(),
+    )
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn Java_io_ngjames_ferrite_NativeBridge_nativeHlsIngestWithHdrJson(
+    env: JNIEnv,
     _class: JClass,
     hls_handle: JLong,
     manifest_url: JString,
     manifest_text: JString,
     max_bandwidth_bps: JLong,
+    hdr_preference: JString,
 ) -> JString {
     if hls_handle == 0 {
         return jni_json_err(env, "null_hls");
@@ -1022,6 +1071,9 @@ pub unsafe extern "C" fn Java_io_ngjames_ferrite_NativeBridge_nativeHlsIngestJso
         let Some(body) = jni_get_string(env, manifest_text) else {
             return jni_json_err(env, "invalid_manifest_text");
         };
+        let hdr_pref = jni_get_string(env, hdr_preference)
+            .map(|s| HdrPreference::from_code(&s))
+            .unwrap_or(HdrPreference::Auto);
 
         match parse_hls_manifest(&base_url, &body) {
             HlsManifest::Master(variants) => {
@@ -1030,11 +1082,13 @@ pub unsafe extern "C" fn Java_io_ngjames_ferrite_NativeBridge_nativeHlsIngestJso
                 } else {
                     0
                 };
-                if let Some(best) = select_best_variant(&variants, cap) {
+                if let Some(best) = select_best_variant_with_hdr(&variants, cap, hdr_pref) {
                     let mut out = String::from("{\"kind\":\"variant\",\"uri\":");
                     push_json_str(&mut out, &best.uri);
                     out.push_str(",\"bandwidth\":");
                     out.push_str(&best.bandwidth.to_string());
+                    out.push_str(",\"videoRange\":");
+                    push_json_str(&mut out, best.effective_video_range());
                     out.push('}');
                     jni_new_string(env, &out)
                 } else {
@@ -1135,10 +1189,14 @@ pub unsafe extern "C" fn Java_io_ngjames_ferrite_NativeBridge_nativeSessionStart
 
         let stop_flag = Arc::new(AtomicBool::new(false));
         let stats = Arc::new(Mutex::new(JniStatsSnapshot::default()));
+        let tracks = Arc::new(Mutex::new((0usize, Vec::<AudioTrackInfo>::new())));
+        let pending_track_select = Arc::new(Mutex::new(None::<usize>));
         let queue = Arc::new(Mutex::new(VecDeque::with_capacity(256)));
 
         let w_stop = Arc::clone(&stop_flag);
         let w_stats = Arc::clone(&stats);
+        let w_tracks = Arc::clone(&tracks);
+        let w_select = Arc::clone(&pending_track_select);
         let w_queue = Arc::clone(&queue);
 
         let worker = thread::Builder::new()
@@ -1147,12 +1205,23 @@ pub unsafe extern "C" fn Java_io_ngjames_ferrite_NativeBridge_nativeSessionStart
                 let mut session = TsMediaSession::new(&url_str, target_buffer_ms);
                 let mut recv_buf = [0u8; 65_536];
                 while !w_stop.load(Ordering::Relaxed) {
+                    if let Ok(mut pending) = w_select.lock() {
+                        if let Some(idx) = pending.take() {
+                            let _ = session.select_audio_track(idx);
+                        }
+                    }
                     match sock.recv(&mut recv_buf) {
                         Ok(n) if n > 0 => {
                             let events = session.push_udp_datagram(&recv_buf[..n]);
                             serialize_pipeline_events(&events, &w_queue);
                             if let Ok(mut st) = w_stats.lock() {
                                 *st = snap_stats(&session);
+                            }
+                            if let Ok(mut tr) = w_tracks.lock() {
+                                tr.0 = session.selected_audio_track();
+                                if tr.1.len() != session.audio_tracks().len() {
+                                    tr.1 = session.audio_tracks().to_vec();
+                                }
                             }
                         }
                         Ok(_) => {}
@@ -1174,6 +1243,8 @@ pub unsafe extern "C" fn Java_io_ngjames_ferrite_NativeBridge_nativeSessionStart
             backend: JniSessionBackend::Udp {
                 stop_flag,
                 stats,
+                tracks,
+                pending_track_select,
                 rate_ctrl: Mutex::new(LiveRateController::new(target_buffer_ms)),
                 worker: Mutex::new(Some(worker)),
             },
@@ -1357,6 +1428,65 @@ pub unsafe extern "C" fn Java_io_ngjames_ferrite_NativeBridge_nativeSessionStats
         jni_new_string(env, &out)
     }))
     .unwrap_or_else(|_| jni_json_err(env, "panic_in_session_stats"))
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn Java_io_ngjames_ferrite_NativeBridge_nativeSessionGetAudioTracksJson(
+    env: JNIEnv,
+    _class: JClass,
+    session_handle: JLong,
+) -> JString {
+    if session_handle == 0 {
+        return jni_new_string(env, "{\"selectedIndex\":0,\"tracks\":[]}");
+    }
+    catch_unwind(AssertUnwindSafe(|| {
+        let boxed = &*(session_handle as *const JniMediaSessionBox);
+        let json = match &boxed.backend {
+            JniSessionBackend::Push { session } => session
+                .lock()
+                .map(|s| serialize_audio_tracks_json(s.selected_audio_track(), s.audio_tracks()))
+                .unwrap_or_else(|_| "{\"selectedIndex\":0,\"tracks\":[]}".to_string()),
+            JniSessionBackend::Udp { tracks, .. } => tracks
+                .lock()
+                .map(|g| serialize_audio_tracks_json(g.0, &g.1))
+                .unwrap_or_else(|_| "{\"selectedIndex\":0,\"tracks\":[]}".to_string()),
+        };
+        jni_new_string(env, &json)
+    }))
+    .unwrap_or_else(|_| jni_new_string(env, "{\"selectedIndex\":0,\"tracks\":[]}"))
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn Java_io_ngjames_ferrite_NativeBridge_nativeSessionSelectAudioTrack(
+    _env: JNIEnv,
+    _class: JClass,
+    session_handle: JLong,
+    track_index: JInt,
+) -> JInt {
+    if session_handle == 0 || track_index < 0 {
+        return -1;
+    }
+    catch_unwind(AssertUnwindSafe(|| {
+        let boxed = &*(session_handle as *const JniMediaSessionBox);
+        let idx = track_index as usize;
+        match &boxed.backend {
+            JniSessionBackend::Push { session } => session
+                .lock()
+                .map(|mut s| if s.select_audio_track(idx) { 0 } else { -1 })
+                .unwrap_or(-2),
+            JniSessionBackend::Udp {
+                pending_track_select,
+                ..
+            } => pending_track_select
+                .lock()
+                .map(|mut g| {
+                    *g = Some(idx);
+                    0
+                })
+                .unwrap_or(-2),
+        }
+    }))
+    .unwrap_or(-2)
 }
 
 #[no_mangle]

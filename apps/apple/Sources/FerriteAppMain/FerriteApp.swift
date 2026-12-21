@@ -87,6 +87,38 @@ struct FerriteApp: App {
                     viewModel.player.showDiagnosticsHUD.toggle()
                 }
                 .keyboardShortcut("i", modifiers: [.command])
+
+                Divider()
+
+                Menu("HDR & Dynamic Range") {
+                    ForEach(HdrModePreference.allCases) { hdrPref in
+                        Button {
+                            viewModel.player.setHdrPreference(hdrPref, persistIn: viewModel.catalog)
+                        } label: {
+                            if hdrPref == viewModel.player.hdrPreference {
+                                Text("✓ \(hdrPref.rawValue)")
+                            } else {
+                                Text(hdrPref.rawValue)
+                            }
+                        }
+                    }
+                }
+
+                if !viewModel.player.availableAudioTracks.isEmpty {
+                    Menu("Audio Track") {
+                        ForEach(viewModel.player.availableAudioTracks) { track in
+                            Button {
+                                viewModel.player.selectAudioTrack(track.index)
+                            } label: {
+                                if track.index == viewModel.player.selectedAudioTrackIndex {
+                                    Text("✓ \(track.displayTitle)")
+                                } else {
+                                    Text(track.displayTitle)
+                                }
+                            }
+                        }
+                    }
+                }
             }
 
             CommandMenu("MCP Server") {

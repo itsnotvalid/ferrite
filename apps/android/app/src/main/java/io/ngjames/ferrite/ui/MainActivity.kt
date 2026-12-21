@@ -144,6 +144,7 @@ class MainActivity : AppCompatActivity() {
         if (settings != null) {
             showHud = settings.showDiagnosticsHud
             player.volumeLevel = settings.defaultVolume
+            player.hdrPreference = settings.hdrPreference
             mcpConfiguredPort = settings.mcpPort
             mcpAllowLan = if (isTelevision) true else settings.mcpAllowLan
         } else if (isTelevision) {
@@ -364,6 +365,7 @@ class MainActivity : AppCompatActivity() {
         }
         actionRow.addView(makeActionButton("+ Source") { showImportDialog() })
         actionRow.addView(makeActionButton("EPG") { showEpgScheduleDialog() })
+        actionRow.addView(makeActionButton("AV/HDR") { showAudioAndHdrDialog() })
         actionRow.addView(makeActionButton("HUD") {
             showHud = !showHud
             renderHud(player.telemetry, null)
@@ -514,7 +516,11 @@ class MainActivity : AppCompatActivity() {
         hudTextView.visibility = View.VISIBLE
         val res = if (t.width > 0 && t.height > 0) {
             val scan = if (t.isInterlaced) "i" else "p"
-            val hdr = if (t.bitDepth > 8) " ${t.bitDepth}b-HDR" else ""
+            val hdr = when {
+                t.hdrBadge.isNotEmpty() && t.hdrBadge != "SDR" -> " · ${t.hdrBadge}"
+                t.bitDepth > 8 -> " ${t.bitDepth}b-HDR"
+                else -> ""
+            }
             "${t.width}x${t.height}$scan$hdr"
         } else "—"
         val zap = t.startupMs?.let { " · Zap ${it}ms" } ?: ""
@@ -698,6 +704,82 @@ class MainActivity : AppCompatActivity() {
             .show()
     }
 
+    // MARK: - HDR Format Preference & Multi-Track PMT Audio Selector
+
+    private fun showAudioAndHdrDialog() {
+        val t = player.telemetry
+        val curHdrPref = player.hdrPreference
+        val activeHdr = t.hdrBadge.ifEmpty { "SDR" }
+        val options = arrayOf(
+            "HDR Preference: $curHdrPref (Active: $activeHdr)",
+            "Switch Audio Track (${t.audioSummary})"
+        )
+        AlertDialog.Builder(this)
+            .setTitle("Audio & HDR Options")
+            .setItems(options) { _, which ->
+                when (which) {
+                    0 -> showHdrModePicker()
+                    1 -> showAudioTrackPicker()
+                }
+            }
+            .setNegativeButton("Close", null)
+            .show()
+    }
+
+    private fun showHdrModePicker() {
+        val modes = listOf(
+            "auto" to "Auto HDR (Dolby Vision / HDR10+ / HDR10 / HLG)",
+            "dolby_vision" to "Prefer Dolby Vision",
+            "hdr10" to "Prefer HDR10 / HDR10+ (PQ)",
+            "hlg" to "Prefer Broadcast HLG",
+            "sdr" to "Force SDR"
+        )
+        val labels = modes.map { (code, label) ->
+            if (player.hdrPreference.equals(code, ignoreCase = true)) "✓ $label" else label
+        }.toTypedArray()
+
+        AlertDialog.Builder(this)
+            .setTitle("HDR Output & HLS Variant Preference")
+            .setItems(labels) { _, idx ->
+                val chosenCode = modes[idx].first
+                player.hdrPreference = chosenCode
+                runCatching { catalog.updateSettings("{\"hdrPreference\":\"$chosenCode\"}") }
+                player.currentChannel?.let { ch ->
+                    player.playChannel(ch, catalog.getStreams(ch.id), routeIndex = player.activeRouteIdx)
+                }
+                Toast.makeText(this, "HDR Mode: ${modes[idx].second}", Toast.LENGTH_SHORT).show()
+            }
+            .setNegativeButton("Cancel", null)
+            .show()
+    }
+
+    private fun showAudioTrackPicker() {
+        val root = runCatching { JSONObject(player.getAudioTracksJson()) }.getOrNull()
+        val tracksArr = root?.optJSONArray("tracks")
+        if (tracksArr == null || tracksArr.length() == 0) {
+            Toast.makeText(this, "No alternate MPEG-TS audio tracks available on this stream", Toast.LENGTH_SHORT).show()
+            return
+        }
+        val labels = Array(tracksArr.length()) { i ->
+            val tr = tracksArr.optJSONObject(i)
+            val codecName = tr?.optString("codecName", "Audio") ?: "Audio"
+            val lang = tr?.optString("language", "")?.ifBlank { "UND" }?.uppercase(Locale.US) ?: "UND"
+            val pid = tr?.optInt("pid", 0) ?: 0
+            val sel = if (tr?.optBoolean("selected", false) == true) "✓ " else ""
+            "${sel}Track ${i + 1}: $lang · $codecName (PID $pid)"
+        }
+
+        AlertDialog.Builder(this)
+            .setTitle("Select Broadcast Audio Track")
+            .setItems(labels) { _, idx ->
+                if (player.selectAudioTrack(idx)) {
+                    Toast.makeText(this, "Switched to ${labels[idx].removePrefix("✓ ")}", Toast.LENGTH_SHORT).show()
+                }
+            }
+            .setNegativeButton("Cancel", null)
+            .show()
+    }
+
     // MARK: - Embedded Model Context Protocol (MCP) Server Menu & Command Loop
 
     private fun showMcpServerDialog() {
@@ -804,6 +886,7 @@ class MainActivity : AppCompatActivity() {
                     HybridAndroidPlayer.EngineMode.AUTO_HYBRID -> "auto"
                 }
             )
+            put("hdrPreference", player.hdrPreference)
             put("activeEngine", t.engineName)
             put("multiViewEnabled", false)
             put("focusedSlot", 0)
@@ -818,6 +901,13 @@ class MainActivity : AppCompatActivity() {
             if (t.width > 0 && t.height > 0) {
                 put("resolution", "${t.width}x${t.height}")
             }
+            if (t.hdrBadge.isNotEmpty()) {
+                put("hdrFormat", t.hdrBadge)
+            }
+            if (t.audioSummary != "—") {
+                put("audioCodec", t.audioSummary)
+            }
+            put("audioTrackIndex", player.selectedAudioTrackIndex)
         }
         catalog.updateMcpStatus(status.toString())
     }
@@ -865,6 +955,19 @@ class MainActivity : AppCompatActivity() {
                             "native_fallback", "exoplayer" -> HybridAndroidPlayer.EngineMode.FORCE_EXOPLAYER
                             else -> HybridAndroidPlayer.EngineMode.AUTO_HYBRID
                         }
+                    }
+                    if (obj.has("hdrPreference") && !obj.isNull("hdrPreference")) {
+                        val hdrPref = obj.optString("hdrPreference", "auto").lowercase(Locale.US)
+                        if (hdrPref.isNotEmpty() && hdrPref != player.hdrPreference) {
+                            player.hdrPreference = hdrPref
+                            runCatching { catalog.updateSettings("{\"hdrPreference\":\"$hdrPref\"}") }
+                            player.currentChannel?.let { ch ->
+                                player.playChannel(ch, catalog.getStreams(ch.id), routeIndex = player.activeRouteIdx)
+                            }
+                        }
+                    }
+                    if (obj.has("audioTrackIndex") && !obj.isNull("audioTrackIndex")) {
+                        player.selectAudioTrack(obj.optInt("audioTrackIndex", 0).coerceAtLeast(0))
                     }
                     if (obj.has("routeIndex") && !obj.isNull("routeIndex")) {
                         val rIdx = obj.optInt("routeIndex", 0)
@@ -938,6 +1041,9 @@ class MainActivity : AppCompatActivity() {
                     val st = obj.optJSONObject("settings")
                     if (st != null) {
                         player.volumeLevel = st.optDouble("defaultVolume", player.volumeLevel.toDouble()).toFloat()
+                        if (st.has("hdrPreference") && !st.isNull("hdrPreference")) {
+                            player.hdrPreference = st.optString("hdrPreference", player.hdrPreference)
+                        }
                         showHud = st.optBoolean("showDiagnosticsHud", showHud)
                         renderHud(player.telemetry, null)
                     }

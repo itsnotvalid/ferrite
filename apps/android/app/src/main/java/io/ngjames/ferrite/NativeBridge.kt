@@ -18,12 +18,31 @@ object NativeBridge {
 
     const val VIDEO_CODEC_H264 = 1
     const val VIDEO_CODEC_HEVC = 2
+    const val VIDEO_CODEC_AV1 = 3
+
+    const val HDR_FORMAT_SDR = 0
+    const val HDR_FORMAT_HLG = 1
+    const val HDR_FORMAT_HDR10 = 2
+    const val HDR_FORMAT_HDR10_PLUS = 3
+    const val HDR_FORMAT_DOLBY_VISION = 4
+    const val HDR_FORMAT_HDR_VIVID = 5
+    const val HDR_FORMAT_SL_HDR = 6
 
     const val AUDIO_CODEC_AAC_LC = 1
     const val AUDIO_CODEC_MP2 = 2
     const val AUDIO_CODEC_MP3 = 3
     const val AUDIO_CODEC_AC3 = 4
     const val AUDIO_CODEC_EAC3 = 5
+    const val AUDIO_CODEC_EAC3_ATMOS = 6
+    const val AUDIO_CODEC_HE_AAC_V1 = 7
+    const val AUDIO_CODEC_HE_AAC_V2 = 8
+    const val AUDIO_CODEC_AC4 = 9
+    const val AUDIO_CODEC_DTS = 10
+    const val AUDIO_CODEC_DTS_HD = 11
+    const val AUDIO_CODEC_FLAC = 12
+    const val AUDIO_CODEC_OPUS = 13
+    const val AUDIO_CODEC_LPCM = 14
+    const val AUDIO_CODEC_TRUEHD = 15
 
     const val EVENT_VIDEO_FORMAT = 1
     const val EVENT_VIDEO_SAMPLE = 2
@@ -110,6 +129,13 @@ object NativeBridge {
         manifestText: String,
         maxBandwidthBps: Long
     ): String
+    @JvmStatic external fun nativeHlsIngestWithHdrJson(
+        hlsHandle: Long,
+        manifestUrl: String,
+        manifestText: String,
+        maxBandwidthBps: Long,
+        hdrPreference: String?
+    ): String
     @JvmStatic external fun nativeHlsDestroy(hlsHandle: Long)
 
     @JvmStatic external fun nativeSessionCreate(url: String, targetBufferMs: Double): Long
@@ -124,6 +150,8 @@ object NativeBridge {
         dtSecs: Double
     ): Float
     @JvmStatic external fun nativeSessionStatsJson(sessionHandle: Long): String
+    @JvmStatic external fun nativeSessionGetAudioTracksJson(sessionHandle: Long): String
+    @JvmStatic external fun nativeSessionSelectAudioTrack(sessionHandle: Long, trackIndex: Int): Int
     @JvmStatic external fun nativeSessionDestroy(sessionHandle: Long)
 
     @JvmStatic external fun nativeStoreGetSettingsJson(storeHandle: Long): String

@@ -17,6 +17,8 @@ pub struct AppSettings {
     pub mcp_port: u16,
     pub mcp_allow_lan: bool,
     pub engine_preference: String,
+    pub hdr_preference: String,
+    pub preferred_audio_language: Option<String>,
     pub default_volume: f32,
     pub live_snapshots_enabled: bool,
     pub show_diagnostics_hud: bool,
@@ -31,6 +33,8 @@ impl Default for AppSettings {
             mcp_port: 9876,
             mcp_allow_lan: false,
             engine_preference: "auto".to_string(),
+            hdr_preference: "auto".to_string(),
+            preferred_audio_language: None,
             default_volume: 1.0,
             live_snapshots_enabled: false,
             show_diagnostics_hud: true,
@@ -50,6 +54,10 @@ impl AppSettings {
         out.push_str(if self.mcp_allow_lan { "true" } else { "false" });
         out.push_str(",\"enginePreference\":");
         push_json_str(out, &self.engine_preference);
+        out.push_str(",\"hdrPreference\":");
+        push_json_str(out, &self.hdr_preference);
+        out.push_str(",\"preferredAudioLanguage\":");
+        push_json_opt_str(out, self.preferred_audio_language.as_deref());
         out.push_str(",\"defaultVolume\":");
         out.push_str(&format!("{:.3}", self.default_volume.clamp(0.0, 1.0)));
         out.push_str(",\"liveSnapshotsEnabled\":");
@@ -1350,6 +1358,11 @@ impl CatalogStore {
                 }
                 "mcp_allow_lan" => out.mcp_allow_lan = matches!(v.as_str(), "1" | "true" | "TRUE"),
                 "engine_preference" => out.engine_preference = v,
+                "hdr_preference" => out.hdr_preference = v,
+                "preferred_audio_language" => {
+                    out.preferred_audio_language =
+                        if v.trim().is_empty() { None } else { Some(v) };
+                }
                 "default_volume" => {
                     if let Ok(vol) = v.parse::<f32>() {
                         out.default_volume = vol.clamp(0.0, 1.0);
@@ -1417,6 +1430,22 @@ impl CatalogStore {
                         };
                         self.set_setting("engine_preference", norm)?;
                     }
+                }
+                "hdrPreference" | "hdr_preference" => {
+                    if let Some(s) = val.as_str() {
+                        let norm = match s.trim().to_ascii_lowercase().as_str() {
+                            "dolby_vision" | "dv" | "dovi" => "dolby_vision",
+                            "hdr10" | "hdr10+" | "pq" => "hdr10",
+                            "hlg" => "hlg",
+                            "sdr" | "force_sdr" => "sdr",
+                            _ => "auto",
+                        };
+                        self.set_setting("hdr_preference", norm)?;
+                    }
+                }
+                "preferredAudioLanguage" | "preferred_audio_language" => {
+                    let s = val.as_str().unwrap_or("").trim().to_ascii_lowercase();
+                    self.set_setting("preferred_audio_language", &s)?;
                 }
                 "defaultVolume" | "default_volume" => {
                     if let Some(f) = val.as_f64() {

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: LicenseRef-MITNC-1.0
 // Copyright (c) 2026 James Ng
 
+import CoreGraphics
 import CoreMedia
 import CoreVideo
 import Foundation
@@ -112,9 +113,22 @@ public final class MetalDeinterlaceEngine {
         device != nil && computePipeline != nil && textureCache != nil
     }
 
-    public func configure(formatDescription: CMVideoFormatDescription) -> Bool {
+    public func configure(formatDescription: CMVideoFormatDescription, isHdr: Bool = false, isHlg: Bool = false) -> Bool {
         renderLock.lock()
         defer { renderLock.unlock() }
+
+        #if os(macOS) || os(iOS)
+        metalLayer.wantsExtendedDynamicRangeContent = isHdr
+        #endif
+        if isHdr {
+            metalLayer.pixelFormat = .rgba16Float
+            if let cs = CGColorSpace(name: isHlg ? CGColorSpace.itur_2100_HLG : CGColorSpace.itur_2100_PQ) {
+                metalLayer.colorspace = cs
+            }
+        } else {
+            metalLayer.pixelFormat = .bgra8Unorm
+            metalLayer.colorspace = CGColorSpace(name: CGColorSpace.itur_709)
+        }
 
         if let existing = decompressionSession,
            VTDecompressionSessionCanAcceptFormatDescription(existing, formatDescription: formatDescription)

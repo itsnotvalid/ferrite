@@ -5,12 +5,26 @@ use crate::audio::AudioCodec;
 use crate::probe::detect_mpeg_ts_sync;
 use crate::video::VideoCodec;
 
+/// Discovered MPEG-TS PMT elementary audio stream entry for multi-language / multi-format selection.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AudioTrackInfo {
+    pub index: usize,
+    pub pid: u16,
+    pub codec: AudioCodec,
+    /// Optional 3-letter ISO 639-2 language code from descriptor `0x0A` (e.g. `"eng"`, `"yue"`, `"jpn"`).
+    pub language: Option<String>,
+    /// True when PMT descriptors explicitly signal Dolby Atmos / JOC object audio.
+    pub is_atmos: bool,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DemuxPacket {
     VideoPes {
         codec: VideoCodec,
         pts_90k: i64,
         dts_90k: Option<i64>,
+        is_dolby_vision: bool,
+        dv_profile: Option<u8>,
         payload: Vec<u8>,
     },
     AudioPes {
@@ -86,13 +100,23 @@ impl PesAssembler {
     }
 }
 
+#[derive(Debug, Clone, Copy)]
+struct SelectedVideoStream {
+    pid: u16,
+    codec: VideoCodec,
+    is_dolby_vision: bool,
+    dv_profile: Option<u8>,
+}
+
 pub struct MpegTsDemuxer {
     residual: Vec<u8>,
     locked_stride: Option<usize>,
     header_stripped: bool,
     pmt_pid: Option<u16>,
-    video_pid: Option<(u16, VideoCodec)>,
+    video_pid: Option<SelectedVideoStream>,
     audio_pid: Option<(u16, AudioCodec)>,
+    audio_tracks: Vec<AudioTrackInfo>,
+    selected_audio_track_idx: usize,
     reported_unsupported_video: bool,
 
     pat_sec_buf: Vec<u8>,
@@ -115,6 +139,8 @@ impl MpegTsDemuxer {
             pmt_pid: None,
             video_pid: None,
             audio_pid: None,
+            audio_tracks: Vec::new(),
+            selected_audio_track_idx: 0,
             reported_unsupported_video: false,
             pat_sec_buf: Vec::with_capacity(512),
             pmt_sec_buf: Vec::with_capacity(1024),
@@ -123,6 +149,33 @@ impl MpegTsDemuxer {
             pts_unwrapper: PtsUnwrapper::default(),
             stats: TsDemuxStats::default(),
         }
+    }
+
+    pub fn audio_tracks(&self) -> &[AudioTrackInfo] {
+        &self.audio_tracks
+    }
+
+    pub fn selected_audio_track(&self) -> usize {
+        self.selected_audio_track_idx
+    }
+
+    /// Switches active MPEG-TS audio demuxing to `index` in `audio_tracks()`.
+    pub fn select_audio_track(&mut self, index: usize) -> bool {
+        let Some(track) = self.audio_tracks.get(index) else {
+            return false;
+        };
+        let target_codec = if track.is_atmos && track.codec == AudioCodec::Eac3 {
+            AudioCodec::Eac3Atmos
+        } else {
+            track.codec
+        };
+        self.selected_audio_track_idx = index;
+        if self.audio_pid.map(|(p, _)| p) != Some(track.pid) {
+            self.audio_pes.reset();
+        }
+        self.audio_pid = Some((track.pid, target_codec));
+        self.stats.audio_pid = Some(track.pid);
+        true
     }
 
     /// Resets continuity and timestamp state across HLS `#EXT-X-DISCONTINUITY` or disguised segment headers.
@@ -146,8 +199,10 @@ impl MpegTsDemuxer {
 
         if self.locked_stride.is_none() || !self.header_stripped {
             if self.residual.len() < 188 * 3 + 1 {
-                // If only 1-2 packets exist (e.g. tiny unit test or tail chunk), accept immediate 0x47 at 0 + 188
-                if self.residual.len() >= 188 && self.residual[0] == 0x47 && (self.residual.len() == 188 || self.residual.get(188) == Some(&0x47)) {
+                if self.residual.len() >= 188
+                    && self.residual[0] == 0x47
+                    && (self.residual.len() == 188 || self.residual.get(188) == Some(&0x47))
+                {
                     self.locked_stride = Some(188);
                     self.header_stripped = true;
                 } else {
@@ -160,7 +215,6 @@ impl MpegTsDemuxer {
                     self.residual.drain(..sync_offset);
                 }
             } else {
-                // Discard unaligned leading garbage while retaining last 2 KB window
                 if self.residual.len() > 4096 {
                     let drop_len = self.residual.len() - 2048;
                     self.residual.drain(..drop_len);
@@ -173,10 +227,7 @@ impl MpegTsDemuxer {
         let mut cursor = 0usize;
 
         while cursor + stride <= self.residual.len() {
-            // In 192-byte M2TS, detect_mpeg_ts_sync locks directly onto the 0x47 byte itself,
-            // so `cursor` always points to `0x47` and the next `0x47` is `cursor + stride`.
             if self.residual[cursor] != 0x47 {
-                // Lost sync: scan forward to re-lock
                 if let Some((new_stride, rel_off)) = detect_mpeg_ts_sync(&self.residual[cursor..]) {
                     self.locked_stride = Some(new_stride);
                     cursor += rel_off;
@@ -203,12 +254,12 @@ impl MpegTsDemuxer {
     /// Flushes any in-flight PES buffers at end-of-stream or segment boundary.
     pub fn flush(&mut self) -> Vec<DemuxPacket> {
         let mut out = Vec::new();
-        if let Some((_, codec)) = self.video_pid {
+        if let Some(vs) = self.video_pid {
             if self.video_pes.active && !self.video_pes.buf.is_empty() {
                 let raw = std::mem::take(&mut self.video_pes.buf);
                 self.video_pes.active = false;
                 self.video_pes.expected_total_len = None;
-                if let Some(pkt) = Self::decode_video_pes(&raw, codec, &mut self.pts_unwrapper) {
+                if let Some(pkt) = Self::decode_video_pes(&raw, vs, &mut self.pts_unwrapper) {
                     out.push(pkt);
                 }
             }
@@ -238,7 +289,6 @@ impl MpegTsDemuxer {
         let pusi = (pkt[1] & 0x40) != 0;
         let pid = (((pkt[1] & 0x1F) as u16) << 8) | (pkt[2] as u16);
         if pid == 0x1FFF {
-            // Null padding packet
             return;
         }
 
@@ -248,7 +298,7 @@ impl MpegTsDemuxer {
         let mut discontinuity_flag = false;
         let payload_offset = match afc {
             0x01 => 4usize,
-            0x02 => return, // Adaptation field only, no payload
+            0x02 => return,
             0x03 => {
                 let adapt_len = pkt[4] as usize;
                 if adapt_len > 0 && 5 <= pkt.len() {
@@ -276,22 +326,35 @@ impl MpegTsDemuxer {
 
         if Some(pid) == self.pmt_pid {
             Self::accumulate_psi_section(&mut self.pmt_sec_buf, pusi, payload);
-            if Self::try_parse_pmt(&self.pmt_sec_buf, &mut self.video_pid, &mut self.audio_pid, &mut self.reported_unsupported_video, out) {
-                self.stats.video_pid = self.video_pid.map(|(p, _)| p);
+            if Self::try_parse_pmt(
+                &self.pmt_sec_buf,
+                &mut self.video_pid,
+                &mut self.audio_pid,
+                &mut self.audio_tracks,
+                &mut self.selected_audio_track_idx,
+                &mut self.reported_unsupported_video,
+                out,
+            ) {
+                self.stats.video_pid = self.video_pid.map(|v| v.pid);
                 self.stats.audio_pid = self.audio_pid.map(|(p, _)| p);
                 self.pmt_sec_buf.clear();
             }
             return;
         }
 
-        if let Some((v_pid, v_codec)) = self.video_pid {
-            if pid == v_pid {
-                Self::check_cc(&mut self.video_pes.last_cc, cc, discontinuity_flag, &mut self.stats.cc_discontinuities);
+        if let Some(vs) = self.video_pid {
+            if pid == vs.pid {
+                Self::check_cc(
+                    &mut self.video_pes.last_cc,
+                    cc,
+                    discontinuity_flag,
+                    &mut self.stats.cc_discontinuities,
+                );
                 Self::push_pes_payload(
                     &mut self.video_pes,
                     pusi,
                     payload,
-                    |completed| Self::decode_video_pes(completed, v_codec, &mut self.pts_unwrapper),
+                    |completed| Self::decode_video_pes(completed, vs, &mut self.pts_unwrapper),
                     out,
                 );
                 return;
@@ -300,7 +363,12 @@ impl MpegTsDemuxer {
 
         if let Some((a_pid, a_codec)) = self.audio_pid {
             if pid == a_pid {
-                Self::check_cc(&mut self.audio_pes.last_cc, cc, discontinuity_flag, &mut self.stats.cc_discontinuities);
+                Self::check_cc(
+                    &mut self.audio_pes.last_cc,
+                    cc,
+                    discontinuity_flag,
+                    &mut self.stats.cc_discontinuities,
+                );
                 Self::push_pes_payload(
                     &mut self.audio_pes,
                     pusi,
@@ -346,7 +414,7 @@ impl MpegTsDemuxer {
         if section_len < 9 || sec.len() < total {
             return None;
         }
-        let entries_end = total - 4; // exclude CRC32
+        let entries_end = total - 4;
         let mut pos = 8usize;
         while pos + 4 <= entries_end {
             let prog_num = u16::from_be_bytes([sec[pos], sec[pos + 1]]);
@@ -359,10 +427,13 @@ impl MpegTsDemuxer {
         None
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn try_parse_pmt(
         sec: &[u8],
-        video_pid: &mut Option<(u16, VideoCodec)>,
+        video_pid: &mut Option<SelectedVideoStream>,
         audio_pid: &mut Option<(u16, AudioCodec)>,
+        audio_tracks: &mut Vec<AudioTrackInfo>,
+        selected_audio_idx: &mut usize,
         reported_unsupported: &mut bool,
         out: &mut Vec<DemuxPacket>,
     ) -> bool {
@@ -376,10 +447,14 @@ impl MpegTsDemuxer {
         }
         let prog_info_len = (((sec[10] & 0x0F) as usize) << 8) | (sec[11] as usize);
         let entries_end = total - 4;
-        let mut pos = 12 + prog_info_len;
+        let prog_desc_end = (12 + prog_info_len).min(entries_end);
+        let prog_descriptors = &sec[12..prog_desc_end];
+        let prog_is_hdmv = has_registration_descriptor(prog_descriptors, b"HDMV");
+        let prog_is_dovi = has_registration_descriptor(prog_descriptors, b"DOVI");
 
-        let mut chosen_video: Option<(u16, VideoCodec)> = None;
-        let mut chosen_audio: Option<(u16, AudioCodec)> = None;
+        let mut pos = prog_desc_end;
+        let mut chosen_video: Option<SelectedVideoStream> = None;
+        let mut discovered_audio: Vec<AudioTrackInfo> = Vec::new();
         let mut unsupported_video: Option<(u8, &'static str)> = None;
 
         while pos + 5 <= entries_end {
@@ -389,14 +464,48 @@ impl MpegTsDemuxer {
             let desc_end = (pos + 5 + es_info_len).min(entries_end);
             let descriptors = &sec[pos + 5..desc_end];
 
+            let (es_dovi, dv_profile) = detect_dolby_vision_descriptor(descriptors);
+            let is_dv = prog_is_dovi || es_dovi;
+
             match stream_type {
                 0x1B if chosen_video.is_none() => {
-                    chosen_video = Some((es_pid, VideoCodec::H264));
+                    chosen_video = Some(SelectedVideoStream {
+                        pid: es_pid,
+                        codec: VideoCodec::H264,
+                        is_dolby_vision: is_dv,
+                        dv_profile,
+                    });
                 }
                 0x24 if chosen_video.is_none() => {
-                    chosen_video = Some((es_pid, VideoCodec::Hevc));
+                    chosen_video = Some(SelectedVideoStream {
+                        pid: es_pid,
+                        codec: VideoCodec::Hevc,
+                        is_dolby_vision: is_dv,
+                        dv_profile,
+                    });
                 }
-                0x02 | 0x80 if chosen_video.is_none() => {
+                0x32 if chosen_video.is_none() => {
+                    chosen_video = Some(SelectedVideoStream {
+                        pid: es_pid,
+                        codec: VideoCodec::Av1,
+                        is_dolby_vision: is_dv,
+                        dv_profile,
+                    });
+                }
+                0x80 => {
+                    if prog_is_hdmv || has_registration_descriptor(descriptors, b"HDMV") {
+                        push_audio_track(
+                            &mut discovered_audio,
+                            es_pid,
+                            AudioCodec::Lpcm,
+                            descriptors,
+                            false,
+                        );
+                    } else if chosen_video.is_none() {
+                        unsupported_video = Some((stream_type, "MPEG-2 Video"));
+                    }
+                }
+                0x02 if chosen_video.is_none() => {
                     unsupported_video = Some((stream_type, "MPEG-2 Video"));
                 }
                 0x42 | 0xD2 | 0xD4 if chosen_video.is_none() => {
@@ -405,24 +514,122 @@ impl MpegTsDemuxer {
                 0xEA if chosen_video.is_none() => {
                     unsupported_video = Some((stream_type, "VC-1 Video"));
                 }
-                0x0F if chosen_audio.is_none() => {
-                    chosen_audio = Some((es_pid, AudioCodec::AacLc));
+                0x0F => {
+                    push_audio_track(
+                        &mut discovered_audio,
+                        es_pid,
+                        AudioCodec::AacLc,
+                        descriptors,
+                        false,
+                    );
                 }
-                0x03 if chosen_audio.is_none() => {
-                    chosen_audio = Some((es_pid, AudioCodec::Mp2));
+                0x11 => {
+                    // ISO/IEC 14496-3 LOAS / LATM (standard DVB-T2/S2 HE-AAC v1 / v2 broadcast transport)
+                    push_audio_track(
+                        &mut discovered_audio,
+                        es_pid,
+                        AudioCodec::AacLatm,
+                        descriptors,
+                        false,
+                    );
                 }
-                0x04 if chosen_audio.is_none() => {
-                    chosen_audio = Some((es_pid, AudioCodec::Mp3));
+                0x03 => {
+                    push_audio_track(
+                        &mut discovered_audio,
+                        es_pid,
+                        AudioCodec::Mp2,
+                        descriptors,
+                        false,
+                    );
                 }
-                0x81 if chosen_audio.is_none() => {
-                    chosen_audio = Some((es_pid, AudioCodec::Ac3));
+                0x04 => {
+                    push_audio_track(
+                        &mut discovered_audio,
+                        es_pid,
+                        AudioCodec::Mp3,
+                        descriptors,
+                        false,
+                    );
                 }
-                0x87 if chosen_audio.is_none() => {
-                    chosen_audio = Some((es_pid, AudioCodec::Eac3));
+                0x81 => {
+                    push_audio_track(
+                        &mut discovered_audio,
+                        es_pid,
+                        AudioCodec::Ac3,
+                        descriptors,
+                        false,
+                    );
                 }
-                0x06 if chosen_audio.is_none() => {
-                    if let Some(ac) = detect_dvb_private_audio_descriptor(descriptors) {
-                        chosen_audio = Some((es_pid, ac));
+                0x82 => {
+                    push_audio_track(
+                        &mut discovered_audio,
+                        es_pid,
+                        AudioCodec::Dts,
+                        descriptors,
+                        false,
+                    );
+                }
+                0x83 => {
+                    push_audio_track(
+                        &mut discovered_audio,
+                        es_pid,
+                        AudioCodec::TrueHd,
+                        descriptors,
+                        false,
+                    );
+                }
+                0x84 | 0x87 => {
+                    let (_, atmos) = detect_dvb_private_audio_descriptor(descriptors)
+                        .unwrap_or((AudioCodec::Eac3, false));
+                    let codec = if atmos {
+                        AudioCodec::Eac3Atmos
+                    } else {
+                        AudioCodec::Eac3
+                    };
+                    push_audio_track(&mut discovered_audio, es_pid, codec, descriptors, atmos);
+                }
+                0x85 | 0x86 => {
+                    push_audio_track(
+                        &mut discovered_audio,
+                        es_pid,
+                        AudioCodec::DtsHd,
+                        descriptors,
+                        false,
+                    );
+                }
+                0x95 => {
+                    // ATSC 3.0 / SCTE Dolby AC-4
+                    push_audio_track(
+                        &mut discovered_audio,
+                        es_pid,
+                        AudioCodec::Ac4,
+                        descriptors,
+                        false,
+                    );
+                }
+                0x06 => {
+                    if chosen_video.is_none()
+                        && has_registration_descriptor(descriptors, b"AV01")
+                    {
+                        chosen_video = Some(SelectedVideoStream {
+                            pid: es_pid,
+                            codec: VideoCodec::Av1,
+                            is_dolby_vision: is_dv,
+                            dv_profile,
+                        });
+                    } else if chosen_video.is_none()
+                        && (es_dovi || has_registration_descriptor(descriptors, b"HEVC"))
+                    {
+                        chosen_video = Some(SelectedVideoStream {
+                            pid: es_pid,
+                            codec: VideoCodec::Hevc,
+                            is_dolby_vision: is_dv,
+                            dv_profile,
+                        });
+                    } else if let Some((ac, atmos)) =
+                        detect_dvb_private_audio_descriptor(descriptors)
+                    {
+                        push_audio_track(&mut discovered_audio, es_pid, ac, descriptors, atmos);
                     }
                 }
                 _ => {}
@@ -443,8 +650,18 @@ impl MpegTsDemuxer {
             }
         }
 
-        if let Some(a) = chosen_audio {
-            *audio_pid = Some(a);
+        if !discovered_audio.is_empty() {
+            if *selected_audio_idx >= discovered_audio.len() {
+                *selected_audio_idx = 0;
+            }
+            let active = &discovered_audio[*selected_audio_idx];
+            let codec = if active.is_atmos && active.codec == AudioCodec::Eac3 {
+                AudioCodec::Eac3Atmos
+            } else {
+                active.codec
+            };
+            *audio_pid = Some((active.pid, codec));
+            *audio_tracks = discovered_audio;
         }
 
         true
@@ -481,14 +698,16 @@ impl MpegTsDemuxer {
         } else if asm.active {
             if asm.buf.len() + payload.len() <= Self::MAX_PES_BYTES {
                 asm.buf.extend_from_slice(payload);
-                if asm.expected_total_len.is_none() && asm.buf.len() >= 6 && asm.buf[0..3] == [0, 0, 1] {
+                if asm.expected_total_len.is_none()
+                    && asm.buf.len() >= 6
+                    && asm.buf[0..3] == [0, 0, 1]
+                {
                     let pes_len = u16::from_be_bytes([asm.buf[4], asm.buf[5]]) as usize;
                     if pes_len > 0 {
                         asm.expected_total_len = Some(6 + pes_len);
                     }
                 }
             } else {
-                // Malformed unbounded PES overflow guard
                 asm.reset();
                 return;
             }
@@ -508,7 +727,7 @@ impl MpegTsDemuxer {
 
     fn decode_video_pes(
         pes: &[u8],
-        codec: VideoCodec,
+        vs: SelectedVideoStream,
         unwrapper: &mut PtsUnwrapper,
     ) -> Option<DemuxPacket> {
         let (pts_raw, dts_raw, es) = parse_pes_header(pes)?;
@@ -518,9 +737,11 @@ impl MpegTsDemuxer {
         let pts_90k = unwrapper.unwrap(pts_raw?);
         let dts_90k = dts_raw.map(|d| unwrapper.unwrap(d));
         Some(DemuxPacket::VideoPes {
-            codec,
+            codec: vs.codec,
             pts_90k,
             dts_90k,
+            is_dolby_vision: vs.is_dolby_vision,
+            dv_profile: vs.dv_profile,
             payload: es.to_vec(),
         })
     }
@@ -549,20 +770,155 @@ impl Default for MpegTsDemuxer {
     }
 }
 
-fn detect_dvb_private_audio_descriptor(descriptors: &[u8]) -> Option<AudioCodec> {
+fn push_audio_track(
+    tracks: &mut Vec<AudioTrackInfo>,
+    pid: u16,
+    codec: AudioCodec,
+    descriptors: &[u8],
+    is_atmos: bool,
+) {
+    let index = tracks.len();
+    let language = extract_iso639_language(descriptors);
+    tracks.push(AudioTrackInfo {
+        index,
+        pid,
+        codec,
+        language,
+        is_atmos,
+    });
+}
+
+fn has_registration_descriptor(descriptors: &[u8], fourcc: &[u8; 4]) -> bool {
     let mut i = 0usize;
     while i + 2 <= descriptors.len() {
         let tag = descriptors[i];
         let len = descriptors[i + 1] as usize;
-        if tag == 0x6A {
-            return Some(AudioCodec::Ac3);
+        if tag == 0x05 && len >= 4 && i + 6 <= descriptors.len() && &descriptors[i + 2..i + 6] == fourcc {
+            return true;
         }
-        if tag == 0x7A {
-            return Some(AudioCodec::Eac3);
+        i = i.saturating_add(2 + len);
+    }
+    false
+}
+
+/// Detects Dolby Vision `DOVI_video_stream_descriptor` (`tag == 0xB0`) or `"DOVI"` registration (`0x05`).
+fn detect_dolby_vision_descriptor(descriptors: &[u8]) -> (bool, Option<u8>) {
+    let mut is_dv = false;
+    let mut profile = None;
+    let mut i = 0usize;
+    while i + 2 <= descriptors.len() {
+        let tag = descriptors[i];
+        let len = descriptors[i + 1] as usize;
+        if i + 2 + len > descriptors.len() {
+            break;
+        }
+        let body = &descriptors[i + 2..i + 2 + len];
+        if tag == 0x05 && body.len() >= 4 && &body[..4] == b"DOVI" {
+            is_dv = true;
+        } else if tag == 0xB0 && body.len() >= 4 {
+            // Dolby Vision video stream descriptor:
+            // dv_version_major (8b), dv_version_minor (8b), dv_profile (7b) | dv_level (6b) | ...
+            is_dv = true;
+            profile = Some((body[2] >> 1) & 0x7F);
+        }
+        i = i.saturating_add(2 + len);
+    }
+    (is_dv, profile)
+}
+
+fn extract_iso639_language(descriptors: &[u8]) -> Option<String> {
+    let mut i = 0usize;
+    while i + 2 <= descriptors.len() {
+        let tag = descriptors[i];
+        let len = descriptors[i + 1] as usize;
+        if tag == 0x0A && len >= 3 && i + 5 <= descriptors.len() {
+            let raw = &descriptors[i + 2..i + 5];
+            if raw.iter().all(|b| b.is_ascii_alphabetic()) {
+                return Some(
+                    raw.iter()
+                        .map(|b| (*b as char).to_ascii_lowercase())
+                        .collect(),
+                );
+            }
         }
         i = i.saturating_add(2 + len);
     }
     None
+}
+
+fn detect_dvb_private_audio_descriptor(descriptors: &[u8]) -> Option<(AudioCodec, bool)> {
+    let mut found: Option<(AudioCodec, bool)> = None;
+    let mut has_opus_reg = false;
+    let mut i = 0usize;
+    while i + 2 <= descriptors.len() {
+        let tag = descriptors[i];
+        let len = descriptors[i + 1] as usize;
+        if i + 2 + len > descriptors.len() {
+            break;
+        }
+        let body = &descriptors[i + 2..i + 2 + len];
+        match tag {
+            0x6A => return Some((AudioCodec::Ac3, false)),
+            0x7A => {
+                // DVB Enhanced AC-3 descriptor; check if additional_info carries JOC / Atmos flag
+                let atmos = body.len() >= 3 && (body[0] & 0x01) != 0;
+                found = Some((
+                    if atmos {
+                        AudioCodec::Eac3Atmos
+                    } else {
+                        AudioCodec::Eac3
+                    },
+                    atmos,
+                ));
+            }
+            0x7B => return Some((AudioCodec::Dts, false)),
+            0x7C => {
+                // DVB AAC descriptor
+                let codec = if let Some(&pl) = body.first() {
+                    if (0x50..=0x5B).contains(&pl) {
+                        AudioCodec::HeAacV1
+                    } else if (0x60..=0x6B).contains(&pl) {
+                        AudioCodec::HeAacV2
+                    } else {
+                        AudioCodec::AacLatm
+                    }
+                } else {
+                    AudioCodec::AacLatm
+                };
+                return Some((codec, false));
+            }
+            0x7F if !body.is_empty() => {
+                // DVB Extension descriptor
+                match body[0] {
+                    0x15 => return Some((AudioCodec::Ac4, false)),
+                    0x0E | 0x0F => return Some((AudioCodec::DtsHd, false)),
+                    0x80 if has_opus_reg => return Some((AudioCodec::Opus, false)),
+                    _ => {}
+                }
+            }
+            0x05 if body.len() >= 4 => match &body[..4] {
+                b"AC-3" => found = Some((AudioCodec::Ac3, false)),
+                b"EAC3" | b"ec-3" => {
+                    if found.is_none() {
+                        found = Some((AudioCodec::Eac3, false));
+                    }
+                }
+                b"AC-4" | b"ac-4" => return Some((AudioCodec::Ac4, false)),
+                b"DTS1" | b"DTS2" | b"DTS3" => return Some((AudioCodec::Dts, false)),
+                b"DTSH" | b"DTSX" => return Some((AudioCodec::DtsHd, false)),
+                b"Opus" => {
+                    has_opus_reg = true;
+                    found = Some((AudioCodec::Opus, false));
+                }
+                b"FLAC" | b"fLaC" => return Some((AudioCodec::Flac, false)),
+                b"BSSD" => return Some((AudioCodec::Lpcm, false)),
+                _ => {}
+            },
+            _ => {}
+        }
+        i = i.saturating_add(2 + len);
+    }
+    found
 }
 
 fn parse_pes_header(pes: &[u8]) -> Option<(Option<u64>, Option<u64>, &[u8])> {

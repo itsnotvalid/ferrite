@@ -163,6 +163,9 @@ pub struct WinPlaybackHud {
     pub engine_label: String,
     pub video_summary: String,
     pub audio_summary: String,
+    pub hdr_format: String,
+    pub audio_codec_name: String,
+    pub audio_track_index: usize,
     pub rate: f32,
     pub buffered_ms: f64,
     pub bitrate_mbps: f64,
@@ -179,6 +182,7 @@ pub struct WinAppState {
     pub mcp_allow_lan: bool,
     pub mcp_port: u16,
     pub mcp_endpoint: String,
+    pub hdr_preference: String,
 
     pub playlists: Vec<PlaylistSummary>,
     pub selected_playlist_id: Option<i64>,
@@ -208,6 +212,8 @@ pub enum WinMcpEffect {
     StartStream(StreamRoute),
     SetPaused(bool),
     StopStream,
+    SelectAudioTrack(usize),
+    SetHdrPreference(String),
     ImportM3uUrl {
         name: String,
         url: String,
@@ -238,6 +244,7 @@ impl WinAppState {
             mcp_allow_lan: settings.mcp_allow_lan,
             mcp_port: settings.mcp_port,
             mcp_endpoint: format!("http://127.0.0.1:{}/mcp", settings.mcp_port),
+            hdr_preference: settings.hdr_preference,
             playlists: Vec::new(),
             selected_playlist_id: None,
             groups: Vec::new(),
@@ -573,6 +580,24 @@ impl WinAppState {
                                 if let Some(epg) = obj.get("showEpg").and_then(|v| v.as_bool()) {
                                     self.show_epg = epg;
                                 }
+                                if let Some(hdr_p) =
+                                    obj.get("hdrPreference").and_then(|v| v.as_str())
+                                {
+                                    self.hdr_preference = hdr_p.to_string();
+                                    if let Ok(guard) = self.store.lock() {
+                                        let _ = guard.set_setting("hdr_preference", hdr_p);
+                                    }
+                                    effects.push(WinMcpEffect::SetHdrPreference(
+                                        hdr_p.to_string(),
+                                    ));
+                                }
+                                if let Some(t_idx) =
+                                    obj.get("audioTrackIndex").and_then(|v| v.as_flexible_i64())
+                                {
+                                    let idx = t_idx.max(0) as usize;
+                                    self.hud.audio_track_index = idx;
+                                    effects.push(WinMcpEffect::SelectAudioTrack(idx));
+                                }
                                 if let Some(r_idx) =
                                     obj.get("routeIndex").and_then(|v| v.as_flexible_i64())
                                 {
@@ -653,6 +678,14 @@ impl WinAppState {
                                     {
                                         self.show_hud = hud;
                                     }
+                                    if let Some(hdr_p) =
+                                        st.get("hdrPreference").and_then(|v| v.as_str())
+                                    {
+                                        self.hdr_preference = hdr_p.to_string();
+                                        effects.push(WinMcpEffect::SetHdrPreference(
+                                            hdr_p.to_string(),
+                                        ));
+                                    }
                                 }
                             }
                             _ => {}
@@ -672,6 +705,7 @@ impl WinAppState {
                 is_muted: false,
                 volume: 1.0,
                 engine_preference: "auto".to_string(),
+                hdr_preference: self.hdr_preference.clone(),
                 active_engine: self.hud.engine_label.clone(),
                 is_multiview: self.is_multiview,
                 focused_slot: self.focused_slot,
@@ -693,6 +727,17 @@ impl WinAppState {
                 } else {
                     Some(self.hud.video_summary.clone())
                 },
+                hdr_format: if self.hud.hdr_format.is_empty() {
+                    None
+                } else {
+                    Some(self.hud.hdr_format.clone())
+                },
+                audio_codec: if self.hud.audio_codec_name.is_empty() {
+                    None
+                } else {
+                    Some(self.hud.audio_codec_name.clone())
+                },
+                audio_track_index: self.hud.audio_track_index,
             };
             let mut json = String::new();
             snap.to_json(&mut json);

@@ -475,6 +475,12 @@ public final class AppViewModel {
         if primaryPlayer.enginePreference != mappedPref {
             primaryPlayer.setEnginePreference(mappedPref)
         }
+        if let rawHdr = settings.hdrPreference {
+            let mappedHdr = HdrModePreference.fromCode(rawHdr)
+            if primaryPlayer.hdrPreference != mappedHdr {
+                primaryPlayer.setHdrPreference(mappedHdr)
+            }
+        }
     }
 
     private func mapEnginePreference(_ raw: String) -> EnginePreference {
@@ -583,11 +589,14 @@ public final class AppViewModel {
             currentURL = ch?.activeUrl
         }
         let resSummary = p.diagnostics.resolutionSummary
+        let hdrBadge = p.diagnostics.hdrBadge
+        let audioSummary = p.diagnostics.audioSummary
         let payload = McpPlayerStatusPayload(
             isPlaying: p.isPlaying,
             isMuted: p.isMuted,
             volume: p.volume,
             enginePreference: enginePreferenceCode(p.enginePreference),
+            hdrPreference: p.hdrPreference.code,
             activeEngine: p.diagnostics.activeEngine.rawValue,
             multiViewEnabled: isMultiViewEnabled,
             focusedSlot: focusedSlotIndex,
@@ -600,7 +609,10 @@ public final class AppViewModel {
             activeRouteIndex: p.activeRouteIndex,
             catchupTitle: p.activeCatchup?.title,
             bitrateMbps: p.diagnostics.bitrateMbps,
-            resolution: resSummary == "—" ? nil : resSummary
+            resolution: resSummary == "—" ? nil : resSummary,
+            hdrFormat: hdrBadge.isEmpty ? nil : hdrBadge,
+            audioCodec: audioSummary == "—" ? nil : audioSummary,
+            audioTrackIndex: p.selectedAudioTrackIndex
         )
         mcpServer.updatePlayerStatus(payload)
     }
@@ -659,6 +671,12 @@ public final class AppViewModel {
             }
             if let eng = cmd.enginePreference {
                 player.setEnginePreference(mapEnginePreference(eng))
+            }
+            if let hdr = cmd.hdrPreference {
+                player.setHdrPreference(HdrModePreference.fromCode(hdr), persistIn: catalog)
+            }
+            if let aIdx = cmd.audioTrackIndex {
+                player.selectAudioTrack(aIdx)
             }
             if let rIdx = cmd.routeIndex {
                 player.switchRoute(to: rIdx, persistIn: catalog)

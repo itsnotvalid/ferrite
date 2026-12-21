@@ -136,6 +136,28 @@ public struct TvOSLivingRoomView: View {
                 }
 
                 Button {
+                    let cases = HdrModePreference.allCases
+                    let idx = cases.firstIndex(of: viewModel.player.hdrPreference) ?? 0
+                    let next = cases[(idx + 1) % cases.count]
+                    viewModel.player.setHdrPreference(next, persistIn: viewModel.catalog)
+                } label: {
+                    Label("HDR: \(viewModel.player.hdrPreference.rawValue)", systemImage: "sparkles.tv")
+                }
+
+                if viewModel.player.availableAudioTracks.count > 1 {
+                    Button {
+                        let count = viewModel.player.availableAudioTracks.count
+                        let nextIdx = (viewModel.player.selectedAudioTrackIndex + 1) % count
+                        viewModel.player.selectAudioTrack(nextIdx)
+                    } label: {
+                        let curTitle = viewModel.player.availableAudioTracks
+                            .first(where: { $0.index == viewModel.player.selectedAudioTrackIndex })?
+                            .displayTitle ?? "Audio"
+                        Label("Audio: \(curTitle)", systemImage: "waveform")
+                    }
+                }
+
+                Button {
                     viewModel.toggleMcpServer()
                 } label: {
                     Label(

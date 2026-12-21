@@ -65,6 +65,8 @@ const IDM_TOGGLE_EPG: usize = 2002;
 const IDM_TOGGLE_HUD: usize = 2003;
 const IDM_TOGGLE_MULTIVIEW: usize = 2004;
 const IDM_TOGGLE_FULLSCREEN: usize = 2005;
+const IDM_CYCLE_AUDIO: usize = 2006;
+const IDM_CYCLE_HDR: usize = 2007;
 const IDM_MCP_TOGGLE: usize = 3001;
 const IDM_MCP_ALLOW_LAN: usize = 3002;
 
@@ -358,6 +360,18 @@ unsafe fn build_main_menu_bar() -> HMENU {
         IDM_TOGGLE_FULLSCREEN,
         wide_nul("Toggle Fullscreen\tF11").as_ptr(),
     );
+    AppendMenuW(
+        playback_menu,
+        MF_STRING,
+        IDM_CYCLE_AUDIO,
+        wide_nul("Cycle Broadcast Audio Track").as_ptr(),
+    );
+    AppendMenuW(
+        playback_menu,
+        MF_STRING,
+        IDM_CYCLE_HDR,
+        wide_nul("Cycle HDR Output Preference").as_ptr(),
+    );
     AppendMenuW(bar, MF_POPUP, playback_menu as usize, wide_nul("&Playback").as_ptr());
 
     let mcp_menu = CreatePopupMenu();
@@ -394,6 +408,7 @@ pub fn run_windows_app() -> Result<(), String> {
     let app = WinAppState::open(db_path.as_deref())?;
     let shared_hud = Arc::new(Mutex::new(app.hud.clone()));
     let media = WinHybridMediaController::new(Arc::clone(&shared_hud));
+    media.set_hdr_preference(&app.hdr_preference);
 
     unsafe {
         let segoe = wide_nul("Segoe UI");
@@ -655,6 +670,26 @@ unsafe extern "system" fn wnd_proc(
                 IDM_TOGGLE_HUD => rt.app.show_hud = !rt.app.show_hud,
                 IDM_TOGGLE_MULTIVIEW => rt.app.is_multiview = !rt.app.is_multiview,
                 IDM_TOGGLE_FULLSCREEN => rt.app.is_fullscreen = !rt.app.is_fullscreen,
+                IDM_CYCLE_AUDIO => {
+                    let next_idx = (rt.app.hud.audio_track_index + 1) % 8;
+                    rt.app.hud.audio_track_index = next_idx;
+                    rt.media.select_audio_track(next_idx);
+                    rt.app.hud.status_banner = Some(format!("Requested Audio Track #{}", next_idx + 1));
+                }
+                IDM_CYCLE_HDR => {
+                    let modes = ["auto", "dolby_vision", "hdr10", "hlg", "sdr"];
+                    let cur = modes
+                        .iter()
+                        .position(|m| *m == rt.app.hdr_preference)
+                        .unwrap_or(0);
+                    let next_mode = modes[(cur + 1) % modes.len()];
+                    rt.app.hdr_preference = next_mode.to_string();
+                    rt.media.set_hdr_preference(next_mode);
+                    if let Ok(guard) = rt.app.store.lock() {
+                        let _ = guard.set_setting("hdr_preference", next_mode);
+                    }
+                    rt.app.hud.status_banner = Some(format!("HDR Preference: {}", next_mode));
+                }
                 IDM_MCP_TOGGLE => {
                     rt.app.toggle_mcp_server();
                     sync_menu_checks(hwnd, rt);
@@ -682,6 +717,12 @@ unsafe extern "system" fn wnd_proc(
                     }
                     WinMcpEffect::StopStream => {
                         rt.media.stop();
+                    }
+                    WinMcpEffect::SelectAudioTrack(idx) => {
+                        rt.media.select_audio_track(idx);
+                    }
+                    WinMcpEffect::SetHdrPreference(code) => {
+                        rt.media.set_hdr_preference(&code);
                     }
                     WinMcpEffect::ImportM3uUrl { name, url, epg_url } => {
                         import_m3u_url_blocking(rt, &name, &url, epg_url.as_deref());

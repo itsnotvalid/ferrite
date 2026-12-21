@@ -38,9 +38,11 @@ fn main() {
                         gst.select_best_video_decoder(ferrite_media::VideoCodec::H264);
                     let (hevc_dec, hevc_hw) =
                         gst.select_best_video_decoder(ferrite_media::VideoCodec::Hevc);
+                    let (av1_dec, av1_hw) =
+                        gst.select_best_video_decoder(ferrite_media::VideoCodec::Av1);
                     format!(
-                        "OK (H.264={} [hw={}], HEVC={} [hw={}])",
-                        h264_dec, h264_hw, hevc_dec, hevc_hw
+                        "OK (H.264={} [hw={}], HEVC={} [hw={}], AV1={} [hw={}])",
+                        h264_dec, h264_hw, hevc_dec, hevc_hw, av1_dec, av1_hw
                     )
                 }
                 Err(e) => format!("ERR: {}", e),
@@ -80,6 +82,8 @@ mod tests {
         let gst = gst_media::GstApi::get().expect("load libgstreamer-1.0.so.0 + libgstapp-1.0.so.0");
         let (dec_name, _) = gst.select_best_video_decoder(ferrite_media::VideoCodec::H264);
         assert!(!dec_name.is_empty());
+        let (av1_name, _) = gst.select_best_video_decoder(ferrite_media::VideoCodec::Av1);
+        assert!(!av1_name.is_empty());
 
         let _gtk = gtk_ui::GtkApi::get().expect("load libgtk-4.so.1 and resolve all GTK4 widgets");
 

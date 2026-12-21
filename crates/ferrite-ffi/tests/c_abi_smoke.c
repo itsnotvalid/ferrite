@@ -95,11 +95,13 @@ int main(void) {
     assert(cu_url != NULL && strstr(cu_url, "/timeshift/bob/s3cr3t/60/") != NULL);
     ferrite_string_free(cu_url);
 
-    // 1b. Settings CRUD + Channel CRUD + Live MCP Server C-ABI verification
+    // 1b. Settings CRUD (including hdrPreference + preferredAudioLanguage) + Channel CRUD + Live MCP Server
     char *upd_settings = ferrite_store_update_settings_json(
-        store, "{\"mcpEnabled\":true,\"mcpPort\":9876,\"defaultVolume\":0.8}"
+        store, "{\"mcpEnabled\":true,\"mcpPort\":9876,\"defaultVolume\":0.8,\"hdrPreference\":\"dolby_vision\",\"preferredAudioLanguage\":\"yue\"}"
     );
     assert(upd_settings != NULL && strstr(upd_settings, "\"mcpEnabled\":true") != NULL);
+    assert(strstr(upd_settings, "\"hdrPreference\":\"dolby_vision\"") != NULL);
+    assert(strstr(upd_settings, "\"preferredAudioLanguage\":\"yue\"") != NULL);
     ferrite_string_free(upd_settings);
 
     char *added_ch = ferrite_store_add_channel_json(
@@ -121,7 +123,7 @@ int main(void) {
     char *mcp_url = ferrite_mcp_server_endpoint_url(mcp);
     assert(mcp_url != NULL && strstr(mcp_url, "/mcp") != NULL);
     ferrite_string_free(mcp_url);
-    ferrite_mcp_server_update_status_json(mcp, "{\"isPlaying\":true,\"volume\":0.8}");
+    ferrite_mcp_server_update_status_json(mcp, "{\"isPlaying\":true,\"volume\":0.8,\"hdrFormat\":\"Dolby Vision P8\",\"audioCodec\":\"Dolby Atmos (E-AC-3 JOC)\"}");
     char *mcp_cmds = ferrite_mcp_server_poll_commands_json(mcp);
     assert(mcp_cmds != NULL && strcmp(mcp_cmds, "[]") == 0);
     ferrite_string_free(mcp_cmds);
@@ -131,13 +133,26 @@ int main(void) {
 
     ferrite_store_free(store);
 
-    // 2. Phase 3: Probe Routing (MPEG-TS, HLS, HTTP-FLV, UDP/RTP)
+    // 2. Phase 3: Probe Routing (MPEG-TS, HLS, HTTP-FLV, UDP/RTP) + HLS HDR Variant Selection
     assert(ferrite_probe_stream("http://x.test/live.ts", NULL, NULL, 0) == FERRITE_ROUTE_RUST_MPEG_TS);
     assert(ferrite_probe_stream("https://x.test/live.m3u8", NULL, NULL, 0) == FERRITE_ROUTE_RUST_HLS);
     assert(ferrite_probe_stream("https://x.test/live.flv", NULL, NULL, 0) == FERRITE_ROUTE_RUST_FLV);
     assert(ferrite_probe_stream("rtp://@239.255.0.1:5000", NULL, NULL, 0) == FERRITE_ROUTE_RUST_UDP_RTP);
 
-    // 3. Phase 3: HTTP-FLV Push Session -> Zero-Copy Audio Format + Sample Callbacks
+    FerriteHlsSessionHandle *hls = ferrite_hls_session_new(2);
+    assert(hls != NULL);
+    const char *master_hls =
+        "#EXTM3U\n"
+        "#EXT-X-STREAM-INF:BANDWIDTH=8000000,RESOLUTION=3840x2160,VIDEO-RANGE=HLG,CODECS=\"hvc1.2.4.L150.B0,ec-3\"\n"
+        "hlg.m3u8\n"
+        "#EXT-X-STREAM-INF:BANDWIDTH=12000000,RESOLUTION=3840x2160,VIDEO-RANGE=PQ,CODECS=\"hvc1.2.4.L153.B0,ec-3\",SUPPLEMENTAL-CODECS=\"dvh1.08.07/db4h\"\n"
+        "dovi.m3u8\n";
+    char *hlg_sel = ferrite_hls_session_ingest_with_hdr_json(hls, "https://x.test/master.m3u8", master_hls, 0, "hlg");
+    assert(hlg_sel != NULL && strstr(hlg_sel, "hlg.m3u8") != NULL && strstr(hlg_sel, "\"videoRange\":\"HLG\"") != NULL);
+    ferrite_string_free(hlg_sel);
+    ferrite_hls_session_free(hls);
+
+    // 3. Phase 3: HTTP-FLV Push Session -> Zero-Copy Audio Format + Sample Callbacks + Audio Track Query
     FerriteMediaCallbacks cbs;
     memset(&cbs, 0, sizeof(cbs));
     cbs.on_audio_format = on_afmt;
@@ -146,15 +161,12 @@ int main(void) {
     FerriteMediaSessionHandle *ms = ferrite_media_session_new("https://x.test/live.flv", 500.0, cbs);
     assert(ms != NULL);
 
-    // Minimal FLV stream: 9B header + 4B PrevTagSize0 + Audio AAC SeqHdr tag + Audio AAC Raw tag @ 1000ms
     const uint8_t flv_bytes[] = {
         'F', 'L', 'V', 0x01, 0x04, 0, 0, 0, 9,
         0, 0, 0, 0,
-        // Tag 1: Audio(8), DataSize=4, TS=0ms, StreamID=0, Payload=[0xAF, 0x00, 0x11, 0x90], PrevSize=15
         8, 0, 0, 4, 0, 0, 0, 0, 0, 0, 0,
         0xAF, 0x00, 0x11, 0x90,
         0, 0, 0, 15,
-        // Tag 2: Audio(8), DataSize=6, TS=1000ms (0x0003E8), StreamID=0, Payload=[0xAF, 0x01, 1, 2, 3, 4], PrevSize=17
         8, 0, 0, 6, 0x00, 0x03, 0xE8, 0x00, 0, 0, 0,
         0xAF, 0x01, 0x01, 0x02, 0x03, 0x04,
         0, 0, 0, 17
@@ -163,10 +175,14 @@ int main(void) {
     assert(ferrite_media_session_push(ms, flv_bytes, sizeof(flv_bytes)) == 0);
     assert(g_audio_formats == 1 && g_audio_samples == 1);
 
+    char *tracks_json = ferrite_media_session_audio_tracks_json(ms);
+    assert(tracks_json != NULL && strstr(tracks_json, "\"selectedIndex\":0") != NULL);
+    ferrite_string_free(tracks_json);
+
     FerriteDemuxStats st = ferrite_media_session_stats(ms);
     assert(st.audio_frames == 1 && st.ts_packets == 2);
     ferrite_media_session_free(ms);
 
-    printf("All Phase 1, Phase 2, and Phase 3 C-ABI verifications passed!\n");
+    printf("All Phase 1, Phase 2, Phase 3, HDR, and Extended Audio C-ABI verifications passed!\n");
     return 0;
 }

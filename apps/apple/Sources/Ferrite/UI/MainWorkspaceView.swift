@@ -711,6 +711,56 @@ public struct MainWorkspaceView: View {
                 .fixedSize()
             }
 
+            if viewModel.player.availableAudioTracks.count > 1 {
+                let currentTrackTitle = viewModel.player.availableAudioTracks
+                    .first(where: { $0.index == viewModel.player.selectedAudioTrackIndex })?
+                    .displayTitle ?? "Audio"
+                Menu {
+                    ForEach(viewModel.player.availableAudioTracks) { track in
+                        Button {
+                            viewModel.player.selectAudioTrack(track.index)
+                        } label: {
+                            HStack {
+                                Text(track.displayTitle)
+                                if track.index == viewModel.player.selectedAudioTrackIndex {
+                                    Image(systemName: "checkmark")
+                                }
+                            }
+                        }
+                    }
+                } label: {
+                    Label(currentTrackTitle, systemImage: "waveform")
+                        .font(.caption)
+                }
+                .ferriteCompactMenu()
+                .fixedSize()
+            }
+
+            Menu {
+                ForEach(HdrModePreference.allCases) { hdrPref in
+                    Button {
+                        viewModel.player.setHdrPreference(hdrPref, persistIn: viewModel.catalog)
+                    } label: {
+                        HStack {
+                            Text(hdrPref.rawValue)
+                            if hdrPref == viewModel.player.hdrPreference {
+                                Image(systemName: "checkmark")
+                            }
+                        }
+                    }
+                }
+            } label: {
+                Label(
+                    !viewModel.player.diagnostics.hdrBadge.isEmpty
+                        ? viewModel.player.diagnostics.hdrBadge
+                        : viewModel.player.hdrPreference.rawValue,
+                    systemImage: "sparkles.tv"
+                )
+                .font(.caption)
+            }
+            .ferriteCompactMenu()
+            .fixedSize()
+
             Menu {
                 ForEach(EnginePreference.allCases) { pref in
                     Button {

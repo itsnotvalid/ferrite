@@ -32,6 +32,7 @@ class HybridAndroidPlayer(private val context: Context) : FerriteCodecEngine.Lis
 
     var onStateChanged: ((PlaybackTelemetry, String?) -> Unit)? = null
     var engineMode: EngineMode = EngineMode.AUTO_HYBRID
+    var hdrPreference: String = "auto"
 
     private val mainHandler = Handler(Looper.getMainLooper())
     private val rustEngine = FerriteCodecEngine(context.applicationContext).also { it.listener = this }
@@ -42,6 +43,8 @@ class HybridAndroidPlayer(private val context: Context) : FerriteCodecEngine.Lis
     var routes: List<StreamRoute> = emptyList()
         private set
     var activeRouteIdx: Int = 0
+        private set
+    var selectedAudioTrackIndex: Int = 0
         private set
 
     private var boundSurface: Surface? = null
@@ -83,6 +86,16 @@ class HybridAndroidPlayer(private val context: Context) : FerriteCodecEngine.Lis
         exoPlayer?.setVideoSurface(surface)
     }
 
+    fun getAudioTracksJson(): String = rustEngine.getAudioTracksJson()
+
+    fun selectAudioTrack(index: Int): Boolean {
+        if (rustEngine.selectAudioTrack(index)) {
+            selectedAudioTrackIndex = index
+            return true
+        }
+        return false
+    }
+
     fun playChannel(
         channel: ChannelRecord,
         streamRoutes: List<StreamRoute>,
@@ -91,6 +104,7 @@ class HybridAndroidPlayer(private val context: Context) : FerriteCodecEngine.Lis
     ) {
         currentChannel = channel
         routes = streamRoutes
+        selectedAudioTrackIndex = 0
         val idx = (routeIndex ?: channel.preferredStreamIdx).coerceIn(0, (streamRoutes.size - 1).coerceAtLeast(0))
         activeRouteIdx = idx
 
@@ -113,6 +127,7 @@ class HybridAndroidPlayer(private val context: Context) : FerriteCodecEngine.Lis
         exoPlayer?.release()
         exoPlayer = null
         isPlaying = false
+        selectedAudioTrackIndex = 0
         startupMillisSnapshot = null
         telemetry = PlaybackTelemetry()
         onStateChanged?.invoke(telemetry, null)
@@ -155,8 +170,8 @@ class HybridAndroidPlayer(private val context: Context) : FerriteCodecEngine.Lis
         telemetry = PlaybackTelemetry(engineName = "RUST + HW MEDIACODEC")
         onStateChanged?.invoke(telemetry, null)
 
-        rustEngine.setVolume(if (isMuted) 0f else 1f)
-        rustEngine.start(url, effectiveMode, surface, userAgent, referer)
+        rustEngine.setVolume(if (isMuted) 0f else volumeLevel)
+        rustEngine.start(url, effectiveMode, surface, userAgent, referer, hdrPreference = hdrPreference)
 
         if (engineMode == EngineMode.AUTO_HYBRID && !isUdpOrFlv) {
             mainHandler.postDelayed(watchdogRunnable, 3_500L)

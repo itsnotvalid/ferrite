@@ -34,6 +34,7 @@ data class PlaybackTelemetry(
     val height: Int = 0,
     val bitDepth: Int = 8,
     val isInterlaced: Boolean = false,
+    val hdrBadge: String = "",
     val audioSummary: String = "—",
     val playbackRate: Float = 1.0f,
     val bufferedMs: Double = 0.0,
@@ -45,9 +46,10 @@ data class PlaybackTelemetry(
 
 /**
  * Hardware-only custom Android playback engine powered by `ferrite-media` over zero-GC DirectByteBuffer JNI:
- * - Supports raw HTTP-TS, HLS-TS, HTTP-FLV (`AVC` + Enhanced `hvc1` `HEVC`), and `udp://` / `rtp://` multicast
+ * - Supports raw HTTP-TS, HLS-TS, HTTP-FLV (`AVC`, `HEVC`, `AV1`, `Dolby Vision`), and `udp://` / `rtp://` multicast
+ * - Configures `BT.2020`, `SMPTE ST 2084 PQ`, `ITU-R BT.2100 HLG`, and 25-byte `CTA-861.3` `KEY_HDR_STATIC_INFO`
  * - Enforces hardware-accelerated `MediaCodec` (`isHardwareAccelerated`) rendering directly onto `Surface`
- * - Drives `AudioTrack` (`PERFORMANCE_MODE_LOW_LATENCY`) with Rust PI live-edge clock control (`0.94x..1.03x`)
+ * - Supports 15 broadcast, object, surround & lossless audio formats + live PMT multi-track switching
  */
 class FerriteCodecEngine(private val appContext: Context) {
 
@@ -63,6 +65,8 @@ class FerriteCodecEngine(private val appContext: Context) {
     private val running = AtomicBoolean(false)
     private val paused = AtomicBoolean(false)
     @Volatile private var volume: Float = 1.0f
+    @Volatile private var activeHdrPreference: String = "auto"
+    @Volatile private var directLpcmMode: Boolean = false
 
     private var networkThread: Thread? = null
     private var decoderThread: Thread? = null
@@ -79,9 +83,12 @@ class FerriteCodecEngine(private val appContext: Context) {
         surface: Surface,
         userAgent: String? = null,
         referer: String? = null,
+        hdrPreference: String = "auto",
         targetBufferMs: Double = 550.0
     ) {
         stop()
+        activeHdrPreference = hdrPreference
+        directLpcmMode = false
         running.set(true)
         paused.set(false)
         val startNs = System.nanoTime()
@@ -104,6 +111,22 @@ class FerriteCodecEngine(private val appContext: Context) {
             Process.setThreadPriority(Process.THREAD_PRIORITY_AUDIO)
             runDecodeAndRenderLoop(surface, startNs)
         }, "ferrite-hw-mediacodec").also { it.start() }
+    }
+
+    fun getAudioTracksJson(): String {
+        val h = sessionHandle
+        return if (h != 0L) NativeBridge.nativeSessionGetAudioTracksJson(h) else "{\"selectedIndex\":0,\"tracks\":[]}"
+    }
+
+    fun selectAudioTrack(index: Int): Boolean {
+        val h = sessionHandle
+        if (h == 0L || index < 0) return false
+        val rc = NativeBridge.nativeSessionSelectAudioTrack(h, index)
+        if (rc == 0) {
+            try { audioTrack?.flush() } catch (_: Throwable) {}
+            return true
+        }
+        return false
     }
 
     fun setPaused(isPaused: Boolean) {
@@ -131,6 +154,7 @@ class FerriteCodecEngine(private val appContext: Context) {
 
         releaseCodecs()
         releaseMulticastLock()
+        directLpcmMode = false
 
         val h = sessionHandle
         sessionHandle = 0L
@@ -207,7 +231,15 @@ class FerriteCodecEngine(private val appContext: Context) {
             var manifestUrl = initialManifestUrl
             while (running.get() && !Thread.currentThread().isInterrupted) {
                 val mText = String(fetchWithHeaders(manifestUrl, userAgent, referer), Charsets.UTF_8)
-                val action = JSONObject(NativeBridge.nativeHlsIngestJson(hlsHandle, manifestUrl, mText, 0L))
+                val action = JSONObject(
+                    NativeBridge.nativeHlsIngestWithHdrJson(
+                        hlsHandle,
+                        manifestUrl,
+                        mText,
+                        0L,
+                        activeHdrPreference
+                    )
+                )
                 when (action.optString("kind")) {
                     "variant" -> {
                         manifestUrl = action.getString("uri")
@@ -264,7 +296,6 @@ class FerriteCodecEngine(private val appContext: Context) {
     }
 
     private fun runDecodeAndRenderLoop(surface: Surface, startNs: Long) {
-        // Single reusable 2 MB DirectByteBuffer — zero per-frame allocations!
         var directBuf = ByteBuffer.allocateDirect(2 * 1024 * 1024).order(ByteOrder.LITTLE_ENDIAN)
         val vInfo = MediaCodec.BufferInfo()
         val aInfo = MediaCodec.BufferInfo()
@@ -280,6 +311,7 @@ class FerriteCodecEngine(private val appContext: Context) {
         var vHeight = 0
         var vDepth = 8
         var vInterlaced = false
+        var vHdrBadge = ""
         var aSummary = "—"
         var activeRate = 1.0f
 
@@ -297,7 +329,6 @@ class FerriteCodecEngine(private val appContext: Context) {
 
             val n = NativeBridge.nativeSessionDrainDirect(h, directBuf)
             if (n < -2) {
-                // Grow DirectByteBuffer if an ultra-high-bitrate 4K IDR exceeds 2 MB
                 val needed = (-n).coerceAtLeast(4 * 1024 * 1024)
                 directBuf = ByteBuffer.allocateDirect(needed).order(ByteOrder.LITTLE_ENDIAN)
                 continue
@@ -312,6 +343,9 @@ class FerriteCodecEngine(private val appContext: Context) {
                         val flags = directBuf.getInt(16)
                         vDepth = flags and 0xFF
                         vInterlaced = (flags and (1 shl 8)) != 0
+                        val fullRange = (flags and (1 shl 9)) != 0
+                        val hdrFormat = (flags ushr 12) and 0x0F
+                        val dvProfile = (flags ushr 16) and 0xFF
                         val csd0Len = directBuf.getInt(20)
                         val csd1Len = directBuf.getInt(24)
 
@@ -320,17 +354,104 @@ class FerriteCodecEngine(private val appContext: Context) {
                         directBuf.get(csd0)
                         val csd1 = if (csd1Len > 0) ByteArray(csd1Len).also { directBuf.get(it) } else null
 
-                        val mime = if (codecId == NativeBridge.VIDEO_CODEC_HEVC) {
-                            vCodecLabel = "HEVC (HW)"
-                            MediaFormat.MIMETYPE_VIDEO_HEVC
-                        } else {
-                            vCodecLabel = "H.264 (HW)"
-                            MediaFormat.MIMETYPE_VIDEO_AVC
+                        var colorPrimaries = 2
+                        var transferChar = 2
+                        var cta25: ByteArray? = null
+                        val extPos = 28 + csd0Len + csd1Len
+                        if (n >= extPos + 4) {
+                            colorPrimaries = directBuf.get(extPos).toInt() and 0xFF
+                            transferChar = directBuf.get(extPos + 1).toInt() and 0xFF
+                            val hasCta = (directBuf.get(extPos + 3).toInt() and 0xFF) != 0
+                            if (hasCta && n >= extPos + 4 + 25) {
+                                cta25 = ByteArray(25).also {
+                                    directBuf.position(extPos + 4)
+                                    directBuf.get(it)
+                                }
+                            }
                         }
 
-                        if (!configureHardwareVideoCodec(mime, vWidth, vHeight, csd0, csd1, surface)) {
-                            listener?.onFallbackRequired("no_hardware_video_decoder")
-                            return
+                        val forceSdr = activeHdrPreference == "sdr"
+                        val peakNits = if (cta25 != null) {
+                            val cll = ((cta25[22].toInt() and 0xFF) shl 8) or (cta25[21].toInt() and 0xFF)
+                            val lum = ((cta25[18].toInt() and 0xFF) shl 8) or (cta25[17].toInt() and 0xFF)
+                            if (cll > 0) cll else lum
+                        } else 0
+
+                        vHdrBadge = if (forceSdr) {
+                            if (vDepth > 8) "${vDepth}-bit SDR" else ""
+                        } else {
+                            when (hdrFormat) {
+                                NativeBridge.HDR_FORMAT_DOLBY_VISION ->
+                                    if (dvProfile > 0) "Dolby Vision P$dvProfile" else "Dolby Vision"
+                                NativeBridge.HDR_FORMAT_HDR10_PLUS ->
+                                    if (peakNits > 0) "HDR10+ · $peakNits nits" else "HDR10+"
+                                NativeBridge.HDR_FORMAT_HDR10 ->
+                                    if (peakNits > 0) "HDR10 · $peakNits nits" else "HDR10"
+                                NativeBridge.HDR_FORMAT_HLG -> "HLG · BT.2100"
+                                NativeBridge.HDR_FORMAT_HDR_VIVID -> "HDR Vivid"
+                                NativeBridge.HDR_FORMAT_SL_HDR -> "SL-HDR"
+                                else -> if (vDepth > 8) "${vDepth}-bit SDR" else ""
+                            }
+                        }
+
+                        val mime = when (codecId) {
+                            NativeBridge.VIDEO_CODEC_AV1 -> {
+                                vCodecLabel = "AV1 (HW)"
+                                MediaFormat.MIMETYPE_VIDEO_AV1
+                            }
+                            NativeBridge.VIDEO_CODEC_HEVC -> {
+                                if (!forceSdr &&
+                                    hdrFormat == NativeBridge.HDR_FORMAT_DOLBY_VISION &&
+                                    findHardwareDecoder(MediaFormat.MIMETYPE_VIDEO_DOLBY_VISION) != null
+                                ) {
+                                    vCodecLabel = "Dolby Vision (HW)"
+                                    MediaFormat.MIMETYPE_VIDEO_DOLBY_VISION
+                                } else {
+                                    vCodecLabel = "HEVC (HW)"
+                                    MediaFormat.MIMETYPE_VIDEO_HEVC
+                                }
+                            }
+                            else -> {
+                                vCodecLabel = "H.264 (HW)"
+                                MediaFormat.MIMETYPE_VIDEO_AVC
+                            }
+                        }
+
+                        if (!configureHardwareVideoCodec(
+                                mime = mime,
+                                width = vWidth,
+                                height = vHeight,
+                                csd0 = csd0,
+                                csd1 = csd1,
+                                hdrFormat = if (forceSdr) NativeBridge.HDR_FORMAT_SDR else hdrFormat,
+                                colorPrimaries = colorPrimaries,
+                                transferChar = transferChar,
+                                fullRange = fullRange,
+                                cta25 = if (forceSdr) null else cta25,
+                                surface = surface
+                            )
+                        ) {
+                            // If Dolby Vision profile configuration rejected CSD, retry backward-compatible HEVC base layer
+                            if (mime == MediaFormat.MIMETYPE_VIDEO_DOLBY_VISION &&
+                                configureHardwareVideoCodec(
+                                    mime = MediaFormat.MIMETYPE_VIDEO_HEVC,
+                                    width = vWidth,
+                                    height = vHeight,
+                                    csd0 = csd0,
+                                    csd1 = csd1,
+                                    hdrFormat = NativeBridge.HDR_FORMAT_HDR10,
+                                    colorPrimaries = colorPrimaries,
+                                    transferChar = transferChar,
+                                    fullRange = fullRange,
+                                    cta25 = cta25,
+                                    surface = surface
+                                )
+                            ) {
+                                vCodecLabel = "HEVC + DV Base (HW)"
+                            } else {
+                                listener?.onFallbackRequired("no_hardware_video_decoder")
+                                return
+                            }
                         }
                     }
 
@@ -375,14 +496,22 @@ class FerriteCodecEngine(private val appContext: Context) {
                             baseWallNs = System.nanoTime()
                         }
                         highestInputPtsUs = maxOf(highestInputPtsUs, ptsUs)
-                        queueCodecSample(
-                            codec = audioCodec,
-                            directBuf = directBuf,
-                            offset = 24,
-                            length = payloadLen,
-                            ptsUs = ptsUs,
-                            flags = 0
-                        )
+                        if (directLpcmMode && payloadLen > 0) {
+                            val pcmSlice = directBuf.duplicate()
+                            pcmSlice.position(24)
+                            pcmSlice.limit(24 + payloadLen.coerceAtMost(pcmSlice.capacity() - 24))
+                            audioTrack?.write(pcmSlice, pcmSlice.remaining(), AudioTrack.WRITE_NON_BLOCKING)
+                            currentPlayedPtsUs = maxOf(currentPlayedPtsUs, ptsUs)
+                        } else {
+                            queueCodecSample(
+                                codec = audioCodec,
+                                directBuf = directBuf,
+                                offset = 24,
+                                length = payloadLen,
+                                ptsUs = ptsUs,
+                                flags = 0
+                            )
+                        }
                     }
 
                     NativeBridge.EVENT_FALLBACK -> {
@@ -480,6 +609,7 @@ class FerriteCodecEngine(private val appContext: Context) {
                         height = vHeight,
                         bitDepth = vDepth,
                         isInterlaced = vInterlaced,
+                        hdrBadge = vHdrBadge,
                         audioSummary = aSummary,
                         playbackRate = activeRate,
                         bufferedMs = bufferedMs,
@@ -499,6 +629,11 @@ class FerriteCodecEngine(private val appContext: Context) {
         height: Int,
         csd0: ByteArray,
         csd1: ByteArray?,
+        hdrFormat: Int,
+        colorPrimaries: Int,
+        transferChar: Int,
+        fullRange: Boolean,
+        cta25: ByteArray?,
         surface: Surface
     ): Boolean {
         val hwDecoderName = findHardwareDecoder(mime) ?: return false
@@ -507,10 +642,30 @@ class FerriteCodecEngine(private val appContext: Context) {
         } catch (_: Throwable) {}
 
         return try {
+            val isHdr = hdrFormat != NativeBridge.HDR_FORMAT_SDR
             val fmt = MediaFormat.createVideoFormat(mime, width.coerceAtLeast(16), height.coerceAtLeast(16)).apply {
-                setByteBuffer("csd-0", ByteBuffer.wrap(csd0))
+                if (csd0.isNotEmpty()) {
+                    setByteBuffer("csd-0", ByteBuffer.wrap(csd0))
+                }
                 if (csd1 != null && csd1.isNotEmpty()) {
                     setByteBuffer("csd-1", ByteBuffer.wrap(csd1))
+                }
+                setInteger(
+                    MediaFormat.KEY_COLOR_STANDARD,
+                    if (colorPrimaries == 9 || isHdr) MediaFormat.COLOR_STANDARD_BT2020 else MediaFormat.COLOR_STANDARD_BT709
+                )
+                setInteger(
+                    MediaFormat.KEY_COLOR_RANGE,
+                    if (fullRange) MediaFormat.COLOR_RANGE_FULL else MediaFormat.COLOR_RANGE_LIMITED
+                )
+                val transfer = when {
+                    transferChar == 18 || hdrFormat == NativeBridge.HDR_FORMAT_HLG -> MediaFormat.COLOR_TRANSFER_HLG
+                    transferChar == 16 || isHdr -> MediaFormat.COLOR_TRANSFER_ST2084
+                    else -> MediaFormat.COLOR_TRANSFER_SDR_VIDEO
+                }
+                setInteger(MediaFormat.KEY_COLOR_TRANSFER, transfer)
+                if (cta25 != null && cta25.size == 25) {
+                    setByteBuffer(MediaFormat.KEY_HDR_STATIC_INFO, ByteBuffer.wrap(cta25))
                 }
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
                     setInteger(MediaFormat.KEY_LOW_LATENCY, 1)
@@ -552,33 +707,61 @@ class FerriteCodecEngine(private val appContext: Context) {
         channels: Int,
         csd0: ByteArray?
     ): String {
-        val (mime, label) = when (codecId) {
-            NativeBridge.AUDIO_CODEC_AAC_LC -> MediaFormat.MIMETYPE_AUDIO_AAC to "AAC-LC"
-            NativeBridge.AUDIO_CODEC_MP3 -> MediaFormat.MIMETYPE_AUDIO_MPEG to "MP3"
-            NativeBridge.AUDIO_CODEC_MP2 -> "audio/mpeg-L2" to "MP2"
-            NativeBridge.AUDIO_CODEC_AC3 -> MediaFormat.MIMETYPE_AUDIO_AC3 to "Dolby AC-3"
-            NativeBridge.AUDIO_CODEC_EAC3 -> MediaFormat.MIMETYPE_AUDIO_EAC3 to "Dolby E-AC-3"
-            else -> return "Unsupported Audio"
-        }
-
         try { audioCodec?.run { stop(); release() } } catch (_: Throwable) {}
         audioCodec = null
 
-        try {
-            val fmt = MediaFormat.createAudioFormat(mime, sampleRate, channels).apply {
-                if (csd0 != null && csd0.isNotEmpty()) {
-                    setByteBuffer("csd-0", ByteBuffer.wrap(csd0))
-                }
-            }
-            val ac = MediaCodec.createDecoderByType(mime)
-            ac.configure(fmt, null, null, 0)
-            ac.start()
-            audioCodec = ac
+        if (codecId == NativeBridge.AUDIO_CODEC_LPCM) {
+            directLpcmMode = true
             ensurePcmAudioTrack(sampleRate, channels)
-        } catch (_: Throwable) {
-            return "$label (passthrough/unavailable)"
+            return "LPCM · ${sampleRate / 1000} kHz · ${channels}ch"
         }
-        return "$label · ${sampleRate / 1000} kHz · ${channels}ch"
+        directLpcmMode = false
+
+        val (primaryMime, fallbackMime, label) = when (codecId) {
+            NativeBridge.AUDIO_CODEC_AAC_LC -> Triple(MediaFormat.MIMETYPE_AUDIO_AAC, null, "AAC-LC")
+            NativeBridge.AUDIO_CODEC_HE_AAC_V1 -> Triple(MediaFormat.MIMETYPE_AUDIO_AAC, null, "HE-AAC v1")
+            NativeBridge.AUDIO_CODEC_HE_AAC_V2 -> Triple(MediaFormat.MIMETYPE_AUDIO_AAC, null, "HE-AAC v2")
+            NativeBridge.AUDIO_CODEC_MP3 -> Triple(MediaFormat.MIMETYPE_AUDIO_MPEG, null, "MP3")
+            NativeBridge.AUDIO_CODEC_MP2 -> Triple("audio/mpeg-L2", MediaFormat.MIMETYPE_AUDIO_MPEG, "MP2")
+            NativeBridge.AUDIO_CODEC_AC3 -> Triple(MediaFormat.MIMETYPE_AUDIO_AC3, null, "Dolby AC-3")
+            NativeBridge.AUDIO_CODEC_EAC3 -> Triple(MediaFormat.MIMETYPE_AUDIO_EAC3, null, "Dolby E-AC-3")
+            NativeBridge.AUDIO_CODEC_EAC3_ATMOS ->
+                Triple(MediaFormat.MIMETYPE_AUDIO_EAC3_JOC, MediaFormat.MIMETYPE_AUDIO_EAC3, "Dolby Atmos (E-AC-3 JOC)")
+            NativeBridge.AUDIO_CODEC_AC4 -> Triple("audio/ac4", null, "Dolby AC-4")
+            NativeBridge.AUDIO_CODEC_DTS -> Triple("audio/vnd.dts", null, "DTS")
+            NativeBridge.AUDIO_CODEC_DTS_HD -> Triple("audio/vnd.dts.hd", "audio/vnd.dts", "DTS-HD")
+            NativeBridge.AUDIO_CODEC_FLAC -> Triple(MediaFormat.MIMETYPE_AUDIO_FLAC, null, "FLAC")
+            NativeBridge.AUDIO_CODEC_OPUS -> Triple(MediaFormat.MIMETYPE_AUDIO_OPUS, null, "Opus")
+            NativeBridge.AUDIO_CODEC_TRUEHD -> Triple("audio/vnd.dolby.mlp", null, "Dolby TrueHD")
+            else -> return "Unsupported Audio"
+        }
+
+        val candidates = listOfNotNull(primaryMime, fallbackMime)
+        for (mime in candidates) {
+            try {
+                val fmt = MediaFormat.createAudioFormat(mime, sampleRate, channels).apply {
+                    if (csd0 != null && csd0.isNotEmpty()) {
+                        setByteBuffer("csd-0", ByteBuffer.wrap(csd0))
+                    }
+                    if (codecId == NativeBridge.AUDIO_CODEC_OPUS) {
+                        // Android c2.android.opus.decoder requires 8-byte LE pre-skip (csd-1) and seek pre-roll (csd-2) in ns
+                        val csd1 = ByteBuffer.allocate(8).order(ByteOrder.nativeOrder()).putLong(0L).also { it.flip() }
+                        val csd2 = ByteBuffer.allocate(8).order(ByteOrder.nativeOrder()).putLong(80_000_000L).also { it.flip() }
+                        setByteBuffer("csd-1", csd1)
+                        setByteBuffer("csd-2", csd2)
+                    }
+                }
+                val ac = MediaCodec.createDecoderByType(mime)
+                ac.configure(fmt, null, null, 0)
+                ac.start()
+                audioCodec = ac
+                ensurePcmAudioTrack(sampleRate, channels)
+                return "$label · ${sampleRate / 1000} kHz · ${channels}ch"
+            } catch (_: Throwable) {
+                continue
+            }
+        }
+        return "$label (passthrough/unavailable)"
     }
 
     private fun ensurePcmAudioTrack(sampleRate: Int, channels: Int) {

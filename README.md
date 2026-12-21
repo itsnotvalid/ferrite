@@ -28,13 +28,25 @@
   - **SQLite WAL + Dual FTS5 Search**: Sub-5 ms prefix search across channels/groups (`channels_fts`) and EPG schedules (`epg_programmes_fts`), linking system `libsqlite3` on Apple/Linux, bundled SQLite FTS5 on Android NDK, and built-in `winsqlite3.dll` on Windows 10/11.
 - **[`ferrite-media`](crates/ferrite-media)** *(Zero external Rust crates)*:
   - **Byte-Level Stream Prober**: Locks onto `188` / `192` / `204`-byte MPEG-TS strides (even behind disguised PNG/JPEG headers), `FLV\x01` HTTP-FLV, `udp://` / `rtp://` multicast, and `#EXTM3U` HLS.
-  - **Low-Latency RFC 8216 HLS Tracker**: Multivariant bandwidth/codec selection + live-edge sliding window.
-  - **Sync-Locked MPEG-TS, HTTP-FLV & RTP/UDP Demuxers**: PAT/PMT PSI discovery, PES reassembly, 26.5-hour 33-bit PTS rollover unwrapping, Enhanced RTMP/FLV (`AVC` + `hvc1` `HEVC`), IPv4/IPv6 multicast/SSM sockets, and 16-bit wrap-safe RFC 3550 RTP reordering.
-  - **Broadcast Video & 5-Codec Audio Normalizers**: Exp-Golomb H.264/HEVC SPS parsing (10-bit HDR & 1080i interlacing detection), open-GOP non-IDR recovery, HEVC RASL trimming, and framing for **AAC-LC, Dolby AC-3, Dolby E-AC-3, MP2, and MP3**.
+  - **Low-Latency RFC 8216bis HLS Tracker**: Multivariant bandwidth, codec, `VIDEO-RANGE` (`SDR`/`PQ`/`HLG`), and `SUPPLEMENTAL-CODECS` (`dvh1`/`dvhe`/`dav1` Dolby Vision) selection with configurable `HdrPreference`.
+  - **Sync-Locked MPEG-TS, HTTP-FLV & RTP/UDP Demuxers**: PAT/PMT PSI discovery (including multi-track ISO 639-2 language audio switching), PES reassembly, 26.5-hour 33-bit PTS rollover unwrapping, Enhanced RTMP/FLV (`AVC`, `hvc1` `HEVC`, `av01` `AV1`, `dvh1`/`dvhe`/`dav1` Dolby Vision & `ExAudioTagHeader`), IPv4/IPv6 multicast/SSM sockets, and 16-bit wrap-safe RFC 3550 RTP reordering.
+  - **Broadcast Video (`H.264`, `HEVC`, `AV1`) & 7-Format HDR Engine**: Exp-Golomb VUI & AV1 OBU colorimetry (`BT.709`, `BT.2020`, `Display P3`, `PQ`, `HLG`), SEI/OBU `SMPTE ST 2086` MDCV + `CTA-861.3` `MaxCLL`/`MaxFALL`, and dynamic metadata detection across **Dolby Vision**, **HDR10+**, **HDR10**, **HLG**, **HDR Vivid**, **SL-HDR**, and **SDR**.
+  - **15 Broadcast, Surround, Object & Lossless Audio Normalizers**: Full bitstream parsing, framing, and live PMT track switching across **AAC-LC, HE-AAC v1 (SBR), HE-AAC v2 (SBR+PS & LOAS/LATM), Dolby AC-3, Dolby E-AC-3, Dolby Atmos (E-AC-3 JOC), Dolby AC-4, Dolby TrueHD, DTS, DTS-HD, FLAC, Opus, LPCM, MP2, and MP3**.
   - **PI Live-Edge Rate Controller**: Smooth `0.94× → 1.00× → 1.03×` clock controller preventing buffer bloat and underruns.
 - **[`ferrite-ffi`](crates/ferrite-ffi)**:
-  - Panic-guarded C-ABI header ([`ferrite.h`](crates/ferrite-ffi/include/ferrite.h)) for Apple `CoreMedia` / C consumers.
-  - Zero-dependency Android/JVM JNI bridge ([`jni_bridge.rs`](crates/ferrite-ffi/src/jni_bridge.rs)) draining Annex-B video & audio packets into a single reusable `DirectByteBuffer` with zero per-frame GC allocations.
+  - Panic-guarded C-ABI header ([`ferrite.h`](crates/ferrite-ffi/include/ferrite.h)) exposing HDR static/dynamic metadata, AV1 OBUs, HLS HDR preference selection, and multi-track PMT audio switching for Apple `CoreMedia` / C consumers.
+  - Zero-dependency Android/JVM JNI bridge ([`jni_bridge.rs`](crates/ferrite-ffi/src/jni_bridge.rs)) draining Annex-B / OBU video, 25-byte `CTA-861.3` HDR descriptors, and 15-codec audio packets into a single reusable `DirectByteBuffer` with zero per-frame GC allocations.
+
+---
+
+## HDR, Video & Audio Format Matrix
+
+| Category | Supported Formats & Standards | Native OS Hardware Pipeline |
+| :--- | :--- | :--- |
+| **HDR & Electro-Optical Transfer** | **Dolby Vision** (`dvh1`/`dvhe`/`dav1`, PMT `0xB0` `DOVI`, HEVC RPU `UNSPEC62`/EL `UNSPEC63`, T.35 `0xB5/0x003B`), **HDR10+** (`SMPTE ST 2094-40` T.35 `0xB5/0x003C/0x0001`), **HDR10** (`SMPTE ST 2084 PQ` + `BT.2020` + 24B `ST 2086` MDCV + `CTA-861.3` `MaxCLL`/`MaxFALL`), **HLG** (`ARIB STD-B67` VUI `18` & DVB Prefix SEI `147`), **HDR Vivid** (`CUVA 005` T.35 `0x26/0x0004`), **SL-HDR** (`ETSI TS 103 433`), **SDR** (`BT.709`) | **Apple**: `AVSampleBufferDisplayLayer` + `CAMetalLayer` EDR (`rgba16Float`, `ITU_R_2100_HLG` / `SMPTE_ST_2084_PQ`, `MasteringDisplayColorVolume`, `ContentLightLevelInfo`)<br>**Android / TV**: `MediaFormat` `COLOR_STANDARD_BT2020` + `COLOR_TRANSFER_ST2084`/`HLG` + `KEY_HDR_STATIC_INFO` + Dolby Vision `MediaCodec`<br>**Linux & Windows**: VA-API / NVDEC / V4L2 & Direct3D 11 (`D3D11VA`) 10-bit surfaces |
+| **Video Codecs** | **H.264 / AVC**, **H.265 / HEVC** (8-bit & 10-bit Main10, progressive & `1080i` interlaced), **AV1** (`OBU_SEQUENCE_HEADER` + `OBU_METADATA` + `av1C`) | Hardware `VideoToolbox` (Apple), hardware-only `MediaCodec` (Android), `vah264dec`/`vah265dec`/`vaav1dec` (Linux), `D3D11VA` MFTs (Windows) |
+| **Broadcast & Surround Audio** | **AAC-LC**, **HE-AAC v1 (`SBR`)**, **HE-AAC v2 (`SBR + PS`, ADTS & DVB `0x11` `LOAS/LATM`)**, **Dolby Digital (`AC-3`)**, **Dolby Digital Plus (`E-AC-3`)**, **Dolby Atmos (`E-AC-3 JOC`)**, **Dolby AC-4** (`ETSI TS 103 190`), **DTS**, **DTS-HD Master / High-Res**, **Dolby TrueHD**, **MP2**, **MP3** | Apple `CoreAudio` (`AVSampleBufferAudioRenderer` + IEC 61937/fallback), Android `MediaCodec` / IEC 61937 HDMI passthrough (`ENCODING_AC3`, `E_AC3_JOC`, `AC4`, `DTS`, `DTS_HD`, `DOLBY_TRUEHD`), Linux GStreamer `appsrc`, Windows `WASAPI` / MF |
+| **Lossless & Low-Latency Audio** | **FLAC** (16/24-bit `0xFFF8` + `STREAMINFO`), **Opus** (`RFC 7845` / MPEG-TS `Opus` descriptor), **LPCM** (16/20/24-bit Broadcast / Blu-ray HDMV & raw 16-bit LE) | Zero-copy PCM / `CoreAudio` / direct Android `AudioTrack` LPCM / GStreamer `S16LE` |
 
 ---
 

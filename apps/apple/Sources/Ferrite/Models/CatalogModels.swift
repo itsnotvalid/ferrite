@@ -136,6 +136,7 @@ public struct HlsIngestResponse: Decodable, Sendable {
     public let kind: String
     public let uri: String?
     public let bandwidth: UInt64?
+    public let videoRange: String?
     public let reason: String?
     public let targetDuration: Double?
     public let isEndlist: Bool?
@@ -148,6 +149,66 @@ public enum EnginePreference: String, CaseIterable, Identifiable, Sendable {
     case forceAVPlayer = "Force AVPlayer"
 
     public var id: String { rawValue }
+}
+
+public enum HdrModePreference: String, CaseIterable, Identifiable, Sendable {
+    case auto = "Auto HDR / EDR"
+    case preferDolbyVision = "Prefer Dolby Vision"
+    case preferHdr10 = "Prefer HDR10 / PQ"
+    case preferHlg = "Prefer HLG"
+    case forceSdr = "Force SDR"
+
+    public var id: String { rawValue }
+
+    public var code: String {
+        switch self {
+        case .auto:
+            return "auto"
+        case .preferDolbyVision:
+            return "dolby_vision"
+        case .preferHdr10:
+            return "hdr10"
+        case .preferHlg:
+            return "hlg"
+        case .forceSdr:
+            return "sdr"
+        }
+    }
+
+    public static func fromCode(_ raw: String) -> HdrModePreference {
+        switch raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+        case "dolby_vision", "dv", "dovi":
+            return .preferDolbyVision
+        case "hdr10", "hdr10+", "pq":
+            return .preferHdr10
+        case "hlg":
+            return .preferHlg
+        case "sdr", "force_sdr":
+            return .forceSdr
+        default:
+            return .auto
+        }
+    }
+}
+
+public struct AudioTrackItem: Codable, Identifiable, Equatable, Hashable, Sendable {
+    public var id: Int { index }
+    public let index: Int
+    public let pid: UInt16
+    public let codecId: UInt32
+    public let codec: String
+    public let language: String?
+    public let isAtmos: Bool
+
+    public var displayTitle: String {
+        let lang = (language?.isEmpty == false) ? language!.uppercased() : "Track \(index + 1)"
+        return "\(lang) · \(codec)"
+    }
+}
+
+public struct AudioTrackListResponse: Decodable, Sendable {
+    public let selectedIndex: Int
+    public let tracks: [AudioTrackItem]
 }
 
 public enum ActiveEngineKind: String, Sendable {
@@ -165,6 +226,7 @@ public struct PlaybackDiagnostics: Sendable {
     public var bitDepth: UInt8 = 0
     public var isInterlaced: Bool = false
     public var usingMetalDeinterlacer: Bool = false
+    public var hdrBadge: String = ""
     public var audioSummary: String = "—"
     public var playbackRate: Float = 1.0
     public var bufferedMs: Double = 0
@@ -176,7 +238,10 @@ public struct PlaybackDiagnostics: Sendable {
     public var resolutionSummary: String {
         guard width > 0 && height > 0 else { return "—" }
         let scan = isInterlaced ? (usingMetalDeinterlacer ? "i→p Metal" : "i") : "p"
-        let depth = bitDepth > 8 ? " · \(bitDepth)-bit HDR" : ""
+        if !hdrBadge.isEmpty {
+            return "\(width)×\(height)\(scan) · \(bitDepth)-bit · \(hdrBadge)"
+        }
+        let depth = bitDepth > 8 ? " · \(bitDepth)-bit" : ""
         return "\(width)×\(height)\(scan)\(depth)"
     }
 }
@@ -186,6 +251,8 @@ public struct AppSettingsRecord: Codable, Equatable, Sendable {
     public var mcpPort: Int
     public var mcpAllowLan: Bool
     public var enginePreference: String
+    public var hdrPreference: String?
+    public var preferredAudioLanguage: String?
     public var defaultVolume: Float
     public var liveSnapshotsEnabled: Bool
     public var showDiagnosticsHud: Bool
@@ -202,6 +269,8 @@ public struct McpCommandRecord: Decodable, Sendable {
     public let volume: Double?
     public let muted: Bool?
     public let enginePreference: String?
+    public let hdrPreference: String?
+    public let audioTrackIndex: Int?
     public let multiViewEnabled: Bool?
     public let focusedSlot: Int?
     public let showDiagnosticsHud: Bool?
@@ -225,6 +294,7 @@ public struct McpPlayerStatusPayload: Encodable, Sendable {
     public let isMuted: Bool
     public let volume: Float
     public let enginePreference: String
+    public let hdrPreference: String
     public let activeEngine: String
     public let multiViewEnabled: Bool
     public let focusedSlot: Int
@@ -238,4 +308,7 @@ public struct McpPlayerStatusPayload: Encodable, Sendable {
     public let catchupTitle: String?
     public let bitrateMbps: Double
     public let resolution: String?
+    public let hdrFormat: String?
+    public let audioCodec: String?
+    public let audioTrackIndex: Int
 }

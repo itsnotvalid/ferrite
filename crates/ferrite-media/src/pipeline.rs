@@ -5,7 +5,7 @@ use crate::audio::{BroadcastAudioFramer, NormalizedAudioFrame};
 use crate::flv::FlvDemuxer;
 use crate::probe::{probe_stream, ContainerFormat, EngineRoute, FallbackReason};
 use crate::rtp_udp::{RtpReorderBuffer, RtpReorderStats};
-use crate::ts::{DemuxPacket, MpegTsDemuxer, TsDemuxStats};
+use crate::ts::{AudioTrackInfo, DemuxPacket, MpegTsDemuxer, TsDemuxStats};
 use crate::video::{NormalizedVideoFrame, VideoBitstreamNormalizer};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -66,9 +66,10 @@ enum ActiveDemuxMode {
 
 /// Unified push/datagram media session supporting:
 /// - Raw HTTP-TS, HLS-TS, and disguised-image TS segments
-/// - HTTP-FLV & Enhanced RTMP/FLV (`AVC` + `hvc1` `HEVC` + `AAC`/`MP3`)
+/// - HTTP-FLV & Enhanced RTMP/FLV (`AVC`, `HEVC`, `AV1`, `Dolby Vision`, + `AAC`/`HE-AAC`/`E-AC-3`/`AC-4`/`Opus`/`FLAC`/`MP3`/`LPCM`)
 /// - UDP / RTP multicast & unicast datagrams with 16-bit sequence reordering
-/// - Multi-codec broadcast audio (`AAC-LC`, `AC-3`, `E-AC-3`, `MP2`, `MP3`)
+/// - 7 HDR electro-optical & dynamic formats (`SDR`, `HLG`, `HDR10`, `HDR10+`, `Dolby Vision`, `HDR Vivid`, `SL-HDR`)
+/// - 15 audio formats + multi-track MPEG-TS PMT audio discovery and live track switching
 pub struct TsMediaSession {
     url: String,
     mode: ActiveDemuxMode,
@@ -95,6 +96,27 @@ impl TsMediaSession {
             bytes_received: 0,
             video_frames_emitted: 0,
             audio_frames_emitted: 0,
+        }
+    }
+
+    pub fn audio_tracks(&self) -> &[AudioTrackInfo] {
+        self.demuxer.audio_tracks()
+    }
+
+    pub fn selected_audio_track(&self) -> usize {
+        self.demuxer.selected_audio_track()
+    }
+
+    /// Switches active MPEG-TS audio demuxing & framing to `index` in `audio_tracks()`.
+    pub fn select_audio_track(&mut self, index: usize) -> bool {
+        if self.demuxer.select_audio_track(index) {
+            self.audio_framer.reset();
+            if let Some(track) = self.demuxer.audio_tracks().get(index) {
+                self.audio_framer.set_atmos_hint(track.is_atmos);
+            }
+            true
+        } else {
+            false
         }
     }
 
@@ -223,6 +245,8 @@ impl TsMediaSession {
                     codec,
                     pts_90k,
                     dts_90k,
+                    is_dolby_vision,
+                    dv_profile,
                     payload,
                 } => {
                     let norm = match self.video_norm {
@@ -231,6 +255,9 @@ impl TsMediaSession {
                             .video_norm
                             .insert(VideoBitstreamNormalizer::new(codec)),
                     };
+                    if is_dolby_vision || dv_profile.is_some() {
+                        norm.set_dolby_vision_hint(dv_profile);
+                    }
                     if let Some(frame) = norm.push_annex_b_access_unit(&payload, pts_90k, dts_90k) {
                         self.video_frames_emitted += 1;
                         events.push(PipelineEvent::VideoFrame(frame));

@@ -299,6 +299,7 @@ pub fn run_linux_desktop_app() -> Result<(), String> {
         hud_label: ptr::null_mut(),
         now_label: ptr::null_mut(),
     });
+    ctx.player.set_hdr_preference(&settings.hdr_preference);
     if settings.mcp_enabled {
         set_linux_mcp_enabled(&mut ctx, true);
     }
@@ -513,6 +514,24 @@ unsafe extern "C" fn on_app_activate(app: *mut GtkApplication, user_data: *mut c
         ptr::null(),
         0,
     );
+    let btn_audio = (gtk.gtk_button_new_with_label)(CString::new("Audio").unwrap().as_ptr());
+    (gtk.g_signal_connect_data)(
+        btn_audio as *mut c_void,
+        CString::new("clicked").unwrap().as_ptr(),
+        on_audio_track_clicked as *const c_void,
+        user_data,
+        ptr::null(),
+        0,
+    );
+    let btn_hdr = (gtk.gtk_button_new_with_label)(CString::new("HDR").unwrap().as_ptr());
+    (gtk.g_signal_connect_data)(
+        btn_hdr as *mut c_void,
+        CString::new("clicked").unwrap().as_ptr(),
+        on_hdr_mode_clicked as *const c_void,
+        user_data,
+        ptr::null(),
+        0,
+    );
 
     let now_lbl = (gtk.gtk_label_new)(CString::new("Select a channel to start watching").unwrap().as_ptr());
     (gtk.gtk_label_set_xalign)(now_lbl, 0.0);
@@ -523,6 +542,8 @@ unsafe extern "C" fn on_app_activate(app: *mut GtkApplication, user_data: *mut c
     (gtk.gtk_box_append)(ctrl_bar, btn_prev);
     (gtk.gtk_box_append)(ctrl_bar, btn_next);
     (gtk.gtk_box_append)(ctrl_bar, btn_fav);
+    (gtk.gtk_box_append)(ctrl_bar, btn_audio);
+    (gtk.gtk_box_append)(ctrl_bar, btn_hdr);
     (gtk.gtk_box_append)(ctrl_bar, now_lbl);
     (gtk.gtk_box_append)(stage_col, ctrl_bar);
 
@@ -892,6 +913,61 @@ unsafe extern "C" fn on_fav_clicked(_btn: *mut GtkWidget, user_data: *mut c_void
     }
 }
 
+unsafe extern "C" fn on_audio_track_clicked(_btn: *mut GtkWidget, user_data: *mut c_void) {
+    let Ok(gtk) = GtkApi::get() else { return };
+    let ctx = &mut *(user_data as *mut LinuxGuiContext);
+    let tracks = ctx.player.audio_tracks();
+    if tracks.is_empty() {
+        if let Ok(cs) = CString::new("Audio: Default stream track") {
+            (gtk.gtk_label_set_text)(ctx.now_label, cs.as_ptr());
+        }
+        return;
+    }
+    let cur_idx = ctx
+        .player
+        .hud
+        .lock()
+        .map(|h| h.audio_track_index)
+        .unwrap_or(0);
+    let next_idx = (cur_idx + 1) % tracks.len();
+    ctx.player.select_audio_track(next_idx);
+    if let Some(tr) = tracks.get(next_idx) {
+        let lang = tr.language.as_deref().unwrap_or("UND");
+        let msg = format!(
+            "Audio Track {}/{}: {} · {} (PID {})",
+            next_idx + 1,
+            tracks.len(),
+            lang.to_ascii_uppercase(),
+            tr.codec.display_name(),
+            tr.pid
+        );
+        if let Ok(cs) = CString::new(msg) {
+            (gtk.gtk_label_set_text)(ctx.now_label, cs.as_ptr());
+        }
+    }
+}
+
+unsafe extern "C" fn on_hdr_mode_clicked(_btn: *mut GtkWidget, user_data: *mut c_void) {
+    let Ok(gtk) = GtkApi::get() else { return };
+    let ctx = &mut *(user_data as *mut LinuxGuiContext);
+    let modes = ["auto", "dolby_vision", "hdr10", "hlg", "sdr"];
+    let cur = ctx.player.hdr_preference();
+    let cur_pos = modes.iter().position(|m| *m == cur).unwrap_or(0);
+    let next_mode = modes[(cur_pos + 1) % modes.len()];
+    ctx.player.set_hdr_preference(next_mode);
+    if let Ok(guard) = ctx.store.lock() {
+        let _ = guard.set_setting("hdr_preference", next_mode);
+    }
+    if let Ok(cs) = CString::new(format!("HDR Preference: {}", next_mode)) {
+        (gtk.gtk_label_set_text)(ctx.now_label, cs.as_ptr());
+    }
+    if let Some(cid) = ctx.selected_channel_id {
+        if let Some(ch) = ctx.channels.iter().find(|c| c.id == cid).cloned() {
+            play_channel_record(gtk, ctx, ch, Some(ctx.active_route_idx));
+        }
+    }
+}
+
 unsafe fn drain_linux_mcp_commands(gtk: &GtkApi, ctx: &mut LinuxGuiContext) {
     let raw_json = match &ctx.mcp_server {
         Some(srv) => srv.poll_commands_json(),
@@ -969,6 +1045,15 @@ unsafe fn drain_linux_mcp_commands(gtk: &GtkApi, ctx: &mut LinuxGuiContext) {
                             if let Some(hud) = obj.get("showDiagnosticsHud").and_then(|v| v.as_bool()) {
                                 ctx.show_hud = hud;
                             }
+                            if let Some(hdr_p) = obj.get("hdrPreference").and_then(|v| v.as_str()) {
+                                ctx.player.set_hdr_preference(hdr_p);
+                                if let Ok(guard) = ctx.store.lock() {
+                                    let _ = guard.set_setting("hdr_preference", hdr_p);
+                                }
+                            }
+                            if let Some(t_idx) = obj.get("audioTrackIndex").and_then(|v| v.as_flexible_i64()) {
+                                ctx.player.select_audio_track(t_idx.max(0) as usize);
+                            }
                             if let Some(r_idx) = obj.get("routeIndex").and_then(|v| v.as_flexible_i64()) {
                                 if let Some(cid) = ctx.selected_channel_id {
                                     if let Some(ch) = ctx.channels.iter().find(|c| c.id == cid).cloned() {
@@ -1022,6 +1107,9 @@ unsafe fn drain_linux_mcp_commands(gtk: &GtkApi, ctx: &mut LinuxGuiContext) {
                                 if let Some(hud) = st.get("showDiagnosticsHud").and_then(|v| v.as_bool()) {
                                     ctx.show_hud = hud;
                                 }
+                                if let Some(hdr_p) = st.get("hdrPreference").and_then(|v| v.as_str()) {
+                                    ctx.player.set_hdr_preference(hdr_p);
+                                }
                             }
                         }
                         _ => {}
@@ -1035,7 +1123,7 @@ unsafe fn drain_linux_mcp_commands(gtk: &GtkApi, ctx: &mut LinuxGuiContext) {
         let cur_ch = ctx
             .selected_channel_id
             .and_then(|cid| ctx.channels.iter().find(|c| c.id == cid));
-        let (eng, br, res) = ctx
+        let (eng, br, res, hdr_fmt, aud_codec, aud_idx) = ctx
             .player
             .hud
             .lock()
@@ -1048,15 +1136,27 @@ unsafe fn drain_linux_mcp_commands(gtk: &GtkApi, ctx: &mut LinuxGuiContext) {
                     } else {
                         Some(h.video_summary.clone())
                     },
+                    if h.hdr_format.is_empty() {
+                        None
+                    } else {
+                        Some(h.hdr_format.clone())
+                    },
+                    if h.audio_codec_name.is_empty() {
+                        None
+                    } else {
+                        Some(h.audio_codec_name.clone())
+                    },
+                    h.audio_track_index,
                 )
             })
-            .unwrap_or_else(|_| ("IDLE".to_string(), 0.0, None));
+            .unwrap_or_else(|_| ("IDLE".to_string(), 0.0, None, None, None, 0));
 
         let snap = McpPlayerSnapshot {
             is_playing: ctx.is_playing,
             is_muted: false,
             volume: 1.0,
             engine_preference: "auto".to_string(),
+            hdr_preference: ctx.player.hdr_preference(),
             active_engine: eng,
             is_multiview: false,
             focused_slot: 0,
@@ -1070,6 +1170,9 @@ unsafe fn drain_linux_mcp_commands(gtk: &GtkApi, ctx: &mut LinuxGuiContext) {
             catchup_title: None,
             bitrate_mbps: br,
             resolution: res,
+            hdr_format: hdr_fmt,
+            audio_codec: aud_codec,
+            audio_track_index: aud_idx,
         };
         let mut status_json = String::new();
         snap.to_json(&mut status_json);

@@ -15,13 +15,33 @@ extern "C" {
 // Video codec identifiers
 #define FERRITE_VIDEO_CODEC_H264 1
 #define FERRITE_VIDEO_CODEC_HEVC 2
+#define FERRITE_VIDEO_CODEC_AV1  3
+
+// High Dynamic Range (HDR) electro-optical & dynamic metadata format identifiers
+#define FERRITE_HDR_FORMAT_SDR          0
+#define FERRITE_HDR_FORMAT_HLG          1
+#define FERRITE_HDR_FORMAT_HDR10        2
+#define FERRITE_HDR_FORMAT_HDR10_PLUS   3
+#define FERRITE_HDR_FORMAT_DOLBY_VISION 4
+#define FERRITE_HDR_FORMAT_HDR_VIVID    5
+#define FERRITE_HDR_FORMAT_SL_HDR       6
 
 // Audio codec identifiers
-#define FERRITE_AUDIO_CODEC_AAC_LC 1
-#define FERRITE_AUDIO_CODEC_MP2    2
-#define FERRITE_AUDIO_CODEC_MP3    3
-#define FERRITE_AUDIO_CODEC_AC3    4
-#define FERRITE_AUDIO_CODEC_EAC3   5
+#define FERRITE_AUDIO_CODEC_AAC_LC     1
+#define FERRITE_AUDIO_CODEC_MP2        2
+#define FERRITE_AUDIO_CODEC_MP3        3
+#define FERRITE_AUDIO_CODEC_AC3        4
+#define FERRITE_AUDIO_CODEC_EAC3       5
+#define FERRITE_AUDIO_CODEC_EAC3_ATMOS 6
+#define FERRITE_AUDIO_CODEC_HE_AAC_V1  7
+#define FERRITE_AUDIO_CODEC_HE_AAC_V2  8
+#define FERRITE_AUDIO_CODEC_AC4        9
+#define FERRITE_AUDIO_CODEC_DTS        10
+#define FERRITE_AUDIO_CODEC_DTS_HD     11
+#define FERRITE_AUDIO_CODEC_FLAC       12
+#define FERRITE_AUDIO_CODEC_OPUS       13
+#define FERRITE_AUDIO_CODEC_LPCM       14
+#define FERRITE_AUDIO_CODEC_TRUEHD     15
 
 // Probe route codes
 #define FERRITE_ROUTE_NATIVE_FALLBACK 0
@@ -45,6 +65,22 @@ typedef struct FerriteDemuxStats {
     uint64_t audio_frames;
 } FerriteDemuxStats;
 
+typedef struct FerriteVideoHdrMetadata {
+    uint32_t hdr_format;
+    uint8_t dolby_vision_profile;
+    uint8_t color_primaries;
+    uint8_t transfer_characteristics;
+    uint8_t matrix_coefficients;
+    bool full_range;
+    bool has_mdcv;
+    uint8_t mdcv_24b[24];
+    bool has_cll;
+    uint8_t cll_4b[4];
+    uint32_t max_mastering_nits;
+    uint16_t max_cll;
+    uint16_t max_fall;
+} FerriteVideoHdrMetadata;
+
 typedef struct FerriteMediaCallbacks {
     void *user_ctx;
 
@@ -55,6 +91,7 @@ typedef struct FerriteMediaCallbacks {
         uint32_t height,
         uint8_t bit_depth,
         bool is_interlaced,
+        const FerriteVideoHdrMetadata *hdr_meta,
         const uint8_t *const *param_set_ptrs,
         const size_t *param_set_sizes,
         size_t param_set_count
@@ -133,6 +170,11 @@ float ferrite_media_session_recommended_rate(
     double dt_secs
 );
 FerriteDemuxStats ferrite_media_session_stats(const FerriteMediaSessionHandle *handle);
+char *ferrite_media_session_audio_tracks_json(const FerriteMediaSessionHandle *handle);
+int32_t ferrite_media_session_select_audio_track(
+    FerriteMediaSessionHandle *handle,
+    size_t track_index
+);
 void ferrite_media_session_free(FerriteMediaSessionHandle *handle);
 
 // Native UDP / RTP Multicast & Unicast Socket Session
@@ -147,6 +189,11 @@ float ferrite_udp_session_recommended_rate(
     double dt_secs
 );
 FerriteDemuxStats ferrite_udp_session_stats(const FerriteUdpSessionHandle *handle);
+char *ferrite_udp_session_audio_tracks_json(const FerriteUdpSessionHandle *handle);
+int32_t ferrite_udp_session_select_audio_track(
+    FerriteUdpSessionHandle *handle,
+    size_t track_index
+);
 void ferrite_udp_session_stop(FerriteUdpSessionHandle *handle);
 
 // HLS Manifest & Sliding-Window Live Segment Session
@@ -156,6 +203,13 @@ char *ferrite_hls_session_ingest_json(
     const char *manifest_url,
     const char *manifest_text,
     uint64_t max_bandwidth_bps
+);
+char *ferrite_hls_session_ingest_with_hdr_json(
+    FerriteHlsSessionHandle *handle,
+    const char *manifest_url,
+    const char *manifest_text,
+    uint64_t max_bandwidth_bps,
+    const char *hdr_preference
 );
 void ferrite_hls_session_free(FerriteHlsSessionHandle *handle);
 

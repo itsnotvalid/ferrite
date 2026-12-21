@@ -17,7 +17,10 @@ public protocol RustSampleBufferEngineDelegate: AnyObject {
         bitDepth: UInt8,
         isInterlaced: Bool,
         usingMetalDeinterlacer: Bool,
+        hdrBadge: String,
         audioSummary: String,
+        audioTracks: [AudioTrackItem],
+        selectedAudioTrackIndex: Int,
         rate: Float,
         bufferedMs: Double,
         bitrateMbps: Double,
@@ -28,10 +31,10 @@ public protocol RustSampleBufferEngineDelegate: AnyObject {
 }
 
 /// Low-latency custom playback engine supporting:
-/// - HTTP-TS, HLS-TS, HTTP-FLV (`AVC` + Enhanced `hvc1` `HEVC`), and native UDP/RTP Multicast sockets
-/// - Progressive direct WindowServer plane (`AVSampleBufferVideoRenderer`) + Native PiP
+/// - HTTP-TS, HLS-TS, HTTP-FLV (`AVC`, `HEVC`, `AV1`, `Dolby Vision`), and native UDP/RTP Multicast sockets
+/// - Progressive direct WindowServer EDR plane (`AVSampleBufferVideoRenderer`) + HDR10 / HDR10+ / HLG / Dolby Vision / HDR Vivid + Native PiP
 /// - Interlaced 1080i automatic GPU motion-adaptive deinterlacing (`MetalDeinterlaceEngine`)
-/// - Multi-codec broadcast audio (`AAC-LC`, `AC-3`, `E-AC-3`, `MP2`, `MP3`)
+/// - 12 native CoreAudio formats (`AAC-LC`, `HE-AAC v1/v2`, `AC-3`, `E-AC-3`, `Dolby Atmos JOC`, `AC-4`, `FLAC`, `Opus`, `LPCM`, `MP2`, `MP3`) + live PMT multi-track switching
 public final class RustSampleBufferEngine: NSObject {
     public let displayLayer = AVSampleBufferDisplayLayer()
     public let metalDeinterlacer = MetalDeinterlaceEngine()
@@ -60,6 +63,7 @@ public final class RustSampleBufferEngine: NSObject {
 
     private var videoFormatDesc: CMVideoFormatDescription?
     private var audioFormatDesc: CMAudioFormatDescription?
+    private var hdrMode: HdrModePreference = .auto
 
     private var videoCodecLabel: String = "—"
     private var videoWidth: UInt32 = 0
@@ -67,6 +71,7 @@ public final class RustSampleBufferEngine: NSObject {
     private var videoBitDepth: UInt8 = 0
     private var videoInterlaced: Bool = false
     private var useMetalPath: Bool = false
+    private var hdrBadgeLabel: String = ""
     private var audioSummaryLabel: String = "—"
 
     private var startTimestamp: CFTimeInterval = 0
@@ -87,6 +92,9 @@ public final class RustSampleBufferEngine: NSObject {
         try? AVAudioSession.sharedInstance().setActive(true)
         #endif
         displayLayer.videoGravity = .resizeAspect
+        #if os(macOS) || os(iOS)
+        displayLayer.wantsExtendedDynamicRangeContent = true
+        #endif
         audioRenderer.audioTimePitchAlgorithm = .timeDomain
         synchronizer.addRenderer(displayLayer.sampleBufferRenderer)
         synchronizer.addRenderer(audioRenderer)
@@ -132,11 +140,17 @@ public final class RustSampleBufferEngine: NSObject {
         mode: Int32,
         userAgent: String?,
         referer: String?,
+        hdrPreference: HdrModePreference = .auto,
         targetBufferMs: Double = 550.0
     ) {
+        #if os(macOS) || os(iOS)
+        displayLayer.wantsExtendedDynamicRangeContent = (hdrPreference != .forceSdr)
+        #endif
+
         mediaQueue.async { [weak self] in
             guard let self else { return }
             self.teardownLocked()
+            self.hdrMode = hdrPreference
 
             self.startTimestamp = CACurrentMediaTime()
             self.lastMetricsTimestamp = self.startTimestamp
@@ -170,13 +184,34 @@ public final class RustSampleBufferEngine: NSObject {
             }
 
             if mode == FERRITE_ROUTE_RUST_HLS {
-                self.startHlsLoopLocked(manifestURL: url, userAgent: userAgent, referer: referer)
+                self.startHlsLoopLocked(
+                    manifestURL: url,
+                    userAgent: userAgent,
+                    referer: referer,
+                    hdrPreferenceCode: hdrPreference.code
+                )
             } else {
                 var req = URLRequest(url: url)
                 Self.applyCustomHeaders(&req, userAgent: userAgent, referer: referer)
                 let task = self.urlSession.dataTask(with: req)
                 self.activeDataTask = task
                 task.resume()
+            }
+        }
+    }
+
+    public func selectAudioTrack(_ index: Int) {
+        mediaQueue.async { [weak self] in
+            guard let self, index >= 0 else { return }
+            var switched = false
+            if let h = self.sessionHandle {
+                switched = (ferrite_media_session_select_audio_track(h, index) == 0)
+            } else if let u = self.udpSessionHandle {
+                switched = (ferrite_udp_session_select_audio_track(u, index) == 0)
+            }
+            if switched {
+                self.audioRenderer.flush()
+                self.audioFormatDesc = nil
             }
         }
     }
@@ -256,6 +291,7 @@ public final class RustSampleBufferEngine: NSObject {
         videoBitDepth = 0
         videoInterlaced = false
         useMetalPath = false
+        hdrBadgeLabel = ""
         audioSummaryLabel = "—"
     }
 
@@ -273,7 +309,12 @@ public final class RustSampleBufferEngine: NSObject {
 
     // MARK: - Low-Latency HLS-TS Driver
 
-    private func startHlsLoopLocked(manifestURL: URL, userAgent: String?, referer: String?) {
+    private func startHlsLoopLocked(
+        manifestURL: URL,
+        userAgent: String?,
+        referer: String?,
+        hdrPreferenceCode: String
+    ) {
         hlsLoopTask = Task.detached(priority: .userInitiated) { [weak self] in
             guard let hlsHandle = ferrite_hls_session_new(2) else { return }
             defer { ferrite_hls_session_free(hlsHandle) }
@@ -298,7 +339,9 @@ public final class RustSampleBufferEngine: NSObject {
 
                     let rawPtr = currentManifestURL.absoluteString.withCString { uCStr in
                         mText.withCString { tCStr in
-                            ferrite_hls_session_ingest_json(hlsHandle, uCStr, tCStr, 0)
+                            hdrPreferenceCode.withCString { hdrCStr in
+                                ferrite_hls_session_ingest_with_hdr_json(hlsHandle, uCStr, tCStr, 0, hdrCStr)
+                            }
                         }
                     }
                     guard let rawPtr else { return }
@@ -384,10 +427,28 @@ public final class RustSampleBufferEngine: NSObject {
         }
 
         let stats: FerriteDemuxStats
+        var audioTracks: [AudioTrackItem] = []
+        var selectedAudioIdx = 0
         if let h = sessionHandle {
             stats = ferrite_media_session_stats(h)
+            if let tPtr = ferrite_media_session_audio_tracks_json(h) {
+                let raw = String(cString: tPtr)
+                ferrite_string_free(tPtr)
+                if let resp = try? JSONDecoder().decode(AudioTrackListResponse.self, from: Data(raw.utf8)) {
+                    audioTracks = resp.tracks
+                    selectedAudioIdx = resp.selectedIndex
+                }
+            }
         } else if let u = udpSessionHandle {
             stats = ferrite_udp_session_stats(u)
+            if let tPtr = ferrite_udp_session_audio_tracks_json(u) {
+                let raw = String(cString: tPtr)
+                ferrite_string_free(tPtr)
+                if let resp = try? JSONDecoder().decode(AudioTrackListResponse.self, from: Data(raw.utf8)) {
+                    audioTracks = resp.tracks
+                    selectedAudioIdx = resp.selectedIndex
+                }
+            }
         } else {
             return
         }
@@ -428,6 +489,7 @@ public final class RustSampleBufferEngine: NSObject {
         let depth = videoBitDepth
         let interlaced = videoInterlaced
         let metal = useMetalPath
+        let hdr = hdrBadgeLabel
         let audio = audioSummaryLabel
 
         DispatchQueue.main.async { [weak self] in
@@ -439,7 +501,10 @@ public final class RustSampleBufferEngine: NSObject {
                 bitDepth: depth,
                 isInterlaced: interlaced,
                 usingMetalDeinterlacer: metal,
+                hdrBadge: hdr,
                 audioSummary: audio,
+                audioTracks: audioTracks,
+                selectedAudioTrackIndex: selectedAudioIdx,
                 rate: activeRate,
                 bufferedMs: bufferedMs,
                 bitrateMbps: mbps,
@@ -456,27 +521,58 @@ public final class RustSampleBufferEngine: NSObject {
         height: UInt32,
         bitDepth: UInt8,
         isInterlaced: Bool,
+        hdrMeta: UnsafePointer<FerriteVideoHdrMetadata>?,
         paramPtrs: UnsafePointer<UnsafePointer<UInt8>?>,
         paramSizes: UnsafePointer<Int>,
         paramCount: Int
     ) {
-        videoCodecLabel = Int32(codecId) == FERRITE_VIDEO_CODEC_HEVC ? "HEVC (H.265)" : "AVC (H.264)"
+        switch Int32(codecId) {
+        case FERRITE_VIDEO_CODEC_HEVC:
+            videoCodecLabel = "HEVC (H.265)"
+        case FERRITE_VIDEO_CODEC_AV1:
+            videoCodecLabel = "AV1 (HW)"
+        default:
+            videoCodecLabel = "AVC (H.264)"
+        }
         videoWidth = width
         videoHeight = height
         videoBitDepth = bitDepth
         videoInterlaced = isInterlaced
 
+        let forceSdr = (hdrMode == .forceSdr)
+        hdrBadgeLabel = CMSampleBufferBuilder.hdrBadge(
+            from: hdrMeta,
+            bitDepth: bitDepth,
+            forceSdr: forceSdr
+        )
+
         let desc = CMSampleBufferBuilder.makeVideoFormatDescription(
             codecId: codecId,
+            width: width,
+            height: height,
+            hdrMeta: hdrMeta,
+            forceSdrToneMap: forceSdr,
             paramSetPtrs: paramPtrs,
             paramSetSizes: paramSizes,
             paramSetCount: paramCount
         )
+        if desc == nil && Int32(codecId) == FERRITE_VIDEO_CODEC_AV1 {
+            notifyFallback("av1_no_hw_decoder")
+            return
+        }
         videoFormatDesc = desc
 
-        // Route 1080i interlaced streams automatically through Metal motion-adaptive deinterlacer!
+        let isHdr = !forceSdr && (hdrMeta.map { Int32($0.pointee.hdr_format) != FERRITE_HDR_FORMAT_SDR } ?? false)
+        let isHlg = hdrMeta.map {
+            Int32($0.pointee.hdr_format) == FERRITE_HDR_FORMAT_HLG || $0.pointee.transfer_characteristics == 18
+        } ?? false
+
         if isInterlaced, let desc, metalDeinterlacer.isAvailable {
-            useMetalPath = metalDeinterlacer.configure(formatDescription: desc)
+            useMetalPath = metalDeinterlacer.configure(
+                formatDescription: desc,
+                isHdr: isHdr,
+                isHlg: isHlg
+            )
         } else {
             useMetalPath = false
         }
@@ -535,6 +631,10 @@ public final class RustSampleBufferEngine: NSObject {
     ) {
         let codecName = CMSampleBufferBuilder.audioCodecDisplayName(codecId)
         audioSummaryLabel = "\(codecName) · \(sampleRate / 1000) kHz · \(channels)ch"
+        if !CMSampleBufferBuilder.isAppleAudioToolboxSupported(codecId) {
+            audioFormatDesc = nil
+            return
+        }
         audioFormatDesc = CMSampleBufferBuilder.makeAudioFormatDescription(
             codecId: codecId,
             sampleRate: sampleRate,
@@ -608,13 +708,15 @@ extension RustSampleBufferEngine: URLSessionDataDelegate {
         }
         if let mime = response.mimeType?.lowercased(), mime.contains("mpegurl") {
             let originalReq = dataTask.originalRequest
+            let currentHdr = hdrMode
             completionHandler(.cancel)
             if let url = response.url ?? originalReq?.url {
                 start(
                     url: url,
                     mode: FERRITE_ROUTE_RUST_HLS,
                     userAgent: originalReq?.value(forHTTPHeaderField: "User-Agent"),
-                    referer: originalReq?.value(forHTTPHeaderField: "Referer")
+                    referer: originalReq?.value(forHTTPHeaderField: "Referer"),
+                    hdrPreference: currentHdr
                 )
             }
             return
@@ -691,6 +793,7 @@ private func rustOnVideoFormatCallback(
     height: UInt32,
     bitDepth: UInt8,
     isInterlaced: Bool,
+    hdrMeta: UnsafePointer<FerriteVideoHdrMetadata>?,
     paramPtrs: UnsafePointer<UnsafePointer<UInt8>?>?,
     paramSizes: UnsafePointer<Int>?,
     paramCount: Int
@@ -703,6 +806,7 @@ private func rustOnVideoFormatCallback(
         height: height,
         bitDepth: bitDepth,
         isInterlaced: isInterlaced,
+        hdrMeta: hdrMeta,
         paramPtrs: paramPtrs,
         paramSizes: paramSizes,
         paramCount: paramCount

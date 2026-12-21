@@ -78,11 +78,14 @@ public final class ChannelSnapshotService {
 
         let cbs = FerriteMediaCallbacks(
             user_ctx: collectorPtr,
-            on_video_format: { ctx, codecId, _, _, _, _, ptrs, sizes, count in
+            on_video_format: { ctx, codecId, width, height, _, _, hdrMeta, ptrs, sizes, count in
                 guard let ctx, let ptrs, let sizes else { return }
                 let col = Unmanaged<KeyframeCollector>.fromOpaque(ctx).takeUnretainedValue()
                 col.formatDesc = CMSampleBufferBuilder.makeVideoFormatDescription(
                     codecId: codecId,
+                    width: width,
+                    height: height,
+                    hdrMeta: hdrMeta,
                     paramSetPtrs: ptrs,
                     paramSetSizes: sizes,
                     paramSetCount: count

@@ -16,19 +16,38 @@ use std::thread::{self, JoinHandle};
 use ferrite_core::json::{parse_json, push_json_opt_str, push_json_str, JsonValue};
 use ferrite_core::{build_xtream_api_urls, run_stdio_proxy, CatalogStore, McpServer};
 use ferrite_media::{
-    parse_hls_manifest, probe_stream, select_best_variant, ContainerFormat, EngineRoute,
-    HlsLiveTracker, HlsManifest, LiveRateController, PipelineEvent, TsMediaSession, UdpEndpoint,
-    VideoCodec,
+    parse_hls_manifest, probe_stream, select_best_variant_with_hdr, AudioTrackInfo,
+    ContainerFormat, EngineRoute, HdrPreference, HlsLiveTracker, HlsManifest, LiveRateController,
+    PipelineEvent, TsMediaSession, UdpEndpoint, VideoFormat,
 };
 
 pub const FERRITE_VIDEO_CODEC_H264: u32 = 1;
 pub const FERRITE_VIDEO_CODEC_HEVC: u32 = 2;
+pub const FERRITE_VIDEO_CODEC_AV1: u32 = 3;
+
+pub const FERRITE_HDR_FORMAT_SDR: u32 = 0;
+pub const FERRITE_HDR_FORMAT_HLG: u32 = 1;
+pub const FERRITE_HDR_FORMAT_HDR10: u32 = 2;
+pub const FERRITE_HDR_FORMAT_HDR10_PLUS: u32 = 3;
+pub const FERRITE_HDR_FORMAT_DOLBY_VISION: u32 = 4;
+pub const FERRITE_HDR_FORMAT_HDR_VIVID: u32 = 5;
+pub const FERRITE_HDR_FORMAT_SL_HDR: u32 = 6;
 
 pub const FERRITE_AUDIO_CODEC_AAC_LC: u32 = 1;
 pub const FERRITE_AUDIO_CODEC_MP2: u32 = 2;
 pub const FERRITE_AUDIO_CODEC_MP3: u32 = 3;
 pub const FERRITE_AUDIO_CODEC_AC3: u32 = 4;
 pub const FERRITE_AUDIO_CODEC_EAC3: u32 = 5;
+pub const FERRITE_AUDIO_CODEC_EAC3_ATMOS: u32 = 6;
+pub const FERRITE_AUDIO_CODEC_HE_AAC_V1: u32 = 7;
+pub const FERRITE_AUDIO_CODEC_HE_AAC_V2: u32 = 8;
+pub const FERRITE_AUDIO_CODEC_AC4: u32 = 9;
+pub const FERRITE_AUDIO_CODEC_DTS: u32 = 10;
+pub const FERRITE_AUDIO_CODEC_DTS_HD: u32 = 11;
+pub const FERRITE_AUDIO_CODEC_FLAC: u32 = 12;
+pub const FERRITE_AUDIO_CODEC_OPUS: u32 = 13;
+pub const FERRITE_AUDIO_CODEC_LPCM: u32 = 14;
+pub const FERRITE_AUDIO_CODEC_TRUEHD: u32 = 15;
 
 pub const FERRITE_ROUTE_NATIVE_FALLBACK: i32 = 0;
 pub const FERRITE_ROUTE_RUST_MPEG_TS: i32 = 1;
@@ -56,6 +75,8 @@ pub struct FerriteHlsSessionHandle {
 pub struct FerriteUdpSessionHandle {
     stop_flag: Arc<AtomicBool>,
     shared_stats: Arc<Mutex<FerriteDemuxStats>>,
+    shared_tracks: Arc<Mutex<(usize, Vec<AudioTrackInfo>)>>,
+    pending_track_select: Arc<Mutex<Option<usize>>>,
     rate_ctrl: Mutex<LiveRateController>,
     worker: Option<JoinHandle<()>>,
 }
@@ -72,6 +93,46 @@ pub struct FerriteDemuxStats {
 }
 
 #[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct FerriteVideoHdrMetadata {
+    pub hdr_format: u32,
+    pub dolby_vision_profile: u8,
+    pub color_primaries: u8,
+    pub transfer_characteristics: u8,
+    pub matrix_coefficients: u8,
+    pub full_range: bool,
+    pub has_mdcv: bool,
+    pub mdcv_24b: [u8; 24],
+    pub has_cll: bool,
+    pub cll_4b: [u8; 4],
+    pub max_mastering_nits: u32,
+    pub max_cll: u16,
+    pub max_fall: u16,
+}
+
+impl FerriteVideoHdrMetadata {
+    fn from_video_format(fmt: &VideoFormat) -> Self {
+        let mdcv = fmt.hdr_static.mdcv_24b;
+        let cll = fmt.hdr_static.cll_4b_be();
+        Self {
+            hdr_format: fmt.hdr_format.ffi_id(),
+            dolby_vision_profile: fmt.dolby_vision_profile.unwrap_or(0),
+            color_primaries: fmt.colorimetry.color_primaries,
+            transfer_characteristics: fmt.colorimetry.transfer_characteristics,
+            matrix_coefficients: fmt.colorimetry.matrix_coefficients,
+            full_range: fmt.colorimetry.full_range,
+            has_mdcv: mdcv.is_some(),
+            mdcv_24b: mdcv.unwrap_or([0u8; 24]),
+            has_cll: cll.is_some(),
+            cll_4b: cll.unwrap_or([0u8; 4]),
+            max_mastering_nits: fmt.hdr_static.max_mastering_luminance_nits,
+            max_cll: fmt.hdr_static.max_cll,
+            max_fall: fmt.hdr_static.max_fall,
+        }
+    }
+}
+
+#[repr(C)]
 #[derive(Clone, Copy)]
 pub struct FerriteMediaCallbacks {
     pub user_ctx: *mut c_void,
@@ -83,6 +144,7 @@ pub struct FerriteMediaCallbacks {
             height: u32,
             bit_depth: u8,
             is_interlaced: bool,
+            hdr_meta: *const FerriteVideoHdrMetadata,
             param_set_ptrs: *const *const u8,
             param_set_sizes: *const usize,
             param_set_count: usize,
@@ -148,6 +210,32 @@ fn json_error(msg: &str) -> *mut c_char {
     push_json_str(&mut out, msg);
     out.push('}');
     into_c_string(out)
+}
+
+pub(crate) fn serialize_audio_tracks_json(selected_idx: usize, tracks: &[AudioTrackInfo]) -> String {
+    let mut out = String::from("{\"selectedIndex\":");
+    out.push_str(&selected_idx.to_string());
+    out.push_str(",\"tracks\":[");
+    for (i, t) in tracks.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        out.push_str("{\"index\":");
+        out.push_str(&t.index.to_string());
+        out.push_str(",\"pid\":");
+        out.push_str(&t.pid.to_string());
+        out.push_str(",\"codecId\":");
+        out.push_str(&t.codec.ffi_id().to_string());
+        out.push_str(",\"codec\":");
+        push_json_str(&mut out, t.codec.display_name());
+        out.push_str(",\"language\":");
+        push_json_opt_str(&mut out, t.language.as_deref());
+        out.push_str(",\"isAtmos\":");
+        out.push_str(if t.is_atmos { "true" } else { "false" });
+        out.push('}');
+    }
+    out.push_str("]}");
+    out
 }
 
 #[no_mangle]
@@ -302,6 +390,41 @@ pub unsafe extern "C" fn ferrite_media_session_stats(
 }
 
 #[no_mangle]
+pub unsafe extern "C" fn ferrite_media_session_audio_tracks_json(
+    handle: *const FerriteMediaSessionHandle,
+) -> *mut c_char {
+    if handle.is_null() {
+        return into_c_string("{\"selectedIndex\":0,\"tracks\":[]}".to_string());
+    }
+    catch_unwind(AssertUnwindSafe(|| {
+        let s = &(*handle).session;
+        into_c_string(serialize_audio_tracks_json(
+            s.selected_audio_track(),
+            s.audio_tracks(),
+        ))
+    }))
+    .unwrap_or_else(|_| json_error("panic_in_audio_tracks"))
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn ferrite_media_session_select_audio_track(
+    handle: *mut FerriteMediaSessionHandle,
+    track_index: usize,
+) -> i32 {
+    if handle.is_null() {
+        return -1;
+    }
+    catch_unwind(AssertUnwindSafe(|| {
+        if (*handle).session.select_audio_track(track_index) {
+            0
+        } else {
+            -1
+        }
+    }))
+    .unwrap_or(-2)
+}
+
+#[no_mangle]
 pub unsafe extern "C" fn ferrite_media_session_free(handle: *mut FerriteMediaSessionHandle) {
     if !handle.is_null() {
         let _ = catch_unwind(AssertUnwindSafe(|| {
@@ -337,9 +460,13 @@ pub unsafe extern "C" fn ferrite_udp_session_start(
 
         let stop_flag = Arc::new(AtomicBool::new(false));
         let shared_stats = Arc::new(Mutex::new(FerriteDemuxStats::default()));
+        let shared_tracks = Arc::new(Mutex::new((0usize, Vec::<AudioTrackInfo>::new())));
+        let pending_track_select = Arc::new(Mutex::new(None::<usize>));
 
         let worker_stop = Arc::clone(&stop_flag);
         let worker_stats = Arc::clone(&shared_stats);
+        let worker_tracks = Arc::clone(&shared_tracks);
+        let worker_select = Arc::clone(&pending_track_select);
         let cbs = callbacks;
 
         let worker = thread::Builder::new()
@@ -349,6 +476,11 @@ pub unsafe extern "C" fn ferrite_udp_session_start(
                 let mut recv_buf = [0u8; 65_536];
 
                 while !worker_stop.load(Ordering::Relaxed) {
+                    if let Ok(mut pending) = worker_select.lock() {
+                        if let Some(idx) = pending.take() {
+                            let _ = session.select_audio_track(idx);
+                        }
+                    }
                     match sock.recv(&mut recv_buf) {
                         Ok(n) if n > 0 => {
                             let events = session.push_udp_datagram(&recv_buf[..n]);
@@ -357,6 +489,12 @@ pub unsafe extern "C" fn ferrite_udp_session_start(
                             }
                             if let Ok(mut st) = worker_stats.lock() {
                                 *st = snapshot_session_stats(&session);
+                            }
+                            if let Ok(mut tr) = worker_tracks.lock() {
+                                tr.0 = session.selected_audio_track();
+                                if tr.1.len() != session.audio_tracks().len() {
+                                    tr.1 = session.audio_tracks().to_vec();
+                                }
                             }
                         }
                         Ok(_) => {}
@@ -377,6 +515,8 @@ pub unsafe extern "C" fn ferrite_udp_session_start(
         Some(Box::into_raw(Box::new(FerriteUdpSessionHandle {
             stop_flag,
             shared_stats,
+            shared_tracks,
+            pending_track_select,
             rate_ctrl: Mutex::new(LiveRateController::new(target_buffer_ms)),
             worker: Some(worker),
         })))
@@ -423,6 +563,42 @@ pub unsafe extern "C" fn ferrite_udp_session_stats(
 }
 
 #[no_mangle]
+pub unsafe extern "C" fn ferrite_udp_session_audio_tracks_json(
+    handle: *const FerriteUdpSessionHandle,
+) -> *mut c_char {
+    if handle.is_null() {
+        return into_c_string("{\"selectedIndex\":0,\"tracks\":[]}".to_string());
+    }
+    catch_unwind(AssertUnwindSafe(|| {
+        if let Ok(g) = (*handle).shared_tracks.lock() {
+            into_c_string(serialize_audio_tracks_json(g.0, &g.1))
+        } else {
+            into_c_string("{\"selectedIndex\":0,\"tracks\":[]}".to_string())
+        }
+    }))
+    .unwrap_or_else(|_| json_error("panic_in_udp_audio_tracks"))
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn ferrite_udp_session_select_audio_track(
+    handle: *mut FerriteUdpSessionHandle,
+    track_index: usize,
+) -> i32 {
+    if handle.is_null() {
+        return -1;
+    }
+    catch_unwind(AssertUnwindSafe(|| {
+        if let Ok(mut g) = (*handle).pending_track_select.lock() {
+            *g = Some(track_index);
+            0
+        } else {
+            -1
+        }
+    }))
+    .unwrap_or(-2)
+}
+
+#[no_mangle]
 pub unsafe extern "C" fn ferrite_udp_session_stop(handle: *mut FerriteUdpSessionHandle) {
     if !handle.is_null() {
         let _ = catch_unwind(AssertUnwindSafe(|| {
@@ -439,11 +615,9 @@ unsafe fn dispatch_pipeline_events(cbs: &FerriteMediaCallbacks, events: &[Pipeli
     for ev in events {
         match ev {
             PipelineEvent::VideoFrame(vf) => {
-                let codec_id = match vf.codec {
-                    VideoCodec::H264 => FERRITE_VIDEO_CODEC_H264,
-                    VideoCodec::Hevc => FERRITE_VIDEO_CODEC_HEVC,
-                };
+                let codec_id = vf.codec.ffi_id();
                 if let (Some(fmt), Some(cb_fmt)) = (&vf.new_format, cbs.on_video_format) {
+                    let hdr_meta = FerriteVideoHdrMetadata::from_video_format(fmt);
                     let ptrs: Vec<*const u8> =
                         fmt.parameter_sets.iter().map(|ps| ps.as_ptr()).collect();
                     let lens: Vec<usize> = fmt.parameter_sets.iter().map(|ps| ps.len()).collect();
@@ -454,6 +628,7 @@ unsafe fn dispatch_pipeline_events(cbs: &FerriteMediaCallbacks, events: &[Pipeli
                         fmt.height,
                         fmt.bit_depth,
                         fmt.is_interlaced,
+                        &hdr_meta,
                         ptrs.as_ptr(),
                         lens.as_ptr(),
                         ptrs.len(),
@@ -530,6 +705,23 @@ pub unsafe extern "C" fn ferrite_hls_session_ingest_json(
     manifest_text: *const c_char,
     max_bandwidth_bps: u64,
 ) -> *mut c_char {
+    ferrite_hls_session_ingest_with_hdr_json(
+        handle,
+        manifest_url,
+        manifest_text,
+        max_bandwidth_bps,
+        ptr::null(),
+    )
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn ferrite_hls_session_ingest_with_hdr_json(
+    handle: *mut FerriteHlsSessionHandle,
+    manifest_url: *const c_char,
+    manifest_text: *const c_char,
+    max_bandwidth_bps: u64,
+    hdr_preference: *const c_char,
+) -> *mut c_char {
     if handle.is_null() {
         return json_error("null_hls_handle");
     }
@@ -540,14 +732,21 @@ pub unsafe extern "C" fn ferrite_hls_session_ingest_json(
         let Some(body) = opt_cstr(manifest_text) else {
             return json_error("invalid_manifest_text");
         };
+        let hdr_pref = opt_cstr(hdr_preference)
+            .map(HdrPreference::from_code)
+            .unwrap_or(HdrPreference::Auto);
 
         match parse_hls_manifest(base_url, body) {
             HlsManifest::Master(variants) => {
-                if let Some(best) = select_best_variant(&variants, max_bandwidth_bps) {
+                if let Some(best) =
+                    select_best_variant_with_hdr(&variants, max_bandwidth_bps, hdr_pref)
+                {
                     let mut out = String::from("{\"kind\":\"variant\",\"uri\":");
                     push_json_str(&mut out, &best.uri);
                     out.push_str(",\"bandwidth\":");
                     out.push_str(&best.bandwidth.to_string());
+                    out.push_str(",\"videoRange\":");
+                    push_json_str(&mut out, best.effective_video_range());
                     out.push('}');
                     into_c_string(out)
                 } else {

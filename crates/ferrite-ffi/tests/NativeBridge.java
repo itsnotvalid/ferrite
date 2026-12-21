@@ -57,6 +57,9 @@ public final class NativeBridge {
     public static native String nativeHlsIngestJson(
         long hlsHandle, String manifestUrl, String manifestText, long maxBandwidthBps
     );
+    public static native String nativeHlsIngestWithHdrJson(
+        long hlsHandle, String manifestUrl, String manifestText, long maxBandwidthBps, String hdrPreference
+    );
     public static native void nativeHlsDestroy(long hlsHandle);
 
     public static native long nativeSessionCreate(String url, double targetBufferMs);
@@ -69,6 +72,8 @@ public final class NativeBridge {
         long sessionHandle, double bufferedMs, double dtSecs
     );
     public static native String nativeSessionStatsJson(long sessionHandle);
+    public static native String nativeSessionGetAudioTracksJson(long sessionHandle);
+    public static native int nativeSessionSelectAudioTrack(long sessionHandle, int trackIndex);
     public static native void nativeSessionDestroy(long sessionHandle);
 
     public static native String nativeStoreGetSettingsJson(long storeHandle);
@@ -81,11 +86,24 @@ public final class NativeBridge {
     public static native void nativeMcpUpdateStatusJson(long mcpHandle, String statusJson);
 
     public static void main(String[] args) throws Exception {
-        // 1. Probe routing verification
+        // 1. Probe routing verification + HLS HDR variant selection
         assert nativeProbeStream("http://x.test/live.ts", null, null) == 1;
         assert nativeProbeStream("https://x.test/index.m3u8", null, null) == 2;
         assert nativeProbeStream("https://x.test/live.flv", null, null) == 3;
         assert nativeProbeStream("rtp://@239.255.0.1:5000", null, null) == 4;
+
+        long hls = nativeHlsCreate(2);
+        assert hls != 0L;
+        String masterHls = "#EXTM3U\n"
+            + "#EXT-X-STREAM-INF:BANDWIDTH=6000000,RESOLUTION=3840x2160,VIDEO-RANGE=SDR,CODECS=\"hvc1.1.6.L150.B0,mp4a.40.2\"\n"
+            + "sdr.m3u8\n"
+            + "#EXT-X-STREAM-INF:BANDWIDTH=12000000,RESOLUTION=3840x2160,VIDEO-RANGE=PQ,CODECS=\"hvc1.2.4.L153.B0,ec-3\"\n"
+            + "hdr10.m3u8\n";
+        String hdrVar = nativeHlsIngestWithHdrJson(hls, "https://x.test/master.m3u8", masterHls, 0L, "hdr10");
+        assert hdrVar.contains("hdr10.m3u8") && hdrVar.contains("\"videoRange\":\"PQ\"") : "Unexpected HLS HDR variant: " + hdrVar;
+        String sdrVar = nativeHlsIngestWithHdrJson(hls, "https://x.test/master.m3u8", masterHls, 0L, "sdr");
+        assert sdrVar.contains("sdr.m3u8") : "Unexpected HLS SDR variant: " + sdrVar;
+        nativeHlsDestroy(hls);
 
         // 2. SQLite + FTS5 + Xtream + XMLTV EPG + Catch-up + MCP Server JNI roundtrip
         long store = nativeStoreOpenInMemory();
@@ -122,8 +140,8 @@ public final class NativeBridge {
         assert cu != null && cu.contains("/timeshift/alice/pw123/60/") : "Unexpected catchup: " + cu;
 
         // Verify persistent settings & live MCP server over JNI!
-        String settings = nativeStoreUpdateSettingsJson(store, "{\"mcpEnabled\":true,\"defaultVolume\":0.65}");
-        assert settings.contains("\"mcpEnabled\":true") && settings.contains("0.650") : "Bad settings: " + settings;
+        String settings = nativeStoreUpdateSettingsJson(store, "{\"mcpEnabled\":true,\"defaultVolume\":0.65,\"hdrPreference\":\"hdr10\"}");
+        assert settings.contains("\"mcpEnabled\":true") && settings.contains("\"hdrPreference\":\"hdr10\"") : "Bad settings: " + settings;
 
         long mcp = nativeMcpStart(store, 0, false);
         assert mcp != 0L;
@@ -131,7 +149,7 @@ public final class NativeBridge {
         assert mcpPort > 0;
         String endpoint = nativeMcpEndpointUrl(mcp);
         assert endpoint.equals("http://127.0.0.1:" + mcpPort + "/mcp") : "Bad endpoint: " + endpoint;
-        nativeMcpUpdateStatusJson(mcp, "{\"isPlaying\":true,\"currentChannelName\":\"TVB News HD\"}");
+        nativeMcpUpdateStatusJson(mcp, "{\"isPlaying\":true,\"currentChannelName\":\"TVB News HD\",\"hdrFormat\":\"HDR10 · 1000 nits\"}");
 
         java.net.HttpURLConnection conn = (java.net.HttpURLConnection) java.net.URI.create(endpoint).toURL().openConnection();
         conn.setRequestMethod("POST");
@@ -169,7 +187,6 @@ public final class NativeBridge {
 
         ByteBuffer direct = ByteBuffer.allocateDirect(65536).order(ByteOrder.LITTLE_ENDIAN);
 
-        // Packet 1: AUDIO_FORMAT (kind == 3)
         int len1 = nativeSessionDrainDirect(session, direct);
         assert len1 == 26 : "Expected 26-byte AUDIO_FORMAT packet, got " + len1;
         assert direct.getInt(0) == 3;     // JNI_EVENT_AUDIO_FORMAT
@@ -179,15 +196,16 @@ public final class NativeBridge {
         assert direct.getInt(16) == 1024; // 1024 samples/frame
         assert direct.getInt(20) == 2;    // 2-byte ASC csd-0
 
-        // Packet 2: AUDIO_SAMPLE (kind == 4) @ 1_000_000 us
         int len2 = nativeSessionDrainDirect(session, direct);
         assert len2 == 28 : "Expected 28-byte AUDIO_SAMPLE packet, got " + len2;
         assert direct.getInt(0) == 4;            // JNI_EVENT_AUDIO_SAMPLE
         assert direct.getLong(8) == 1_000_000L;  // 1000 ms -> 1_000_000 us
         assert direct.getInt(20) == 4;           // 4-byte payload
 
-        // Queue now empty -> returns 0
         assert nativeSessionDrainDirect(session, direct) == 0;
+
+        String tracksJson = nativeSessionGetAudioTracksJson(session);
+        assert tracksJson.contains("\"selectedIndex\":0") : "Unexpected tracks JSON: " + tracksJson;
 
         float rate = nativeSessionRecommendedRate(session, 1200.0, 0.25);
         assert rate > 1.0f && rate <= 1.03f : "Expected catch-up PI rate > 1.0, got " + rate;

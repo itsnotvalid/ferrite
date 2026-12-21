@@ -93,6 +93,7 @@ data class AppSettingsRecord(
     val mcpPort: Int,
     val mcpAllowLan: Boolean,
     val enginePreference: String,
+    val hdrPreference: String,
     val defaultVolume: Float,
     val showDiagnosticsHud: Boolean
 )
@@ -317,6 +318,7 @@ class CatalogRepository(context: Context) : Closeable {
         mcpPort = o.optInt("mcpPort", 9876),
         mcpAllowLan = o.optBoolean("mcpAllowLan", false),
         enginePreference = o.optString("enginePreference", "auto"),
+        hdrPreference = o.optString("hdrPreference", "auto"),
         defaultVolume = o.optDouble("defaultVolume", 1.0).toFloat(),
         showDiagnosticsHud = o.optBoolean("showDiagnosticsHud", true)
     )
