@@ -26,6 +26,8 @@ public final class AppViewModel {
     // Embedded Model Context Protocol (MCP) Server state
     public var isMcpEnabled: Bool = false
     public var mcpAllowLan: Bool = false
+    public var mcpAuthEnabled: Bool = false
+    public var mcpAuthToken: String = ""
     public var mcpPort: UInt16 = 9876
     public var mcpEndpointURL: String = "http://127.0.0.1:9876/mcp"
     private var mcpServer: RustMcpServerBridge?
@@ -494,6 +496,8 @@ public final class AppViewModel {
         #else
         mcpAllowLan = settings.mcpAllowLan
         #endif
+        mcpAuthEnabled = settings.mcpAuthEnabled ?? false
+        mcpAuthToken = settings.mcpAuthToken ?? ""
         applyRuntimeSettings(settings)
         if settings.mcpEnabled {
             startEmbeddedMcpServer()
@@ -736,10 +740,27 @@ public final class AppViewModel {
     public func setMcpAllowLan(_ allowLan: Bool) {
         guard allowLan != mcpAllowLan else { return }
         mcpAllowLan = allowLan
-        _ = try? catalog?.updateSettings(patchJSON: "{\"mcpAllowLan\":\(allowLan ? "true" : "false")}")
+        if let updated = try? catalog?.updateSettings(patchJSON: "{\"mcpAllowLan\":\(allowLan ? "true" : "false")}") {
+            mcpAuthToken = updated.mcpAuthToken ?? mcpAuthToken
+        }
         if isMcpEnabled {
             stopEmbeddedMcpServer()
             startEmbeddedMcpServer()
+        }
+    }
+
+    public func setMcpAuthEnabled(_ enabled: Bool) {
+        guard enabled != mcpAuthEnabled else { return }
+        mcpAuthEnabled = enabled
+        if let updated = try? catalog?.updateSettings(patchJSON: "{\"mcpAuthEnabled\":\(enabled ? "true" : "false")}") {
+            mcpAuthEnabled = updated.mcpAuthEnabled ?? enabled
+            mcpAuthToken = updated.mcpAuthToken ?? mcpAuthToken
+        }
+    }
+
+    public func regenerateMcpAuthToken() {
+        if let updated = try? catalog?.updateSettings(patchJSON: "{\"regenerateMcpAuthToken\":true}") {
+            mcpAuthToken = updated.mcpAuthToken ?? mcpAuthToken
         }
     }
 
@@ -750,6 +771,17 @@ public final class AppViewModel {
         pb.setString(mcpEndpointURL, forType: .string)
         #elseif os(iOS)
         UIPasteboard.general.string = mcpEndpointURL
+        #endif
+    }
+
+    public func copyMcpTokenToPasteboard() {
+        guard !mcpAuthToken.isEmpty else { return }
+        #if os(macOS)
+        let pb = NSPasteboard.general
+        pb.clearContents()
+        pb.setString(mcpAuthToken, forType: .string)
+        #elseif os(iOS)
+        UIPasteboard.general.string = mcpAuthToken
         #endif
     }
 
@@ -764,6 +796,9 @@ public final class AppViewModel {
         mcpPort = server.port
         mcpEndpointURL = server.endpointURL
         isMcpEnabled = true
+        if let latest = try? catalog?.getSettings(), let tok = latest.mcpAuthToken, !tok.isEmpty {
+            mcpAuthToken = tok
+        }
         pushCurrentStatusToMcp()
 
         mcpPollTask = Task { [weak self] in

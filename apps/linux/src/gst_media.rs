@@ -35,6 +35,7 @@ pub type GstElement = c_void;
 pub type GstBuffer = c_void;
 pub type GdkPaintable = c_void;
 
+const GST_STATE_CHANGE_FAILURE: c_int = 0;
 const GST_STATE_NULL: c_int = 1;
 const GST_STATE_PAUSED: c_int = 3;
 const GST_STATE_PLAYING: c_int = 4;
@@ -49,6 +50,7 @@ pub struct GstApi {
     gst_parse_launch: unsafe extern "C" fn(*const c_char, *mut *mut c_void) -> *mut GstElement,
     gst_bin_get_by_name: unsafe extern "C" fn(*mut GstElement, *const c_char) -> *mut GstElement,
     gst_element_set_state: unsafe extern "C" fn(*mut GstElement, c_int) -> c_int,
+    gst_element_get_state: unsafe extern "C" fn(*mut GstElement, *mut c_int, *mut c_int, u64) -> c_int,
     gst_object_unref: unsafe extern "C" fn(*mut c_void),
     gst_buffer_new_allocate: unsafe extern "C" fn(*mut c_void, usize, *mut c_void) -> *mut GstBuffer,
     gst_buffer_fill: unsafe extern "C" fn(*mut GstBuffer, usize, *const u8, usize) -> usize,
@@ -86,6 +88,7 @@ impl GstApi {
                     gst_parse_launch: gst.sym("gst_parse_launch")?,
                     gst_bin_get_by_name: gst.sym("gst_bin_get_by_name")?,
                     gst_element_set_state: gst.sym("gst_element_set_state")?,
+                    gst_element_get_state: gst.sym("gst_element_get_state")?,
                     gst_object_unref: gst.sym("gst_object_unref")?,
                     gst_buffer_new_allocate: gst.sym("gst_buffer_new_allocate")?,
                     gst_buffer_fill: gst.sym("gst_buffer_fill")?,
@@ -858,13 +861,29 @@ fn run_gst_hybrid_worker(
         .unwrap_or_else(|_| "off".to_string());
 
     let primary_route = &routes[preferred_idx.min(routes.len().saturating_sub(1))];
+    let mpv_blocked = linux_mpv_blocked_reason(
+        &primary_route.url,
+        primary_route.referer.as_deref(),
+        &policy,
+    );
     let use_mpv = (engine_pref == "mpv"
         || (engine_pref == "auto" && requires_ffmpeg_fallback_for_path(&primary_route.url)))
+        && mpv_blocked.is_none()
         && MpvRuntimeEngine::is_library_available();
+
+    if engine_pref == "mpv" && mpv_blocked.is_some() {
+        if let Ok(mut h) = hud_arc.lock() {
+            h.status_banner = Some(format!(
+                "libmpv skipped ({}); using Rust + GStreamer to honor transport policy",
+                mpv_blocked.unwrap_or("transport policy")
+            ));
+        }
+    }
 
     // Optional IINA-style runtime libmpv (FFmpeg libavcodec + libplacebo + libdovi + audio-spdif) backend
     if use_mpv {
         let active_route = primary_route;
+        let mpv_start = Instant::now();
         let cfg = MpvConfig {
             hwdec: decode_mode != "software",
             passthrough_audio: audio_out == "passthrough",
@@ -886,7 +905,7 @@ fn run_gst_hybrid_worker(
                     } else {
                         "LIBMPV + FFMPEG (5.1/7.1 BED)".to_string()
                     };
-                    h.video_summary = "libmpv / FFmpeg universal decoder".to_string();
+                    h.video_summary = "Opening stream in libmpv…".to_string();
                     h.audio_summary = audio_out.to_uppercase();
                     h.decode_badge = if cfg.hwdec { "HW".to_string() } else { "SW".to_string() };
                     h.network_badge = format!(
@@ -894,17 +913,63 @@ fn run_gst_hybrid_worker(
                         policy.ip_stack.as_code().to_uppercase(),
                         preferred_idx + 1
                     );
+                    h.startup_ms = None;
                     h.status_banner = None;
                 }
+                let mut started_playback = false;
+                let mut prev_pos: Option<f64> = None;
                 while !stop.load(Ordering::Relaxed) {
-                    thread::sleep(Duration::from_millis(100));
+                    let (pos, eof, idle) = if let Ok(slot) = mpv_slot.lock() {
+                        if let Some(m) = slot.as_ref() {
+                            let pos = m
+                                .get_property("time-pos")
+                                .and_then(|s| s.parse::<f64>().ok())
+                                .filter(|v| v.is_finite());
+                            let eof = m.get_property("eof-reached").as_deref() == Some("yes");
+                            let idle = m.get_property("idle-active").as_deref() == Some("yes");
+                            (pos, eof, idle)
+                        } else {
+                            (None, true, true)
+                        }
+                    } else {
+                        (None, false, false)
+                    };
+
+                    if let Some(p) = pos {
+                        let advanced = prev_pos.map_or(p > 0.0, |old| p > old);
+                        prev_pos = Some(p);
+                        if advanced && !started_playback {
+                            started_playback = true;
+                            if let Ok(mut h) = hud_arc.lock() {
+                                h.video_summary = "libmpv / FFmpeg universal decoder".to_string();
+                                h.startup_ms = Some(mpv_start.elapsed().as_millis() as u64);
+                                h.status_banner = None;
+                            }
+                        }
+                    }
+
+                    if eof || (started_playback && idle) {
+                        break;
+                    }
+                    if !started_playback && mpv_start.elapsed() > Duration::from_secs(15) {
+                        if let Ok(mut h) = hud_arc.lock() {
+                            h.status_banner = Some(
+                                "libmpv timed out waiting for playback; falling back to Rust + GStreamer"
+                                    .to_string(),
+                            );
+                        }
+                        break;
+                    }
+                    thread::sleep(Duration::from_millis(120));
                 }
                 if let Ok(mut slot) = mpv_slot.lock() {
                     if let Some(m) = slot.take() {
                         m.stop();
                     }
                 }
-                return;
+                if started_playback || stop.load(Ordering::Relaxed) {
+                    return;
+                }
             }
         }
     }
@@ -999,6 +1064,52 @@ fn run_gst_hybrid_worker(
     }
 }
 
+pub(crate) fn is_local_media_uri(url: &str) -> bool {
+    url.starts_with("file://") || url.starts_with('/')
+}
+
+pub(crate) fn linux_mpv_blocked_reason(
+    url: &str,
+    referer: Option<&str>,
+    policy: &NetworkPolicy,
+) -> Option<&'static str> {
+    if is_local_media_uri(url) {
+        return None;
+    }
+    if referer.map_or(false, |r| !r.trim().is_empty()) {
+        return Some("custom Referer header");
+    }
+    if policy.ip_stack != ferrite_core::IpStackMode::Auto {
+        return Some("strict IPv4/IPv6 stack");
+    }
+    None
+}
+
+pub(crate) fn linux_playbin_blocked_reason(
+    url: &str,
+    user_agent: Option<&str>,
+    referer: Option<&str>,
+    policy: &NetworkPolicy,
+    router: &SmartRouter,
+) -> Option<&'static str> {
+    if is_local_media_uri(url) {
+        return None;
+    }
+    if policy.effective_proxy_for_url(url, Some(router)).is_some() {
+        return Some("configured HTTP/SOCKS5 proxy");
+    }
+    if user_agent.map_or(false, |u| !u.trim().is_empty()) {
+        return Some("custom User-Agent header");
+    }
+    if referer.map_or(false, |r| !r.trim().is_empty()) {
+        return Some("custom Referer header");
+    }
+    if policy.ip_stack != ferrite_core::IpStackMode::Auto {
+        return Some("strict IPv4/IPv6 stack");
+    }
+    None
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_single_route_attempt(
     api: &'static GstApi,
@@ -1030,13 +1141,14 @@ fn run_single_route_attempt(
         .lock()
         .map(|s| s.clone())
         .unwrap_or_else(|_| "auto".to_string());
-    let is_local_file = url.starts_with("file://") || url.starts_with('/');
+    let is_local_file = is_local_media_uri(url);
     let playbin_uri = if url.starts_with('/') {
         format!("file://{}", url)
     } else {
         url.to_string()
     };
-    if engine_pref_str == "native" || is_local_file {
+    let playbin_blocked = linux_playbin_blocked_reason(url, user_agent, referer, policy, router);
+    if is_local_file || (engine_pref_str == "native" && playbin_blocked.is_none()) {
         unsafe {
             let bin_name = if api.has_factory("playbin3") {
                 "playbin3"
@@ -1056,17 +1168,27 @@ fn run_single_route_attempt(
                         ptr::null(),
                     );
                 }
-                (api.gst_element_set_state)(pb, GST_STATE_PLAYING);
+                let set_rc = (api.gst_element_set_state)(pb, GST_STATE_PLAYING);
+                if set_rc == GST_STATE_CHANGE_FAILURE {
+                    (api.gst_element_set_state)(pb, GST_STATE_NULL);
+                    (api.gst_object_unref)(pb as *mut c_void);
+                    if let Ok(mut h) = hud_arc.lock() {
+                        h.status_banner = Some(format!("GStreamer {} failed to open media", bin_name));
+                    }
+                    return false;
+                }
                 if let Ok(mut h) = hud_arc.lock() {
                     h.engine_label = format!("GSTREAMER {}", bin_name.to_uppercase());
                     h.video_summary = if is_local_file {
-                        "Local Media Playback".to_string()
+                        "Opening local media…".to_string()
                     } else {
-                        "Native GStreamer Engine".to_string()
+                        "Connecting via GStreamer…".to_string()
                     };
                     h.network_badge = net_badge.to_string();
-                    h.startup_ms = Some(start_time.elapsed().as_millis() as u64);
+                    h.startup_ms = None;
+                    h.status_banner = None;
                 }
+                let mut confirmed_playing = false;
                 let mut was_paused = false;
                 while !stop.load(Ordering::Relaxed) {
                     let now_p = paused.load(Ordering::Relaxed);
@@ -1077,12 +1199,56 @@ fn run_single_route_attempt(
                             if now_p { GST_STATE_PAUSED } else { GST_STATE_PLAYING },
                         );
                     }
-                    thread::sleep(Duration::from_millis(100));
+                    if !confirmed_playing {
+                        let mut cur_state: c_int = 0;
+                        let mut pending_state: c_int = 0;
+                        let rc = (api.gst_element_get_state)(
+                            pb,
+                            &mut cur_state,
+                            &mut pending_state,
+                            150_000_000,
+                        );
+                        if rc == GST_STATE_CHANGE_FAILURE {
+                            if let Ok(mut h) = hud_arc.lock() {
+                                h.status_banner = Some(format!("GStreamer {} playback error", bin_name));
+                            }
+                            (api.gst_element_set_state)(pb, GST_STATE_NULL);
+                            (api.gst_object_unref)(pb as *mut c_void);
+                            return false;
+                        }
+                        if cur_state == GST_STATE_PLAYING {
+                            confirmed_playing = true;
+                            if let Ok(mut h) = hud_arc.lock() {
+                                h.video_summary = if is_local_file {
+                                    "Local Media Playback".to_string()
+                                } else {
+                                    "Native GStreamer Engine".to_string()
+                                };
+                                h.startup_ms = Some(start_time.elapsed().as_millis() as u64);
+                            }
+                        } else if start_time.elapsed() > Duration::from_secs(15) {
+                            if let Ok(mut h) = hud_arc.lock() {
+                                h.status_banner = Some(format!("GStreamer {} startup timed out", bin_name));
+                            }
+                            (api.gst_element_set_state)(pb, GST_STATE_NULL);
+                            (api.gst_object_unref)(pb as *mut c_void);
+                            return false;
+                        }
+                    } else {
+                        thread::sleep(Duration::from_millis(100));
+                    }
                 }
                 (api.gst_element_set_state)(pb, GST_STATE_NULL);
                 (api.gst_object_unref)(pb as *mut c_void);
-                return true;
+                return confirmed_playing;
             }
+        }
+    } else if engine_pref_str == "native" {
+        if let Ok(mut h) = hud_arc.lock() {
+            h.status_banner = Some(format!(
+                "Native GStreamer skipped ({}); using Rust transport pipeline",
+                playbin_blocked.unwrap_or("transport policy")
+            ));
         }
     }
 
@@ -1662,6 +1828,17 @@ fn run_single_route_attempt(
     // Automatic GStreamer `playbin3` / `playbin` fallback for encrypted HLS, fMP4, DASH, or MP4 VOD!
     if let Some(reason) = fallback_reason {
         if !stop.load(Ordering::Relaxed) {
+            if let Some(blocked) =
+                linux_playbin_blocked_reason(url, user_agent, referer, policy, router)
+            {
+                if let Ok(mut h) = hud_arc.lock() {
+                    h.status_banner = Some(format!(
+                        "GStreamer fallback blocked ({}) to preserve transport policy ({})",
+                        blocked, reason
+                    ));
+                }
+                return false;
+            }
             unsafe {
                 let bin_name = if api.has_factory("playbin3") {
                     "playbin3"
@@ -1672,7 +1849,6 @@ fn run_single_route_attempt(
                 let mut err: *mut c_void = ptr::null_mut();
                 let pb = (api.gst_parse_launch)(launch.as_ptr(), &mut err);
                 if !pb.is_null() {
-                    stream_succeeded = true;
                     let uri_prop = CString::new("uri").unwrap();
                     if let Ok(url_c) = CString::new(url) {
                         (api.g_object_set_str)(
@@ -1682,15 +1858,58 @@ fn run_single_route_attempt(
                             ptr::null(),
                         );
                     }
-                    (api.gst_element_set_state)(pb, GST_STATE_PLAYING);
+                    let set_rc = (api.gst_element_set_state)(pb, GST_STATE_PLAYING);
+                    if set_rc == GST_STATE_CHANGE_FAILURE {
+                        if let Ok(mut h) = hud_arc.lock() {
+                            h.status_banner =
+                                Some(format!("GStreamer {} fallback failed to open stream", bin_name));
+                        }
+                        (api.gst_element_set_state)(pb, GST_STATE_NULL);
+                        (api.gst_object_unref)(pb as *mut c_void);
+                        return false;
+                    }
                     if let Ok(mut h) = hud_arc.lock() {
                         h.engine_label =
                             format!("GSTREAMER {} ({})", bin_name.to_uppercase(), reason);
-                        h.video_summary = "Native GStreamer Fallback".to_string();
-                        h.startup_ms = Some(start_time.elapsed().as_millis() as u64);
+                        h.video_summary = "Connecting via GStreamer fallback…".to_string();
+                        h.startup_ms = None;
                     }
+                    let fb_start = Instant::now();
+                    let mut confirmed = false;
                     while !stop.load(Ordering::Relaxed) {
-                        thread::sleep(Duration::from_millis(100));
+                        if !confirmed {
+                            let mut cur_state: c_int = 0;
+                            let mut pending_state: c_int = 0;
+                            let rc = (api.gst_element_get_state)(
+                                pb,
+                                &mut cur_state,
+                                &mut pending_state,
+                                150_000_000,
+                            );
+                            if rc == GST_STATE_CHANGE_FAILURE {
+                                if let Ok(mut h) = hud_arc.lock() {
+                                    h.status_banner =
+                                        Some(format!("GStreamer {} fallback playback error", bin_name));
+                                }
+                                break;
+                            }
+                            if cur_state == GST_STATE_PLAYING {
+                                confirmed = true;
+                                stream_succeeded = true;
+                                if let Ok(mut h) = hud_arc.lock() {
+                                    h.video_summary = "Native GStreamer Fallback".to_string();
+                                    h.startup_ms = Some(start_time.elapsed().as_millis() as u64);
+                                }
+                            } else if fb_start.elapsed() > Duration::from_secs(15) {
+                                if let Ok(mut h) = hud_arc.lock() {
+                                    h.status_banner =
+                                        Some(format!("GStreamer {} fallback timed out", bin_name));
+                                }
+                                break;
+                            }
+                        } else {
+                            thread::sleep(Duration::from_millis(100));
+                        }
                     }
                     (api.gst_element_set_state)(pb, GST_STATE_NULL);
                     (api.gst_object_unref)(pb as *mut c_void);
@@ -1700,4 +1919,45 @@ fn run_single_route_attempt(
     }
 
     stream_succeeded || first_keyframe
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ferrite_core::IpStackMode;
+
+    #[test]
+    fn linux_transport_guards_allow_local_files_and_block_proxy_or_header_bypass() {
+        let router = SmartRouter::new();
+        let mut policy = NetworkPolicy::default();
+
+        assert!(linux_playbin_blocked_reason("/tmp/movie.mkv", None, None, &policy, &router).is_none());
+        assert!(linux_mpv_blocked_reason("/tmp/movie.mkv", Some("http://ref"), &policy).is_none());
+
+        assert!(linux_playbin_blocked_reason(
+            "https://cdn.example/live.m3u8",
+            Some("CustomUA/1.0"),
+            None,
+            &policy,
+            &router
+        )
+        .is_some());
+        assert!(linux_mpv_blocked_reason(
+            "https://cdn.example/live.m3u8",
+            Some("https://ref.example"),
+            &policy
+        )
+        .is_some());
+
+        policy.ip_stack = IpStackMode::Ipv6Only;
+        assert!(linux_mpv_blocked_reason("https://cdn.example/live.m3u8", None, &policy).is_some());
+        assert!(linux_playbin_blocked_reason(
+            "https://cdn.example/live.m3u8",
+            None,
+            None,
+            &policy,
+            &router
+        )
+        .is_some());
+    }
 }

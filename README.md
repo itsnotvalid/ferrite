@@ -35,12 +35,12 @@ For deep-dive system diagrams, crate boundaries, container/bitstream normalizers
 
 | Platform | Architectures | Client Directory | Native UI Stack | Primary Hardware / Software Media Pipeline | Automatic Circuit-Breaker Fallback |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| **macOS 14+** | `arm64`, `x86_64`, `Universal` (`.dmg`) | [`apps/apple`](apps/apple) | SwiftUI (`Library`, `Live TV`, `TV Guide`, `Shares`, `Plugins`, `Settings` + 2×2 Multi-View + AirPlay 2) | `ferrite-media` → `AVSampleBufferDisplayLayer` (EDR/HDR/DV P5 & P8) + HW/SW `VideoToolbox` + Metal `1080i` & CAS/Lanczos-3 + optional `libmpv` (`FFmpeg` / `audio-spdif`) | Apple `AVPlayer` |
-| **iOS & iPadOS 17+** | `arm64` (`.ipa` + `.xcframework`) | [`apps/apple`](apps/apple) | SwiftUI (iPad split tabs; iPhone bottom tab bar + swipe-to-zap + PiP + `.fileExporter`/`.fileImporter` Backup/Restore) | `ferrite-media` → `AVSampleBufferDisplayLayer` (EDR/HDR/DV P5 & P8) + HW/SW `VideoToolbox` + Metal `1080i` & Upscaling + `AVAudioSession` (AC-4 SW cut) | Apple `AVPlayerViewController` |
-| **Apple TV (`tvOS 17+`)** | `arm64` (`.ipa` + `.xcframework`) | [`apps/apple`](apps/apple) | 10-Foot Siri Remote Focus UI + Quick Tab Pills + 2×2 Multi-View + AirPlay 2 + Send-to-TV Web Portal (`:8765`) | `ferrite-media` → `AVSampleBufferDisplayLayer` + HW/SW `VideoToolbox` + Metal `1080i` + `CoreAudio` 5.1/7.1 Bed Surround | Apple `AVPlayerViewController` |
-| **Android & Android TV** (`API 26–35`) | `arm64-v8a`, `armeabi-v7a`, `x86_64`, `Universal` (`.apk`) | [`apps/android`](apps/android) | Kotlin Adaptive Phone/Tablet & Android TV (`Lib`/`Guide`/`Shares`/`Plug`/`Set` + SAF Backup/Restore + `0–9` Zap + `:8765` Portal) | Zero-GC `DirectByteBuffer` JNI → HW/SW `MediaCodec` (`Surface`, DV P5/P8) + `E-AC-3` Bed / HDMI `AudioTrack` `IEC 61937` Passthrough | `androidx.media3.exoplayer` (`ExoPlayer`) |
-| **Windows 10 / 11** | `x86_64`, `ARM64` (`Setup.exe` + `.zip`) | [`apps/windows`](apps/windows) | Native Win32 GUI with topmost PiP (`Ctrl+P`), themes, 24-row Settings, and per-session Send to TV | `ferrite-media` stream inspection and optional `libmpv` playback | Windows Media Foundation (`IMFMediaEngine`) for supported sources |
-| **Linux Desktop** (`Wayland` & `X11`) | `x86_64`, `arm64` (`.deb`, `.rpm`, `.AppImage`, `.tar.gz`) | [`apps/linux`](apps/linux) | 100% Rust Runtime-Bound GTK 4 (Top Mode Bar + Live Theme CSS + PiP + 24-row Settings + `SendToTvServer`) | `ferrite-media` + `libcurl` → GStreamer `appsrc` + VA-API/NVDEC/V4L2 HW or `gst-libav`/`dav1ddec` SW + `audio/x-iec958` + auto `libmpv.so` | GStreamer `playbin3` / `playbin` |
+| **macOS 14+** | `arm64`, `x86_64`, `Universal` (`.dmg`) | [`apps/apple`](apps/apple) | SwiftUI (`Library`, `Live TV`, `TV Guide`, `Shares`, `Plugins`, dedicated `Preferences` menu/`⌘,` + 2×2 Multi-View + AirPlay 2) | `ferrite-media` → `AVSampleBufferDisplayLayer` (EDR/HDR/DV P5 & P8) + HW/SW `VideoToolbox` + Metal `1080i` & CAS/Lanczos-3 + optional `libmpv` (`FFmpeg` / `audio-spdif`) | Apple `AVPlayer` (honors proxy/IP-stack guard) |
+| **iOS & iPadOS 17+** | `arm64` (`.ipa` + `.xcframework`) | [`apps/apple`](apps/apple) | SwiftUI (iPad split tabs; iPhone bottom tab bar + swipe-to-zap + PiP + dedicated Preferences + `.fileExporter`/`.fileImporter` Backup/Restore) | `ferrite-media` → `AVSampleBufferDisplayLayer` (EDR/HDR/DV P5 & P8) + HW/SW `VideoToolbox` + Metal `1080i` & Upscaling + `AVAudioSession` (AC-4 SW cut) | Apple `AVPlayerViewController` (honors proxy/IP-stack guard) |
+| **Apple TV (`tvOS 17+`)** | `arm64` (`.ipa` + `.xcframework`) | [`apps/apple`](apps/apple) | 10-Foot Siri Remote Focus UI + dedicated Preferences sheet + 2×2 Multi-View + AirPlay 2 + opt-in Send-to-TV Web Portal (`:8765`) | `ferrite-media` → `AVSampleBufferDisplayLayer` + HW/SW `VideoToolbox` + Metal `1080i` + `CoreAudio` 5.1/7.1 Bed Surround | Apple `AVPlayerViewController` (honors proxy/IP-stack guard) |
+| **Android & Android TV** (`API 26–35`) | `arm64-v8a`, `armeabi-v7a`, `x86_64`, `Universal` (`.apk`) | [`apps/android`](apps/android) | Kotlin Adaptive Phone/Tablet & Android TV (`Lib`/`Guide`/`Shares`/`Plug`/`Prefs` + SAF Backup/Restore + `0–9` Zap + hardened `:8765` Portal) | Zero-GC `DirectByteBuffer` JNI → HW/SW `MediaCodec` (`Surface`, DV P5/P8) + `E-AC-3` Bed / HDMI `AudioTrack` `IEC 61937` Passthrough | `androidx.media3.exoplayer` (`ExoPlayer`, honors proxy/IP-stack guard) |
+| **Windows 10 / 11** | `x86_64`, `ARM64` (`Setup.exe` + `.zip`) | [`apps/windows`](apps/windows) | Native Win32 GUI with topmost PiP (`Ctrl+P`), themes, dedicated `Preferences` menu & 26-row panel, and per-session Send to TV | `ferrite-media` stream inspection and optional `libmpv` playback | Windows Media Foundation (`IMFMediaEngine`) for supported sources |
+| **Linux Desktop** (`Wayland` & `X11`) | `x86_64`, `arm64` (`.deb`, `.rpm`, `.AppImage`, `.tar.gz`) | [`apps/linux`](apps/linux) | 100% Rust Runtime-Bound GTK 4 (Top Mode Bar + Live Theme CSS + PiP + dedicated 28-row `Preferences` tab + per-session `SendToTvServer`) | `ferrite-media` + `libcurl` → GStreamer `appsrc` + VA-API/NVDEC/V4L2 HW or `gst-libav`/`dav1ddec` SW + `audio/x-iec958` + auto `libmpv.so` | GStreamer `playbin3` / `playbin` (honors proxy/header/IP-stack guard) |
 
 ---
 
@@ -55,9 +55,9 @@ For deep-dive system diagrams, crate boundaries, container/bitstream normalizers
 - **Xtream Codes Account Importer**:
   - Authenticates against `player_api.php`, extracts account `max_connections` (used to guard hover pre-warming on single-connection panels), imports live categories, registers **dual live routes** (low-latency `.ts` primary + `.m3u8` HLS backup), configures `tv_archive` / `tv_archive_duration` catch-up rules, and links `xmltv.php` guide feeds.
 - **Local File, Clipboard & Living-Room LAN Web Drop (`:8765`)**:
-  - On Windows, enable **Settings → Send to TV Server** manually per session before sharing. Enable it only on a trusted network and switch it off when finished; anyone who can reach the receiver can request playback, upload files, or restore a backup without signing in.
+  - **Per-Session Opt-In Across All Platforms**: **Send to TV (`:8765`)** is OFF by default and never auto-starts on app launch or backup restore on any OS. Enable **Preferences → Send to TV Server** manually per session only on a trusted LAN, and turn it off when finished. The HTTP portal enforces same-origin CSRF checks, filename path-traversal sanitization, and body size caps.
   - Native file pickers on macOS/iOS (`fileImporter`), Android Storage Access Framework (SAF), and Windows (`Ctrl+O` Clipboard M3U/URL/`xtream://user:pass@host:port`/`socks5://...`/`cast://...` quick import).
-  - **Zero-Typing TV Onboarding**: Apple TV (`tvOS`) and Android TV include an embedded HTTP portal (`http://<tv-lan-ip>:8765`) so users can paste M3U URLs, upload playlists, or enter Xtream credentials from any phone or laptop on the same Wi-Fi.
+  - **Zero-Typing TV Onboarding**: Apple TV (`tvOS`) and Android TV include an opt-in embedded HTTP portal (`http://<tv-lan-ip>:8765`) so users can paste M3U URLs, upload playlists, or enter Xtream credentials from any phone or laptop on the same Wi-Fi.
 
 ### 2. Streaming XMLTV EPG & 6-Mode Catch-up Replay
 
@@ -162,6 +162,10 @@ Ferrite embeds a **`serde_json`-backed Model Context Protocol** server inside `f
 - **`2025-03-26` Streamable HTTP**: `POST` / `GET` / `DELETE` on `http://127.0.0.1:9876/mcp`
 - **`2024-11-05` Legacy HTTP + SSE**: `GET /sse` + `POST /messages`
 - **Desktop `stdio` Proxy**: `--mcp-stdio` (`--mcp-port <port>`) on macOS, Windows, and Linux
+- **Opt-In Bearer Token Auth & Hardening**:
+  - Toggle **Preferences → MCP Server → Require Bearer Auth Token** (or enable **Allow LAN Connections**, which automatically enforces Bearer token authentication).
+  - Constant-time `Authorization: Bearer <token>` validation (`401 Unauthorized` + `WWW-Authenticate: Bearer`), token rotation from Preferences, DNS-rebinding `Host` header validation on loopback, and strict loopback-only `Origin` checking (no wildcard `Access-Control-Allow-Origin: *`).
+  - For `--mcp-stdio` clients when Bearer auth is enabled, pass the token via the `FERRITE_MCP_TOKEN` environment variable.
 
 #### Client Configuration
 
@@ -170,7 +174,10 @@ Ferrite embeds a **`serde_json`-backed Model Context Protocol** server inside `f
 {
   "mcpServers": {
     "ferrite": {
-      "url": "http://127.0.0.1:9876/mcp"
+      "url": "http://127.0.0.1:9876/mcp",
+      "headers": {
+        "Authorization": "Bearer <optional-token-from-preferences>"
+      }
     }
   }
 }
@@ -182,7 +189,10 @@ Ferrite embeds a **`serde_json`-backed Model Context Protocol** server inside `f
   "mcpServers": {
     "ferrite": {
       "command": "/Applications/Ferrite.app/Contents/MacOS/Ferrite",
-      "args": ["--mcp-stdio"]
+      "args": ["--mcp-stdio"],
+      "env": {
+        "FERRITE_MCP_TOKEN": "<optional-token-from-preferences>"
+      }
     }
   }
 }
@@ -212,11 +222,11 @@ Ferrite embeds a **`serde_json`-backed Model Context Protocol** server inside `f
 | | `channels_add` | Add a custom channel (`name`, `stream_url`, `group_name`, `logo_url`, `tvg_id`, `user_agent`, `referer`) to any existing or auto-created source. |
 | | `channels_update` | Modify `name`, `group_name`, `stream_url`, `logo_url`, `tvg_id`, `is_favorite`, `is_hidden`, or `preferred_stream_idx`. |
 | | `channels_remove` | Permanently delete a channel by `channel_id`. |
-| **Settings & Resources** | `settings_get` / `settings_update` | Read or persist `enginePreference`, `decodeMode`, `hdrPreference`, `preferredAudioLanguage`, `backgroundPlayOffscreen`, `subtitlesEnabled`, `preferredSubtitleLanguage`, `subtitleDelayMs`, `subtitleScale`, `subtitleBgOpacity`, `ipStackMode`, `smartRoutingEnabled`, `proxyMode`, `proxyUrl`, `noProxy`, `defaultVolume`, `liveSnapshotsEnabled`, `showDiagnosticsHud`, `targetBufferMs`, `customUserAgent`, `mcpPort`, `mcpAllowLan`, `mcpEnabled`. |
+| **Settings & Resources** | `settings_get` / `settings_update` | Read or persist `enginePreference`, `decodeMode`, `hdrPreference`, `preferredAudioLanguage`, `backgroundPlayOffscreen`, `subtitlesEnabled`, `preferredSubtitleLanguage`, `subtitleDelayMs`, `subtitleScale`, `subtitleBgOpacity`, `ipStackMode`, `smartRoutingEnabled`, `proxyMode`, `proxyUrl`, `noProxy`, `defaultVolume`, `liveSnapshotsEnabled`, `showDiagnosticsHud`, `targetBufferMs`, `customUserAgent`, `mcpPort`, `mcpAllowLan`, `mcpAuthEnabled`, `mcpEnabled`. |
 | | `library_list_shares` · `library_scan_share` · `library_list_items` · `collections_list` · `epg_tv_guide_grid` · `backup_export` · `send_to_tv_discover` · `plugins_list` · `plugins_toggle` | **v0.3 Universal Media MCP Tools** (30 tools total): inspect/scan NAS/cloud/media-server shares, query library items & collections, fetch the 2D TV Guide grid, export `.ferritebackup.json`, discover LAN Send-to-TV peers, and list/toggle IINA-style plugins. |
 | | `ferrite://status` · `ferrite://sources` · `ferrite://channels/favorites` · `ferrite://settings` | Direct JSON MCP resources for zero-tool-call context inspection. |
 
-### 12. Universal Media Player, Cloud VFS, Settings Tab & IINA-Style Plugins (v0.3)
+### 12. Universal Media Player, Cloud VFS, Dedicated Preferences Menu & IINA-Style Plugins (v0.3)
 
 Everything is **100% free & open source** under `MITNC-1.0` — no Pro subscription, no ads, no tracking, and zero telemetry.
 
@@ -224,7 +234,7 @@ Everything is **100% free & open source** under `MITNC-1.0` — no Pro subscript
   - **33 Default Video Formats (+ Opt-in `H.266 / VVC`)**: `3GP`, `ASF`, `AV1`, `AVI`, `BDMV`, `DivX`, `DVDMEDIA`, `DVR-MS`, `FLV`, `H.264 (AVC)`, `H.265 (HEVC)`, `ISO/IMG`, `M4V`, `MKV`, `MOV`, `MP4`, `MPEG-1/2`, `MTS/M2TS`, `MXF`, `OGM`, `OGV`, `RMVB`, `STRM`, `STRMLNK`, `TS`, `VC-1`, `VIDEO_TS`, `VOB`, `VP8`, `VP9`, `WebM`, `WMV`, `WTV` (`H.266 / VVC` is gated behind compile-time `--features vvc` / `--enable-vvc` / `-EnableVvc`, OFF in default pre-compiled releases).
   - **17 Software/OS-Decoded Audio Formats + `IEC 61937` Bitstream Passthrough**: `AAC`, `HE-AAC v1/v2`, `AIFF`, `ALAC`, `Dolby Digital (AC-3)`, `Dolby Digital Plus (E-AC-3 5.1/7.1 Bed / Atmos Passthrough)`, `Dolby TrueHD (Core 7.1 / Passthrough)`, `DTS`, `DTS-HD MA (Core 7.1 / Passthrough)`, `FLAC`, `MP2`, `MP3`, `Ogg/Vorbis`, `Opus`, `24-bit PCM`, `TTA`, `WAV`, `WMA`, plus **`Dolby AC-4` (HDMI Bitstream Passthrough Only)**.
   - **15 Subtitle Formats + One-Tap OpenSubtitles**: `DVB`, `DVDSub`, `MicroDVD`, `MPL2`, `PGS/SUP`, `SAMI/SMI`, `SRT`, `SSA/ASS`, `SUB`, `Timed Text (TTML)`, `TMP`, `TXT`, `VobSub`, `WebVTT`, `XSUB`, plus embedded `CEA-608`/`Teletext`, automatic `OpenSubtitles` file-hash search & download.
-  - **Unencrypted Discs, Links & Optional `libmpv`**: `.strm`/`.strmlnk` resolver (with Kodi pipe headers), **unencrypted** `BDMV`/`VIDEO_TS`/ISO UDF detection (zero bundled `AACS`/`BD+`/`CSS` decryption keys or libraries; `detect_disc_encryption()` flags encrypted commercial discs and instructs users to install external system decryption libraries), **Symphonia** pure-Rust container/metadata prober plus fast `EBML/MKV` & `ISO-BMFF/MP4` track/metadata/chapter parsers, and an IINA-style runtime `dlopen`/`LoadLibraryExW` **`libmpv` (`FFmpeg` / `libavcodec`)** backend.
+  - **Unencrypted Discs, Links & Optional `libmpv`**: `.strm`/`.strmlnk` resolver (with Kodi pipe headers), **unencrypted** `BDMV`/`VIDEO_TS`/ISO UDF detection (zero bundled `AACS`/`BD+`/`CSS` decryption keys or libraries; `detect_disc_encryption()` flags encrypted commercial discs and instructs users to install external system decryption libraries), **Symphonia** pure-Rust container/metadata prober plus fast `EBML/MKV` & `ISO-BMFF/MP4` track/metadata/chapter parsers, and a hardened IINA-style runtime `dlopen`/`LoadLibraryExW` **`libmpv` (`FFmpeg` / `libavcodec`)** backend (strictly validating library paths on Unix and executable-adjacent loading on Windows).
 - **Stream from Anywhere (`crates/ferrite-core/src/vfs.rs` & `media_servers.rs`)**:
   - Local folders, `SMB`, `NFS`, `SFTP`, `WebDAV`, `OpenList`, `UPnP/DLNA`, `FTP`/`FTPS`/`FTPES`, `HTTP/HTTPS` autoindex, Wi-Fi Travel Drives (`AirStash`, `SanDisk Connect`).
   - **Media Servers**: **Plex**, **Emby**, and **Jellyfin** browsing plus 2-way watched/progress sync.
@@ -233,9 +243,9 @@ Everything is **100% free & open source** under `MITNC-1.0` — no Pro subscript
   - Automatic metadata, posters, backdrops, ratings & HD video trailers (TMDB API or zero-key Apple iTunes / TVMaze).
   - **Skip Intros & Credits**: Powered by MKV/MP4 chapters, **TheIntroDB.org**, and **IntroDB.app** (floating `Skip Intro` button or automatic skip).
   - **Trakt.tv Scrobbling**, **Custom Collections & Playlists** (Shuffle & Loop), **AI / Spatial CAS & Lanczos-3 Video Upscaling**, and **Parental Controls** (salted `sha2` SHA-256 PIN + max rating filter).
-- **Dedicated 2D TV Guide & Settings Tab (Native UI on All 6 Platforms)**:
+- **Dedicated 2D TV Guide & Unified Preferences Menu (Native UI on All 6 Platforms)**:
   - **2D TV Guide Grid**: Multi-channel × timeline EPG with live indicator, instant tune, and 6-mode catch-up replay.
-  - **Settings Tab**: **Send to TV** (`:8765` HTML5 Drag-and-Drop Web Transfer Portal, `/api/upload`, `/api/import-m3u`, `/api/restore-backup`, HTTP 206 Range local file streamer, and UDP `:8766` LAN peer handoff), **Backup & Restore** (`.ferritebackup.json` read/write local file via native panels/SAF), **Player Engine Selector** (`Auto Hybrid` / `Ferrite Rust` / `Native OS` / `libmpv`), **HW/SW Decode**, **Background Playback**, **Picture-in-Picture (PiP)**, **Audio Output** (`Auto` / `Stereo` / `Surround 5.1/7.1 Bed` / `HDMI Passthrough (IEC 61937)` / `Spatial`), **Preview On/Off**, **Themes** (`Dark Cinema` / `AMOLED Pure Black` / `Light` + accent), **iCloud / WebDAV Cloud Sync**, **Parental Controls**, **Plugins**, **Network IPv4/IPv6 & Proxy**, **MCP Server**, and the live **Codec Policy & Engine Capabilities** panel (backed by `ferrite_engine_capabilities_json()`).
+  - **Dedicated Preferences Menu** (never scattered across channel sidebars, live TV overlays, or playback control bars): macOS `Preferences… (⌘,)` & `Preferences` menu, iOS/iPadOS/tvOS `Preferences` tab/sheet, Windows dedicated `&Preferences` top-level menu + 26-row panel, Linux dedicated 28-row `Preferences` tab, and Android/Android TV unified `Prefs` menu — housing **Per-Session Send to TV** (`:8765`), **Backup & Restore** (`.ferritebackup.json`), **Player Engine** (`Auto Hybrid` / `Ferrite Rust` / `Native OS` / `libmpv`), **HW/SW Decode**, **HDR**, **Background Playback**, **Picture-in-Picture (PiP)**, **Audio Output**, **Preview On/Off**, **Themes**, **iCloud / WebDAV Cloud Sync**, **Parental Controls**, **Plugins**, **Network IPv4/IPv6 & Proxy**, **MCP Server & Opt-In Bearer Auth**, and live **Codec Policy & Engine Capabilities**.
 - **IINA-Style Cross-Platform Plugin System (`crates/ferrite-core/src/plugins.rs`)**:
   - Standard `Info.json` manifest loader supporting 4 built-in free plugins (`opensubtitles`, `introdb`, `trakt`, `metadata-trailers`) and installing custom plugin directories from disk.
 

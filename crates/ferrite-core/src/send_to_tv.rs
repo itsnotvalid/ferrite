@@ -308,6 +308,8 @@ fn handle_client(
     let mut content_len: usize = 0;
     let mut range_hdr: Option<String> = None;
     let mut file_name_hdr: Option<String> = None;
+    let mut host_hdr: Option<String> = None;
+    let mut origin_hdr: Option<String> = None;
     for line in hdr_str.lines().skip(1) {
         if let Some((k, v)) = line.split_once(':') {
             if k.eq_ignore_ascii_case("content-length") {
@@ -316,6 +318,24 @@ fn handle_client(
                 range_hdr = Some(v.trim().to_string());
             } else if k.eq_ignore_ascii_case("x-filename") {
                 file_name_hdr = Some(sanitize_filename(v.trim()));
+            } else if k.eq_ignore_ascii_case("host") {
+                host_hdr = Some(v.trim().to_string());
+            } else if k.eq_ignore_ascii_case("origin") {
+                origin_hdr = Some(v.trim().to_string());
+            }
+        }
+    }
+
+    // Reject cross-origin browser CSRF attempts on state-changing endpoints.
+    if !method.eq_ignore_ascii_case("GET") && !method.eq_ignore_ascii_case("HEAD") {
+        if let Some(ref origin) = origin_hdr {
+            if !is_same_origin(origin, host_hdr.as_deref()) {
+                return write_response(
+                    &mut stream,
+                    403,
+                    "application/json",
+                    br#"{"error":"cross_origin_forbidden"}"#,
+                );
             }
         }
     }
@@ -337,9 +357,20 @@ fn handle_client(
         return write_response(&mut stream, 200, "text/html; charset=utf-8", PORTAL_HTML.as_bytes());
     }
 
-    // Read request body (cap at 64 MiB for direct portal uploads)
+    // Reject oversized bodies cleanly instead of silently truncating.
+    const MAX_PORTAL_BODY_BYTES: usize = 64 * 1024 * 1024;
+    if content_len > MAX_PORTAL_BODY_BYTES {
+        return write_response(
+            &mut stream,
+            413,
+            "application/json",
+            br#"{"error":"payload_too_large"}"#,
+        );
+    }
+
+    // Read request body
     let mut body = header_buf[hend + 4..].to_vec();
-    let want = content_len.min(64 * 1024 * 1024);
+    let want = content_len;
     while body.len() < want {
         let mut chunk = vec![0u8; (want - body.len()).min(65_536)];
         let n = stream.read(&mut chunk)?;
@@ -348,6 +379,7 @@ fn handle_client(
         }
         body.extend_from_slice(&chunk[..n]);
     }
+    body.truncate(want);
 
     match (method, path) {
         ("POST", "/api/play-now") => {
@@ -531,11 +563,13 @@ fn write_response(
     let reason = match status {
         200 => "OK",
         400 => "Bad Request",
+        403 => "Forbidden",
         404 => "Not Found",
+        413 => "Payload Too Large",
         _ => "Error",
     };
     let hdr = format!(
-        "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n",
+        "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\n",
         status,
         reason,
         content_type,
@@ -546,16 +580,36 @@ fn write_response(
     stream.flush()
 }
 
+fn is_same_origin(origin: &str, host: Option<&str>) -> bool {
+    let Some(host_val) = host.map(str::trim).filter(|h| !h.is_empty()) else {
+        return false;
+    };
+    let origin_host = origin
+        .trim()
+        .strip_prefix("http://")
+        .or_else(|| origin.trim().strip_prefix("https://"))
+        .unwrap_or("")
+        .split('/')
+        .next()
+        .unwrap_or("");
+    !origin_host.is_empty() && origin_host.eq_ignore_ascii_case(host_val)
+}
+
 fn sanitize_filename(raw: &str) -> String {
     let base = raw.rsplit(['/', '\\']).next().unwrap_or(raw);
-    let cleaned: String = base
+    let mut cleaned: String = base
         .chars()
         .filter(|c| c.is_alphanumeric() || matches!(c, '.' | '-' | '_' | ' '))
+        .take(128)
         .collect();
-    if cleaned.trim().is_empty() {
+    while cleaned.contains("..") {
+        cleaned = cleaned.replace("..", ".");
+    }
+    let trimmed = cleaned.trim().trim_start_matches('.');
+    if trimmed.is_empty() || trimmed == "." || trimmed == ".." {
         "upload.mp4".to_string()
     } else {
-        cleaned.trim().to_string()
+        trimmed.to_string()
     }
 }
 
@@ -563,6 +617,26 @@ fn json_quote(s: &str) -> String {
     let mut out = String::new();
     push_json_str(&mut out, s);
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sanitize_filename_blocks_traversal_and_dotfiles() {
+        assert_eq!(sanitize_filename("../../etc/passwd"), "passwd");
+        assert_eq!(sanitize_filename(".."), "upload.mp4");
+        assert_eq!(sanitize_filename(".bashrc"), "bashrc");
+        assert_eq!(sanitize_filename("movie..2026.mkv"), "movie.2026.mkv");
+    }
+
+    #[test]
+    fn same_origin_blocks_cross_origin_csrf() {
+        assert!(is_same_origin("http://192.168.1.50:8765", Some("192.168.1.50:8765")));
+        assert!(!is_same_origin("https://evil.example", Some("127.0.0.1:8765")));
+        assert!(!is_same_origin("http://evil.example", None));
+    }
 }
 
 const PORTAL_HTML: &str = r#"<!doctype html>

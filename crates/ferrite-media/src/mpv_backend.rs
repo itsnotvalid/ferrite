@@ -27,13 +27,23 @@ const RTLD_LAZY: c_int = 1;
 
 const MPV_CANDIDATES: &[&str] = &[
     #[cfg(target_os = "macos")]
-    "libmpv.2.dylib",
-    #[cfg(target_os = "macos")]
     "/opt/homebrew/lib/libmpv.2.dylib",
     #[cfg(target_os = "macos")]
     "/usr/local/lib/libmpv.2.dylib",
     #[cfg(target_os = "macos")]
+    "libmpv.2.dylib",
+    #[cfg(target_os = "macos")]
     "libmpv.dylib",
+    #[cfg(target_os = "linux")]
+    "/usr/lib/x86_64-linux-gnu/libmpv.so.2",
+    #[cfg(target_os = "linux")]
+    "/usr/lib/aarch64-linux-gnu/libmpv.so.2",
+    #[cfg(target_os = "linux")]
+    "/usr/lib64/libmpv.so.2",
+    #[cfg(target_os = "linux")]
+    "/usr/lib/libmpv.so.2",
+    #[cfg(target_os = "linux")]
+    "/usr/local/lib/libmpv.so.2",
     #[cfg(target_os = "linux")]
     "libmpv.so.2",
     #[cfg(target_os = "linux")]
@@ -99,6 +109,39 @@ unsafe impl Sync for MpvRuntimeEngine {}
 unsafe fn open_lib(name: &str) -> *mut c_void {
     #[cfg(unix)]
     {
+        if name.is_empty() || name.contains('\0') {
+            return ptr::null_mut();
+        }
+        let path = std::path::Path::new(name);
+        let has_parent = path
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir));
+        if has_parent {
+            return ptr::null_mut();
+        }
+        // Only allow trusted absolute paths or bare library sonames (no relative `./` paths).
+        if !path.is_absolute() && path.file_name() != Some(name.as_ref()) {
+            return ptr::null_mut();
+        }
+        // On macOS, check bundled ../Frameworks/<soname> beside the app executable before bare dlopen.
+        #[cfg(target_os = "macos")]
+        if !path.is_absolute() {
+            if let Ok(exe) = std::env::current_exe() {
+                if let Some(macos_dir) = exe.parent() {
+                    let bundled = macos_dir.join("../Frameworks").join(name);
+                    if bundled.is_file() {
+                        if let Some(s) = bundled.to_str() {
+                            if let Ok(c_bundled) = CString::new(s) {
+                                let h = dlopen(c_bundled.as_ptr(), RTLD_LAZY);
+                                if !h.is_null() {
+                                    return h;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
         let Ok(c_name) = CString::new(name) else {
             return ptr::null_mut();
         };
@@ -128,6 +171,21 @@ unsafe fn open_lib(name: &str) -> *mut c_void {
     {
         let _ = name;
         ptr::null_mut()
+    }
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn unix_open_lib_rejects_relative_and_traversal_paths() {
+    for invalid in [
+        "",
+        "../libmpv.so.2",
+        "./libmpv.so.2",
+        "subdir/libmpv.so.2",
+        "/usr/lib/../lib/libmpv.so.2",
+        "libmpv.so.2\0suffix",
+    ] {
+        assert!(unsafe { open_lib(invalid) }.is_null(), "should reject {}", invalid);
     }
 }
 

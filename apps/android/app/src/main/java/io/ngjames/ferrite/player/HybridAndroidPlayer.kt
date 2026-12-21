@@ -38,7 +38,7 @@ class HybridAndroidPlayer(private val context: Context) : FerriteCodecEngine.Lis
     var hdrPreference: String = "auto"
     var decodeMode: String = "auto"
     var audioOutputMode: String = "auto"
-    var backgroundPlayOffscreen: Boolean = true
+    var backgroundPlayOffscreen: Boolean = false
     var subtitlesEnabled: Boolean = true
     var subtitleDelayMs: Int = 0
     var ipStackMode: String = "auto"
@@ -237,16 +237,37 @@ class HybridAndroidPlayer(private val context: Context) : FerriteCodecEngine.Lis
         startupMillisSnapshot = null
         isPlaying = true
 
+        val effectiveProxyMode = when {
+            activeRouteViaProxy -> "all"
+            proxyMode.equals("all", ignoreCase = true) -> "all"
+            else -> "off"
+        }
+        val effectiveProxyUrl = activeRouteProxyOverride?.takeIf { it.isNotBlank() } ?: proxyUrl
+        val isLocal = url.startsWith("file://") || url.startsWith("/")
+        val exoTransportBlocked = !isLocal && (
+            (effectiveProxyMode != "off" && effectiveProxyUrl.isNotBlank()) ||
+                ipStackMode.equals("ipv4_only", ignoreCase = true) ||
+                ipStackMode.equals("ipv6_only", ignoreCase = true)
+            )
+
         val probe = NativeBridge.nativeProbeStream(url, null, null)
         val isUdpOrFlv = probe == NativeBridge.ROUTE_RUST_UDP_RTP || probe == NativeBridge.ROUTE_RUST_FLV
 
         if (engineMode == EngineMode.FORCE_EXOPLAYER && !isUdpOrFlv) {
+            if (exoTransportBlocked) {
+                onStateChanged?.invoke(
+                    telemetry,
+                    "ExoPlayer cannot enforce the configured proxy or strict IPv4/IPv6 stack; switch Engine to Auto/Rust in Preferences."
+                )
+                return
+            }
             launchExoPlayer(url, userAgent, referer, "forced_by_user")
             return
         }
 
         val lower = url.substringBefore('?').lowercase()
         if (engineMode == EngineMode.AUTO_HYBRID &&
+            !exoTransportBlocked &&
             (lower.endsWith(".mp4") || lower.endsWith(".m4v") || (probe == NativeBridge.ROUTE_NATIVE_FALLBACK && lower.endsWith(".mpd")))
         ) {
             launchExoPlayer(url, userAgent, referer, "direct_vod_or_dash")
@@ -258,13 +279,6 @@ class HybridAndroidPlayer(private val context: Context) : FerriteCodecEngine.Lis
         } else {
             probe
         }
-
-        val effectiveProxyMode = when {
-            activeRouteViaProxy -> "all"
-            proxyMode.equals("all", ignoreCase = true) -> "all"
-            else -> "off"
-        }
-        val effectiveProxyUrl = activeRouteProxyOverride?.takeIf { it.isNotBlank() } ?: proxyUrl
 
         val initEngineName = when {
             surface == null -> "RUST + OFFSCREEN AUDIO"
@@ -295,7 +309,7 @@ class HybridAndroidPlayer(private val context: Context) : FerriteCodecEngine.Lis
             audioOutputMode = audioOutputMode
         )
 
-        if (engineMode == EngineMode.AUTO_HYBRID && !isUdpOrFlv) {
+        if (engineMode == EngineMode.AUTO_HYBRID && !isUdpOrFlv && !exoTransportBlocked) {
             mainHandler.postDelayed(watchdogRunnable, 3_800L)
         }
     }
@@ -373,10 +387,21 @@ class HybridAndroidPlayer(private val context: Context) : FerriteCodecEngine.Lis
     private fun fallbackToExoPlayer(reason: String) {
         val url = activeUrl ?: return
         val scheme = url.substringBefore("://").lowercase()
-        if ((scheme == "http" || scheme == "https") && engineMode != EngineMode.FORCE_RUST) {
+        val isLocal = url.startsWith("file://") || url.startsWith("/")
+        val effectiveProxyUrl = activeRouteProxyOverride?.takeIf { it.isNotBlank() } ?: proxyUrl
+        val proxyActive = (activeRouteViaProxy || proxyMode.equals("all", ignoreCase = true)) && effectiveProxyUrl.isNotBlank()
+        val strictIp = ipStackMode.equals("ipv4_only", ignoreCase = true) || ipStackMode.equals("ipv6_only", ignoreCase = true)
+        val exoTransportBlocked = !isLocal && (proxyActive || strictIp)
+
+        if ((scheme == "http" || scheme == "https") && engineMode != EngineMode.FORCE_RUST && !exoTransportBlocked) {
             launchExoPlayer(url, activeUserAgent, activeReferer, reason)
         } else {
-            failoverNextLineOrReport("Rust video decoder unsupported ($reason)")
+            val msg = if (exoTransportBlocked) {
+                "Rust engine failed ($reason); ExoPlayer fallback skipped to honor proxy / IP stack"
+            } else {
+                "Rust video decoder unsupported ($reason)"
+            }
+            failoverNextLineOrReport(msg)
         }
     }
 

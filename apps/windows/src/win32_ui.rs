@@ -94,6 +94,8 @@ const IDM_CYCLE_THEME: usize = 2015;
 
 const IDM_MCP_TOGGLE: usize = 3001;
 const IDM_MCP_ALLOW_LAN: usize = 3002;
+const IDM_MCP_AUTH_TOGGLE: usize = 3003;
+const IDM_MCP_ROTATE_TOKEN: usize = 3004;
 
 const IDM_CAST_SCAN_AND_CAST: usize = 4001;
 const IDM_CAST_IMPORT_CLIPBOARD: usize = 4002;
@@ -524,13 +526,6 @@ unsafe fn build_main_menu_bar() -> HMENU {
     AppendMenuW(view_menu, MF_STRING, IDM_MODE_GUIDE, wide_nul("2D TV Guide").as_ptr());
     AppendMenuW(view_menu, MF_STRING, IDM_MODE_SHARES, wide_nul("Files & Shares").as_ptr());
     AppendMenuW(view_menu, MF_STRING, IDM_MODE_PLUGINS, wide_nul("Plugins (IINA-style)").as_ptr());
-    AppendMenuW(view_menu, MF_STRING, IDM_MODE_SETTINGS, wide_nul("Settings").as_ptr());
-    AppendMenuW(
-        view_menu,
-        MF_STRING,
-        IDM_CYCLE_THEME,
-        wide_nul("Cycle Theme (Dark Cinema / AMOLED / Light)").as_ptr(),
-    );
     AppendMenuW(
         bar,
         MF_POPUP,
@@ -578,50 +573,14 @@ unsafe fn build_main_menu_bar() -> HMENU {
     AppendMenuW(
         playback_menu,
         MF_STRING,
-        IDM_CYCLE_ENGINE,
-        wide_nul("Cycle Player Engine (Auto / Rust / MF / libmpv)").as_ptr(),
-    );
-    AppendMenuW(
-        playback_menu,
-        MF_STRING,
-        IDM_CYCLE_DECODE,
-        wide_nul("Cycle Video Decode Mode (Auto / D3D11VA HW / Software MFT)").as_ptr(),
-    );
-    AppendMenuW(
-        playback_menu,
-        MF_STRING,
-        IDM_TOGGLE_OFFSCREEN,
-        wide_nul("Off-Screen Background Audio Playback").as_ptr(),
-    );
-    AppendMenuW(
-        playback_menu,
-        MF_STRING,
         IDM_CYCLE_AUDIO,
         wide_nul("Cycle Broadcast Audio Track").as_ptr(),
     );
     AppendMenuW(
         playback_menu,
         MF_STRING,
-        IDM_CYCLE_HDR,
-        wide_nul("Cycle HDR Output Preference").as_ptr(),
-    );
-    AppendMenuW(
-        playback_menu,
-        MF_STRING,
         IDM_CYCLE_SUBTITLES,
         wide_nul("Cycle Subtitle Track / Toggle Captions\tC").as_ptr(),
-    );
-    AppendMenuW(
-        playback_menu,
-        MF_STRING,
-        IDM_CYCLE_SUB_DELAY,
-        wide_nul("Cycle Subtitle Sync Offset (±250 ms)").as_ptr(),
-    );
-    AppendMenuW(
-        playback_menu,
-        MF_STRING,
-        IDM_CYCLE_SUB_SCALE,
-        wide_nul("Cycle Subtitle Font Size").as_ptr(),
     );
     AppendMenuW(
         bar,
@@ -651,56 +610,109 @@ unsafe fn build_main_menu_bar() -> HMENU {
     );
     AppendMenuW(bar, MF_POPUP, cast_menu as usize, wide_nul("&Cast").as_ptr());
 
-    let net_menu = CreatePopupMenu();
+    // Dedicated Preferences menu consolidating all player, appearance, network, and MCP settings.
+    let prefs_menu = CreatePopupMenu();
     AppendMenuW(
-        net_menu,
+        prefs_menu,
+        MF_STRING,
+        IDM_MODE_SETTINGS,
+        wide_nul("Open Preferences Panel...").as_ptr(),
+    );
+    AppendMenuW(
+        prefs_menu,
+        MF_STRING,
+        IDM_CYCLE_THEME,
+        wide_nul("Theme (Dark Cinema / AMOLED / Light)").as_ptr(),
+    );
+    AppendMenuW(
+        prefs_menu,
+        MF_STRING,
+        IDM_CYCLE_ENGINE,
+        wide_nul("Player Engine (Auto / Rust / MF / libmpv)").as_ptr(),
+    );
+    AppendMenuW(
+        prefs_menu,
+        MF_STRING,
+        IDM_CYCLE_DECODE,
+        wide_nul("Video Decode Mode (Auto / D3D11VA HW / Software MFT)").as_ptr(),
+    );
+    AppendMenuW(
+        prefs_menu,
+        MF_STRING,
+        IDM_CYCLE_HDR,
+        wide_nul("HDR Output Preference").as_ptr(),
+    );
+    AppendMenuW(
+        prefs_menu,
+        MF_STRING,
+        IDM_TOGGLE_OFFSCREEN,
+        wide_nul("Off-Screen Background Audio Playback").as_ptr(),
+    );
+    AppendMenuW(
+        prefs_menu,
+        MF_STRING,
+        IDM_CYCLE_SUB_DELAY,
+        wide_nul("Subtitle Sync Offset (±250 ms)").as_ptr(),
+    );
+    AppendMenuW(
+        prefs_menu,
+        MF_STRING,
+        IDM_CYCLE_SUB_SCALE,
+        wide_nul("Subtitle Font Size").as_ptr(),
+    );
+    AppendMenuW(
+        prefs_menu,
         MF_STRING,
         IDM_NET_CYCLE_IP_STACK,
-        wide_nul("Cycle IPv4 / IPv6 Stack (Auto / Prefer IPv6 / IPv4 / IPv6)").as_ptr(),
+        wide_nul("Network: IPv4 / IPv6 Stack (Auto / Prefer IPv6 / IPv4 / IPv6)").as_ptr(),
     );
     AppendMenuW(
-        net_menu,
+        prefs_menu,
         MF_STRING,
         IDM_NET_TOGGLE_SMART_ROUTE,
-        wide_nul("Smart Multi-Route Probing & Auto-Failover").as_ptr(),
+        wide_nul("Network: Smart Multi-Route Probing & Auto-Failover").as_ptr(),
     );
     AppendMenuW(
-        net_menu,
+        prefs_menu,
         MF_STRING,
         IDM_NET_CYCLE_PROXY_MODE,
-        wide_nul("Cycle Proxy Mode (Off / Smart Split-Proxy / All)").as_ptr(),
+        wide_nul("Network: Proxy Mode (Off / Smart Split-Proxy / All)").as_ptr(),
     );
     AppendMenuW(
-        net_menu,
+        prefs_menu,
         MF_STRING,
         IDM_NET_IMPORT_PROXY_CLIPBOARD,
-        wide_nul("Set HTTP / SOCKS5 Proxy URL from Clipboard").as_ptr(),
+        wide_nul("Network: Set HTTP / SOCKS5 Proxy URL from Clipboard").as_ptr(),
     );
     AppendMenuW(
-        bar,
-        MF_POPUP,
-        net_menu as usize,
-        wide_nul("&Network").as_ptr(),
-    );
-
-    let mcp_menu = CreatePopupMenu();
-    AppendMenuW(
-        mcp_menu,
+        prefs_menu,
         MF_STRING,
         IDM_MCP_TOGGLE,
-        wide_nul("Enable MCP Server (:9876)\tCtrl+Shift+M").as_ptr(),
+        wide_nul("MCP Server: Enable (:9876)\tCtrl+Shift+M").as_ptr(),
     );
     AppendMenuW(
-        mcp_menu,
+        prefs_menu,
+        MF_STRING,
+        IDM_MCP_AUTH_TOGGLE,
+        wide_nul("MCP Server: Require Bearer Auth Token").as_ptr(),
+    );
+    AppendMenuW(
+        prefs_menu,
         MF_STRING,
         IDM_MCP_ALLOW_LAN,
-        wide_nul("Allow LAN MCP Connections").as_ptr(),
+        wide_nul("MCP Server: Allow LAN Connections (Auth Required)").as_ptr(),
+    );
+    AppendMenuW(
+        prefs_menu,
+        MF_STRING,
+        IDM_MCP_ROTATE_TOKEN,
+        wide_nul("MCP Server: Rotate Bearer Auth Token").as_ptr(),
     );
     AppendMenuW(
         bar,
         MF_POPUP,
-        mcp_menu as usize,
-        wide_nul("&MCP Server").as_ptr(),
+        prefs_menu as usize,
+        wide_nul("&Preferences").as_ptr(),
     );
 
     bar
@@ -730,6 +742,11 @@ unsafe fn sync_menu_checks(hwnd: HWND, rt: &WinRuntime) {
     } else {
         MF_UNCHECKED
     };
+    let auth_flag = if rt.app.mcp_auth_enabled || rt.app.mcp_allow_lan {
+        MF_CHECKED
+    } else {
+        MF_UNCHECKED
+    };
     CheckMenuItem(
         rt.menu_bar,
         IDM_TOGGLE_OFFSCREEN as UINT,
@@ -745,6 +762,11 @@ unsafe fn sync_menu_checks(hwnd: HWND, rt: &WinRuntime) {
         rt.menu_bar,
         IDM_MCP_ALLOW_LAN as UINT,
         MF_BYCOMMAND | lan_flag,
+    );
+    CheckMenuItem(
+        rt.menu_bar,
+        IDM_MCP_AUTH_TOGGLE as UINT,
+        MF_BYCOMMAND | auth_flag,
     );
     let _ = DrawMenuBar(hwnd);
 }
@@ -1568,7 +1590,34 @@ unsafe extern "system" fn wnd_proc(
                 }
                 IDM_MCP_ALLOW_LAN => {
                     rt.app.set_mcp_allow_lan(!rt.app.mcp_allow_lan);
+                    if rt.app.mcp_allow_lan {
+                        rt.show_toast(format!(
+                            "MCP LAN ON (Bearer Auth required): {}",
+                            rt.app.mcp_auth_token
+                        ));
+                    } else {
+                        rt.show_toast("MCP LAN OFF (loopback only)".to_string());
+                    }
                     sync_menu_checks(hwnd, rt);
+                }
+                IDM_MCP_AUTH_TOGGLE => {
+                    if rt.app.mcp_allow_lan {
+                        rt.show_toast(
+                            "MCP Bearer Auth is required while LAN access is enabled".to_string(),
+                        );
+                    } else {
+                        rt.app.set_mcp_auth_enabled(!rt.app.mcp_auth_enabled);
+                        rt.show_toast(if rt.app.mcp_auth_enabled {
+                            format!("MCP Bearer Auth ON: {}", rt.app.mcp_auth_token)
+                        } else {
+                            "MCP Bearer Auth OFF (loopback only)".to_string()
+                        });
+                    }
+                    sync_menu_checks(hwnd, rt);
+                }
+                IDM_MCP_ROTATE_TOKEN => {
+                    let tok = rt.app.regenerate_mcp_auth_token();
+                    rt.show_toast(format!("Rotated MCP Bearer Token: {}", tok));
                 }
                 _ => {}
             }
@@ -1685,7 +1734,7 @@ unsafe extern "system" fn wnd_proc(
                 WorkspaceMode::TvGuide => rt.app.tv_guide_rows.len(),
                 WorkspaceMode::Shares => rt.app.shares.len(),
                 WorkspaceMode::Plugins => rt.app.plugins.len(),
-                WorkspaceMode::Settings => 22,
+                WorkspaceMode::Settings => 26,
             };
             if delta < 0 && rt.app.channel_scroll + 1 < count {
                 rt.app.channel_scroll =
@@ -2027,7 +2076,7 @@ unsafe fn paint_workspace(hdc: HDC, rt: &mut WinRuntime, w: i32, h: i32) {
             (WorkspaceMode::TvGuide, "TV Guide"),
             (WorkspaceMode::Shares, "Shares"),
             (WorkspaceMode::Plugins, "Plugins"),
-            (WorkspaceMode::Settings, "Settings"),
+            (WorkspaceMode::Settings, "Preferences"),
         ];
         for (i, (mode, label)) in tabs.iter().enumerate() {
             let r = RectI32 {

@@ -49,11 +49,11 @@ public final class UniversalMediaState {
     public var parentalMaxRating: String = "unrestricted"
     public var isParentalUnlocked: Bool = false
 
-    // Send to TV
-    public var sendToTvEnabled: Bool = true
+    // Send to TV (strictly per-session opt-in — never auto-started on launch)
+    public var sendToTvEnabled: Bool = false
     public var sendToTvPort: UInt16 = 8765
     public var sendToTvPeers: [SendToTvPeerRecord] = []
-    public var sendToTvStatus: String = ""
+    public var sendToTvStatus: String = "Off (enable per session in Preferences)"
     private var sendToTvServer: RustSendToTvBridge?
     private var sendToTvPollTask: Task<Void, Never>?
 
@@ -103,13 +103,15 @@ public final class UniversalMediaState {
         if let v = raw["cloudSyncPassword"] as? String { cloudSyncPassword = v }
         if let v = raw["parentalControlsEnabled"] as? Bool { parentalControlsEnabled = v }
         if let v = raw["parentalMaxRating"] as? String { parentalMaxRating = v }
-        if let v = raw["sendToTvEnabled"] as? Bool { sendToTvEnabled = v }
         if let v = raw["sendToTvPort"] as? Int, v >= 1024 { sendToTvPort = UInt16(v) }
+        // Never auto-open the LAN Send-to-TV receiver on startup; require per-session opt-in.
+        sendToTvEnabled = false
+        sendToTvStatus = "Off (enable per session in Preferences)"
+        if (raw["sendToTvEnabled"] as? Bool) == true {
+            persistPatch(["sendToTvEnabled": false], catalog: catalog)
+        }
 
         reloadAll(catalog: catalog)
-        if sendToTvEnabled {
-            startSendToTvServer(catalog: catalog)
-        }
     }
 
     public func persistPatch(_ patch: [String: Any], catalog: RustCatalogBridge?) {

@@ -252,6 +252,8 @@ struct LinuxGuiContext {
     mcp_enabled: bool,
     mcp_port: u16,
     mcp_allow_lan: bool,
+    mcp_auth_enabled: bool,
+    mcp_auth_token: String,
     send_to_tv_server: Option<SendToTvServer>,
     send_to_tv_enabled: bool,
     send_to_tv_port: u16,
@@ -294,8 +296,6 @@ struct LinuxGuiContext {
     sidebar_box: *mut GtkWidget,
     epg_box: *mut GtkWidget,
     import_entry: *mut GtkWidget,
-    proxy_entry: *mut GtkWidget,
-    mcp_button: *mut GtkWidget,
     search_entry: *mut GtkWidget,
     pane_title_label: *mut GtkWidget,
     groups_listbox: *mut GtkWidget,
@@ -393,21 +393,10 @@ fn set_linux_send_to_tv_enabled(ctx: &mut LinuxGuiContext, enabled: bool) {
             ctx.send_to_tv_port = srv.port();
             ctx.send_to_tv_enabled = true;
             ctx.send_to_tv_server = Some(srv);
-            if let Ok(guard) = ctx.store.lock() {
-                let _ = guard.set_setting("send_to_tv_enabled", "true");
-            }
         }
         Err(_) => {
             ctx.send_to_tv_enabled = false;
         }
-    }
-}
-
-fn mcp_button_text(ctx: &LinuxGuiContext) -> String {
-    if ctx.mcp_enabled {
-        format!("● MCP Server: ON (:{} /mcp)", ctx.mcp_port)
-    } else {
-        "○ MCP Server: OFF".to_string()
     }
 }
 
@@ -433,6 +422,9 @@ fn set_linux_mcp_enabled(ctx: &mut LinuxGuiContext, enabled: bool) {
         ctx.mcp_allow_lan,
     ) {
         ctx.mcp_port = srv.port();
+        if let Some(tok) = srv.auth_token() {
+            ctx.mcp_auth_token = tok;
+        }
         ctx.mcp_enabled = true;
         ctx.mcp_server = Some(srv);
         if let Ok(guard) = ctx.store.lock() {
@@ -452,6 +444,9 @@ pub fn run_linux_desktop_app() -> Result<(), String> {
         .or_else(|_| CatalogStore::open_in_memory())
         .map_err(|e| e.to_string())?;
     let settings = raw_store.get_settings().unwrap_or_default();
+    if settings.send_to_tv_enabled {
+        let _ = raw_store.set_setting("send_to_tv_enabled", "false");
+    }
     let store = Arc::new(Mutex::new(raw_store));
 
     let mut ctx = Box::new(LinuxGuiContext {
@@ -463,6 +458,8 @@ pub fn run_linux_desktop_app() -> Result<(), String> {
         mcp_enabled: false,
         mcp_port: settings.mcp_port,
         mcp_allow_lan: settings.mcp_allow_lan,
+        mcp_auth_enabled: settings.mcp_auth_enabled,
+        mcp_auth_token: settings.mcp_auth_token.clone().unwrap_or_default(),
         send_to_tv_server: None,
         send_to_tv_enabled: false,
         send_to_tv_port: settings.send_to_tv_port,
@@ -503,8 +500,6 @@ pub fn run_linux_desktop_app() -> Result<(), String> {
         sidebar_box: ptr::null_mut(),
         epg_box: ptr::null_mut(),
         import_entry: ptr::null_mut(),
-        proxy_entry: ptr::null_mut(),
-        mcp_button: ptr::null_mut(),
         search_entry: ptr::null_mut(),
         pane_title_label: ptr::null_mut(),
         groups_listbox: ptr::null_mut(),
@@ -527,9 +522,6 @@ pub fn run_linux_desktop_app() -> Result<(), String> {
 
     if settings.mcp_enabled {
         set_linux_mcp_enabled(&mut ctx, true);
-    }
-    if settings.send_to_tv_enabled {
-        set_linux_send_to_tv_enabled(&mut ctx, true);
     }
 
     unsafe {
@@ -618,18 +610,18 @@ unsafe extern "C" fn on_app_activate(app: *mut GtkApplication, user_data: *mut c
     (gtk.gtk_box_append)(tab_bar, make_btn(gtk, "TV Guide", on_tab_guide_clicked, user_data));
     (gtk.gtk_box_append)(tab_bar, make_btn(gtk, "Shares", on_tab_shares_clicked, user_data));
     (gtk.gtk_box_append)(tab_bar, make_btn(gtk, "Plugins", on_tab_plugins_clicked, user_data));
-    (gtk.gtk_box_append)(tab_bar, make_btn(gtk, "Settings", on_tab_settings_clicked, user_data));
     let spacer = (gtk.gtk_label_new)(CString::new("").unwrap().as_ptr());
     (gtk.gtk_widget_set_hexpand)(spacer, 1);
     (gtk.gtk_box_append)(tab_bar, spacer);
     (gtk.gtk_box_append)(tab_bar, make_btn(gtk, "PiP", on_pip_toggle_clicked, user_data));
+    (gtk.gtk_box_append)(tab_bar, make_btn(gtk, "Preferences", on_tab_settings_clicked, user_data));
     (gtk.gtk_box_append)(root_vbox, tab_bar);
 
     let root_hbox = (gtk.gtk_box_new)(GTK_ORIENTATION_HORIZONTAL, 1);
     (gtk.gtk_widget_set_hexpand)(root_hbox, 1);
     (gtk.gtk_widget_set_vexpand)(root_hbox, 1);
 
-    // 1. Left Sidebar (Import URL/Xtream/Path/Share + Proxy/Cast Endpoint + MCP Toggle + Groups)
+    // 1. Left Sidebar (Import Source/Share/Path + Groups; all preferences live in the dedicated Preferences tab)
     let sidebar = (gtk.gtk_box_new)(GTK_ORIENTATION_VERTICAL, 8);
     (gtk.gtk_widget_set_size_request)(sidebar, 240, -1);
     add_class(gtk, sidebar, "sidebar");
@@ -640,40 +632,13 @@ unsafe extern "C" fn on_app_activate(app: *mut GtkApplication, user_data: *mut c
     (gtk.gtk_box_append)(sidebar, brand);
 
     let import_entry = (gtk.gtk_entry_new)();
-    let ph = CString::new("M3U, xtream://, /path, or proto|name|url").unwrap();
+    let ph = CString::new("M3U, xtream://, /path, socks5://, or cast://").unwrap();
     (gtk.gtk_entry_set_placeholder_text)(import_entry, ph.as_ptr());
     ctx.import_entry = import_entry;
     (gtk.gtk_box_append)(sidebar, import_entry);
 
     let import_btn = make_btn(gtk, "+ Add Source / Share / Path", on_import_clicked, user_data);
     (gtk.gtk_box_append)(sidebar, import_btn);
-
-    let proxy_entry = (gtk.gtk_entry_new)();
-    (gtk.gtk_entry_set_placeholder_text)(
-        proxy_entry,
-        CString::new("socks5://host:1080 or cast://dlna@ip:port")
-            .unwrap()
-            .as_ptr(),
-    );
-    if !ctx.proxy_url.is_empty() {
-        if let Ok(cs) = CString::new(ctx.proxy_url.as_str()) {
-            (gtk.gtk_editable_set_text)(proxy_entry, cs.as_ptr());
-        }
-    }
-    ctx.proxy_entry = proxy_entry;
-    (gtk.gtk_box_append)(sidebar, proxy_entry);
-
-    let proxy_apply_btn = make_btn(
-        gtk,
-        "Apply Proxy / Manual Cast",
-        on_proxy_or_cast_apply_clicked,
-        user_data,
-    );
-    (gtk.gtk_box_append)(sidebar, proxy_apply_btn);
-
-    let mcp_btn = make_btn(gtk, &mcp_button_text(ctx), on_mcp_toggle_clicked, user_data);
-    ctx.mcp_button = mcp_btn;
-    (gtk.gtk_box_append)(sidebar, mcp_btn);
 
     let groups_scroll = (gtk.gtk_scrolled_window_new)();
     (gtk.gtk_widget_set_vexpand)(groups_scroll, 1);
@@ -690,7 +655,7 @@ unsafe extern "C" fn on_app_activate(app: *mut GtkApplication, user_data: *mut c
     (gtk.gtk_scrolled_window_set_child)(groups_scroll, groups_lb);
     (gtk.gtk_box_append)(sidebar, groups_scroll);
 
-    // 2. Middle Column: Active Workspace Pane (Channels / Library / 2D TV Guide / Shares / Plugins / Settings)
+    // 2. Middle Column: Active Workspace Pane (Channels / Library / 2D TV Guide / Shares / Plugins / Preferences)
     let chan_col = (gtk.gtk_box_new)(GTK_ORIENTATION_VERTICAL, 8);
     (gtk.gtk_widget_set_size_request)(chan_col, 340, -1);
     add_class(gtk, chan_col, "channellist");
@@ -768,6 +733,7 @@ unsafe extern "C" fn on_app_activate(app: *mut GtkApplication, user_data: *mut c
 
     (gtk.gtk_box_append)(stage_col, overlay);
 
+    // Live Playback Control Bar (playback controls only; all configuration lives in Preferences)
     let ctrl_bar = (gtk.gtk_box_new)(GTK_ORIENTATION_HORIZONTAL, 6);
     add_class(gtk, ctrl_bar, "controlbar");
 
@@ -777,12 +743,6 @@ unsafe extern "C" fn on_app_activate(app: *mut GtkApplication, user_data: *mut c
     (gtk.gtk_box_append)(ctrl_bar, make_btn(gtk, "★ Fav", on_fav_clicked, user_data));
     (gtk.gtk_box_append)(ctrl_bar, make_btn(gtk, "Audio", on_audio_track_clicked, user_data));
     (gtk.gtk_box_append)(ctrl_bar, make_btn(gtk, "Sub", on_subtitle_track_clicked, user_data));
-    (gtk.gtk_box_append)(ctrl_bar, make_btn(gtk, "Sub ±", on_subtitle_delay_clicked, user_data));
-    (gtk.gtk_box_append)(ctrl_bar, make_btn(gtk, "HW/SW", on_decode_mode_clicked, user_data));
-    (gtk.gtk_box_append)(ctrl_bar, make_btn(gtk, "HDR", on_hdr_mode_clicked, user_data));
-    (gtk.gtk_box_append)(ctrl_bar, make_btn(gtk, "Off-Screen", on_offscreen_toggle_clicked, user_data));
-    (gtk.gtk_box_append)(ctrl_bar, make_btn(gtk, "IPv4/6", on_ip_stack_clicked, user_data));
-    (gtk.gtk_box_append)(ctrl_bar, make_btn(gtk, "Proxy", on_proxy_mode_clicked, user_data));
     (gtk.gtk_box_append)(ctrl_bar, make_btn(gtk, "Cast", on_cast_clicked, user_data));
 
     let now_lbl = (gtk.gtk_label_new)(
@@ -1097,7 +1057,7 @@ unsafe fn refresh_channels_list(gtk: &GtkApi, ctx: &mut LinuxGuiContext) {
             }
         }
         WorkspaceMode::Settings => {
-            set_pane_title(gtk, ctx, "Settings (click any row to toggle/run)");
+            set_pane_title(gtk, ctx, "Preferences (click any row to toggle/run)");
             let mpv_tag = if LinuxHybridPlayer::mpv_available() {
                 "libmpv ready"
             } else {
@@ -1105,7 +1065,7 @@ unsafe fn refresh_channels_list(gtk: &GtkApi, ctx: &mut LinuxGuiContext) {
             };
             let rows = vec![
                 format!(
-                    "01. Send to TV Server (:{}) : {}",
+                    "01. Send to TV Server (:{}, this session) : {}",
                     ctx.send_to_tv_port,
                     if ctx.send_to_tv_enabled { "ON" } else { "OFF" }
                 ),
@@ -1177,8 +1137,9 @@ unsafe fn refresh_channels_list(gtk: &GtkApi, ctx: &mut LinuxGuiContext) {
                     ctx.ip_stack_mode.to_uppercase()
                 ),
                 format!(
-                    "20. Proxy Routing : {}",
-                    ctx.proxy_mode.to_uppercase()
+                    "20. Proxy Routing : {} ({})",
+                    ctx.proxy_mode.to_uppercase(),
+                    if ctx.proxy_url.is_empty() { "none" } else { &ctx.proxy_url }
                 ),
                 format!(
                     "21. MCP Server (:{}) : {}",
@@ -1186,12 +1147,29 @@ unsafe fn refresh_channels_list(gtk: &GtkApi, ctx: &mut LinuxGuiContext) {
                     if ctx.mcp_enabled { "ON" } else { "OFF" }
                 ),
                 format!(
-                    "22. Codec Policy : DV P5/P8 (P7->HDR10) · AC-4 Passthrough Only · VVC={} · Patent-HDR={}",
+                    "22. MCP Allow LAN (Auth Required) : {}",
+                    if ctx.mcp_allow_lan { "ON" } else { "OFF" }
+                ),
+                format!(
+                    "23. MCP Bearer Auth : {}{}",
+                    if ctx.mcp_auth_enabled || ctx.mcp_allow_lan { "ON" } else { "OFF (opt-in)" },
+                    if ctx.mcp_allow_lan { " (LAN enforced)" } else { "" }
+                ),
+                format!(
+                    "24. MCP Bearer Token (click to rotate) : {}",
+                    if ctx.mcp_auth_token.is_empty() { "(not generated)" } else { &ctx.mcp_auth_token }
+                ),
+                format!(
+                    "25. Subtitle Delay Offset : {} ms",
+                    ctx.player.subtitle_delay_ms()
+                ),
+                format!(
+                    "26. Codec Policy : DV P5/P8 (P7->HDR10) · AC-4 Passthrough Only · VVC={} · Patent-HDR={}",
                     if ferrite_media::VVC_ENABLED { "ON" } else { "OFF" },
                     if ferrite_media::PATENT_HDR_ENABLED { "ON" } else { "OFF" }
                 ),
-                "23. Engine Core : Rust SIMD (memchr/Symphonia/quick-xml/flate2/serde_json) + libmpv/FFmpeg".to_string(),
-                "24. Privacy : 100% Free & Open Source · Zero Telemetry".to_string(),
+                "27. Engine Core : Rust SIMD (memchr/Symphonia/quick-xml/flate2/serde_json) + libmpv/FFmpeg".to_string(),
+                "28. Privacy : 100% Free & Open Source · Zero Telemetry".to_string(),
             ];
             for r in rows {
                 append_pane_row(gtk, ctx, &r);
@@ -1397,25 +1375,7 @@ unsafe extern "C" fn on_import_clicked(_btn: *mut GtkWidget, user_data: *mut c_v
             }
         }
         ctx.workspace_mode = WorkspaceMode::Library;
-    } else {
-        import_source_string(ctx, "Linux Playlist", &input);
-    }
-    (gtk.gtk_editable_set_text)(ctx.import_entry, CString::new("").unwrap().as_ptr());
-    refresh_all_lists(gtk, ctx);
-}
-
-unsafe extern "C" fn on_proxy_or_cast_apply_clicked(_btn: *mut GtkWidget, user_data: *mut c_void) {
-    let Ok(gtk) = GtkApi::get() else { return };
-    let ctx = &mut *(user_data as *mut LinuxGuiContext);
-    let raw_ptr = (gtk.gtk_editable_get_text)(ctx.proxy_entry);
-    let input = if raw_ptr.is_null() {
-        String::new()
-    } else {
-        CStr::from_ptr(raw_ptr).to_string_lossy().trim().to_string()
-    };
-
-    // Allow manual cast receiver registration via `cast://dlna@192.168.1.40:1400` or `cast://airplay@192.168.1.50:7000`
-    if let Some(rest) = input.strip_prefix("cast://") {
+    } else if let Some(rest) = input.strip_prefix("cast://") {
         let (proto_str, endpoint) = rest.split_once('@').unwrap_or(("dlna", rest));
         let proto = CastProtocol::from_code(proto_str);
         match ctx
@@ -1434,44 +1394,41 @@ unsafe extern "C" fn on_proxy_or_cast_apply_clicked(_btn: *mut GtkWidget, user_d
                 set_status_label(gtk, ctx, &format!("Cast Target Error: {}", err));
             }
         }
-        return;
+    } else if input.starts_with("socks5://") || input.starts_with("socks5h://") {
+        ctx.proxy_url = input.clone();
+        if ctx.proxy_mode == "off" {
+            ctx.proxy_mode = "smart".to_string();
+        }
+        if let Ok(guard) = ctx.store.lock() {
+            let _ = guard.set_setting("proxy_url", &ctx.proxy_url);
+            let _ = guard.set_setting("proxy_mode", &ctx.proxy_mode);
+        }
+        ctx.sync_player_network_policy();
+        set_status_label(
+            gtk,
+            ctx,
+            &format!("Proxy saved ({}): {}", ctx.proxy_mode.to_uppercase(), ctx.proxy_url),
+        );
+    } else {
+        import_source_string(ctx, "Linux Playlist", &input);
     }
-
-    ctx.proxy_url = input.clone();
-    if input.is_empty() {
-        ctx.proxy_mode = "off".to_string();
-    } else if ctx.proxy_mode == "off" {
-        ctx.proxy_mode = "smart".to_string();
-    }
-    if let Ok(guard) = ctx.store.lock() {
-        let _ = guard.set_setting("proxy_url", &ctx.proxy_url);
-        let _ = guard.set_setting("proxy_mode", &ctx.proxy_mode);
-    }
-    ctx.sync_player_network_policy();
-    set_status_label(
-        gtk,
-        ctx,
-        &format!(
-            "Network Proxy: mode={} url={}",
-            ctx.proxy_mode.to_uppercase(),
-            if ctx.proxy_url.is_empty() {
-                "none"
-            } else {
-                &ctx.proxy_url
-            }
-        ),
-    );
+    (gtk.gtk_editable_set_text)(ctx.import_entry, CString::new("").unwrap().as_ptr());
+    refresh_all_lists(gtk, ctx);
 }
 
 unsafe extern "C" fn on_mcp_toggle_clicked(_btn: *mut GtkWidget, user_data: *mut c_void) {
     let Ok(gtk) = GtkApi::get() else { return };
     let ctx = &mut *(user_data as *mut LinuxGuiContext);
     set_linux_mcp_enabled(ctx, !ctx.mcp_enabled);
-    if !ctx.mcp_button.is_null() {
-        if let Ok(cs) = CString::new(mcp_button_text(ctx)) {
-            (gtk.gtk_button_set_label)(ctx.mcp_button, cs.as_ptr());
-        }
-    }
+    set_status_label(
+        gtk,
+        ctx,
+        if ctx.mcp_enabled {
+            "MCP Server ON"
+        } else {
+            "MCP Server OFF"
+        },
+    );
 }
 
 unsafe extern "C" fn on_search_changed(entry: *mut GtkWidget, user_data: *mut c_void) {
@@ -1705,6 +1662,68 @@ unsafe fn handle_settings_row_click(gtk: &GtkApi, ctx: &mut LinuxGuiContext, idx
         18 => on_ip_stack_clicked(ptr::null_mut(), ctx as *mut LinuxGuiContext as *mut c_void),
         19 => on_proxy_mode_clicked(ptr::null_mut(), ctx as *mut LinuxGuiContext as *mut c_void),
         20 => on_mcp_toggle_clicked(ptr::null_mut(), ctx as *mut LinuxGuiContext as *mut c_void),
+        21 => {
+            ctx.mcp_allow_lan = !ctx.mcp_allow_lan;
+            if let Ok(g) = ctx.store.lock() {
+                let _ = g.set_setting(
+                    "mcp_allow_lan",
+                    if ctx.mcp_allow_lan { "true" } else { "false" },
+                );
+                if ctx.mcp_allow_lan {
+                    if let Ok(tok) = g.ensure_mcp_auth_token() {
+                        ctx.mcp_auth_token = tok;
+                    }
+                }
+            }
+            if ctx.mcp_enabled {
+                set_linux_mcp_enabled(ctx, true);
+            }
+            set_status_label(
+                gtk,
+                ctx,
+                if ctx.mcp_allow_lan {
+                    "MCP Allow LAN: ON (Bearer Auth required)"
+                } else {
+                    "MCP Allow LAN: OFF (loopback only)"
+                },
+            );
+        }
+        22 => {
+            if ctx.mcp_allow_lan {
+                set_status_label(gtk, ctx, "MCP Bearer Auth stays ON while LAN access is enabled");
+            } else {
+                ctx.mcp_auth_enabled = !ctx.mcp_auth_enabled;
+                if let Ok(g) = ctx.store.lock() {
+                    let _ = g.set_setting(
+                        "mcp_auth_enabled",
+                        if ctx.mcp_auth_enabled { "true" } else { "false" },
+                    );
+                    if ctx.mcp_auth_enabled {
+                        if let Ok(tok) = g.ensure_mcp_auth_token() {
+                            ctx.mcp_auth_token = tok;
+                        }
+                    }
+                }
+                set_status_label(
+                    gtk,
+                    ctx,
+                    if ctx.mcp_auth_enabled {
+                        "MCP Bearer Auth: ON"
+                    } else {
+                        "MCP Bearer Auth: OFF (loopback only)"
+                    },
+                );
+            }
+        }
+        23 => {
+            if let Ok(g) = ctx.store.lock() {
+                if let Ok(tok) = g.regenerate_mcp_auth_token() {
+                    ctx.mcp_auth_token = tok.clone();
+                    set_status_label(gtk, ctx, &format!("Rotated MCP Bearer token: {}", tok));
+                }
+            }
+        }
+        24 => on_subtitle_delay_clicked(ptr::null_mut(), ctx as *mut LinuxGuiContext as *mut c_void),
         _ => {}
     }
     refresh_channels_list(gtk, ctx);

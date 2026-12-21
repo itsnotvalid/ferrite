@@ -459,39 +459,28 @@ class MainActivity : AppCompatActivity() {
         }
         actionRow1.addView(makeActionButton("+ Source") { showImportDialog() })
         actionRow1.addView(makeActionButton("EPG") { showEpgScheduleDialog() })
-        actionRow1.addView(makeActionButton("AV/Sub") { showAudioHdrSubtitleDialog() })
+        actionRow1.addView(makeActionButton("Cast") { showCastDialog() })
         actionRow1.addView(makeActionButton("HUD") {
             showHud = !showHud
             renderHud(player.telemetry, null)
         })
+        if (!isTelevision && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            actionRow1.addView(makeActionButton("PiP") { enterPip() })
+        }
         leftRail.addView(actionRow1)
 
         val actionRow2 = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
             setPadding(0, dp(2), 0, dp(8))
         }
-        actionRow2.addView(makeActionButton("Cast") { showCastDialog() })
-        actionRow2.addView(makeActionButton("Net") { showNetworkProxyDialog() })
-        val mcpBtn = makeActionButton(if (catalog.isMcpRunning) "MCP ●" else "MCP") {
-            showMcpServerDialog()
-        }
-        mcpActionButton = mcpBtn
-        actionRow2.addView(mcpBtn)
-        if (!isTelevision && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            actionRow2.addView(makeActionButton("PiP") { enterPip() })
-        }
+        actionRow2.addView(makeActionButton("Lib") { showLibraryDialog() })
+        actionRow2.addView(makeActionButton("Guide") { showTvGuideGridDialog() })
+        actionRow2.addView(makeActionButton("Shares") { showSharesDialog() })
+        actionRow2.addView(makeActionButton("Plug") { showPluginsDialog() })
+        val prefBtn = makeActionButton("Prefs") { showSettingsDialog() }
+        mcpActionButton = null
+        actionRow2.addView(prefBtn)
         leftRail.addView(actionRow2)
-
-        val actionRow3 = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            setPadding(0, dp(2), 0, dp(8))
-        }
-        actionRow3.addView(makeActionButton("Lib") { showLibraryDialog() })
-        actionRow3.addView(makeActionButton("Guide") { showTvGuideGridDialog() })
-        actionRow3.addView(makeActionButton("Shares") { showSharesDialog() })
-        actionRow3.addView(makeActionButton("Plug") { showPluginsDialog() })
-        actionRow3.addView(makeActionButton("Set") { showSettingsDialog() })
-        leftRail.addView(actionRow3)
 
         groupListView = ListView(this).apply {
             dividerHeight = 0
@@ -1268,57 +1257,93 @@ class MainActivity : AppCompatActivity() {
             setPadding(dp(20), dp(14), dp(20), dp(8))
         }
 
+        val st0 = runCatching { catalog.getRawSettingsJson() }.getOrNull() ?: JSONObject()
+        var currentToken = st0.optString("mcpAuthToken", "")
+        var authEnabled = st0.optBoolean("mcpAuthEnabled", false)
+
         val statusLabel = TextView(this).apply {
             textSize = 13f
             typeface = Typeface.MONOSPACE
-            text = if (catalog.isMcpRunning) {
+        }
+
+        fun refreshLabels() {
+            val epLine = if (catalog.isMcpRunning) {
                 "Active Endpoint:\n${catalog.mcpEndpointUrl}"
             } else {
                 "Status: Stopped (port $mcpConfiguredPort)"
             }
+            val authLine = if (authEnabled || mcpAllowLan) {
+                "\nBearer Auth: REQUIRED\nToken: ${currentToken.ifEmpty { "(auto-generated on start)" }}"
+            } else {
+                "\nBearer Auth: Optional (loopback only)"
+            }
+            statusLabel.text = epLine + authLine
         }
+        refreshLabels()
 
         val enableCheck = CheckBox(this).apply {
             text = "Enable MCP Server (:$mcpConfiguredPort)"
             isChecked = catalog.isMcpRunning
         }
 
+        val authCheck = CheckBox(this).apply {
+            text = "Require Bearer Token Auth"
+            isChecked = authEnabled || mcpAllowLan
+            isEnabled = !mcpAllowLan
+        }
+
         val lanCheck = CheckBox(this).apply {
-            text = "Allow LAN Connections (control from Mac/PC)"
+            text = "Allow LAN Connections (Requires Bearer Auth)"
             isChecked = mcpAllowLan
         }
 
         enableCheck.setOnCheckedChangeListener { _, checked ->
             mcpAllowLan = lanCheck.isChecked
             setMcpServerEnabled(checked, persist = true)
-            statusLabel.text = if (catalog.isMcpRunning) {
-                "Active Endpoint:\n${catalog.mcpEndpointUrl}"
-            } else {
-                "Status: Stopped (port $mcpConfiguredPort)"
-            }
+            currentToken = runCatching { catalog.getRawSettingsJson().optString("mcpAuthToken", currentToken) }.getOrDefault(currentToken)
+            refreshLabels()
+        }
+
+        authCheck.setOnCheckedChangeListener { _, reqAuth ->
+            authEnabled = reqAuth
+            runCatching { catalog.updateSettings("{\"mcpAuthEnabled\":$reqAuth}") }
+            currentToken = runCatching { catalog.getRawSettingsJson().optString("mcpAuthToken", currentToken) }.getOrDefault(currentToken)
+            refreshLabels()
         }
 
         lanCheck.setOnCheckedChangeListener { _, allowLan ->
             mcpAllowLan = allowLan
+            authCheck.isEnabled = !allowLan
+            if (allowLan) authCheck.isChecked = true
             runCatching { catalog.updateSettings("{\"mcpAllowLan\":$allowLan}") }
+            currentToken = runCatching { catalog.getRawSettingsJson().optString("mcpAuthToken", currentToken) }.getOrDefault(currentToken)
             if (catalog.isMcpRunning) {
                 setMcpServerEnabled(true, persist = true)
-                statusLabel.text = "Active Endpoint:\n${catalog.mcpEndpointUrl}"
             }
+            refreshLabels()
         }
 
         box.addView(enableCheck)
+        box.addView(authCheck)
         box.addView(lanCheck)
         box.addView(statusLabel)
 
         AlertDialog.Builder(this)
-            .setTitle("MCP Server")
+            .setTitle("MCP Server & Opt-In Auth")
             .setView(box)
-            .setNeutralButton("Copy URL") { _, _ ->
-                val url = catalog.mcpEndpointUrl
+            .setNeutralButton("Copy Token / URL") { _, _ ->
+                val clipVal = if ((authEnabled || mcpAllowLan) && currentToken.isNotEmpty()) {
+                    "URL: ${catalog.mcpEndpointUrl}\nAuthorization: Bearer $currentToken"
+                } else {
+                    catalog.mcpEndpointUrl
+                }
                 val cb = getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
-                cb?.setPrimaryClip(ClipData.newPlainText("Ferrite MCP URL", url))
-                Toast.makeText(this, "Copied $url", Toast.LENGTH_SHORT).show()
+                cb?.setPrimaryClip(ClipData.newPlainText("Ferrite MCP", clipVal))
+                Toast.makeText(this, "Copied MCP details", Toast.LENGTH_SHORT).show()
+            }
+            .setNegativeButton("Rotate Token") { _, _ ->
+                runCatching { catalog.updateSettings("{\"regenerateMcpAuthToken\":true}") }
+                Toast.makeText(this, "Rotated MCP Bearer token", Toast.LENGTH_SHORT).show()
             }
             .setPositiveButton("Done", null)
             .show()
@@ -1785,7 +1810,14 @@ class MainActivity : AppCompatActivity() {
             "spatial" -> "Spatial Audio (OS Output)"
             else -> st.optString("audioOutputMode", "auto")
         }
+        val mcpSummary = buildString {
+            append(if (catalog.isMcpRunning) "ON (:$mcpConfiguredPort)" else "OFF")
+            if (st.optBoolean("mcpAuthEnabled", false) || mcpAllowLan) append(" · Auth ON")
+        }
         val opts = arrayOf(
+            "Audio, Video, Decode, HDR & Subtitles…",
+            "Network, IPv4/IPv6, Smart Routing & Proxy…",
+            "MCP Server & Opt-In Bearer Auth ($mcpSummary)…",
             "Send to TV: Discover LAN Ferrite TVs",
             "Backup: Export Local File (.ferritebackup.json)",
             "Backup: Restore from Local File",
@@ -1800,43 +1832,45 @@ class MainActivity : AppCompatActivity() {
             "Parental Controls: Set 4-Digit PIN",
             "Cloud Sync (WebDAV): Push Now",
             "Cloud Sync (WebDAV): Pull Now",
-            "Network, IPv4/IPv6 & Proxy Settings",
             "Codec Policy & Engine Capabilities"
         )
         AlertDialog.Builder(this)
-            .setTitle("Ferrite Settings (v0.3 · Free & Open Source)")
+            .setTitle("Ferrite Preferences (v0.3 · Free & Open Source)")
             .setItems(opts) { _, which ->
                 when (which) {
-                    0 -> uiScope.launch(Dispatchers.IO) {
+                    0 -> showAudioHdrSubtitleDialog()
+                    1 -> showNetworkProxyDialog()
+                    2 -> showMcpServerDialog()
+                    3 -> uiScope.launch(Dispatchers.IO) {
                         val peers = catalog.discoverSendToTvPeers()
                         withContext(Dispatchers.Main) {
                             Toast.makeText(this@MainActivity, "Found ${peers.length()} Ferrite TV receiver(s)", Toast.LENGTH_SHORT).show()
                         }
                     }
-                    1 -> exportBackupLauncher.launch("ferrite-backup.ferritebackup.json")
-                    2 -> restoreBackupLauncher.launch(arrayOf("application/json", "*/*"))
-                    3 -> {
+                    4 -> exportBackupLauncher.launch("ferrite-backup.ferritebackup.json")
+                    5 -> restoreBackupLauncher.launch(arrayOf("application/json", "*/*"))
+                    6 -> {
                         val modes = listOf("dark_cinema", "amoled_black", "light", "system")
                         val cur = st.optString("themeMode", "dark_cinema")
                         val next = modes[(modes.indexOf(cur) + 1) % modes.size]
                         catalog.updateSettings("{\"themeMode\":\"$next\"}")
                         Toast.makeText(this, "Theme: $next", Toast.LENGTH_SHORT).show()
                     }
-                    4 -> {
+                    7 -> {
                         val engines = listOf("auto", "rust", "native_fallback", "mpv")
                         val cur = st.optString("enginePreference", "auto")
                         val next = engines[(engines.indexOf(cur) + 1) % engines.size]
                         catalog.updateSettings("{\"enginePreference\":\"$next\"}")
                         Toast.makeText(this, "Engine: $next", Toast.LENGTH_SHORT).show()
                     }
-                    5 -> {
+                    8 -> {
                         val nv = !player.backgroundPlayOffscreen
                         player.backgroundPlayOffscreen = nv
                         catalog.updateSettings("{\"backgroundPlayOffscreen\":$nv}")
                         Toast.makeText(this, "Background Play: ${if (nv) "ON" else "OFF"}", Toast.LENGTH_SHORT).show()
                     }
-                    6 -> if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && !isTelevision) enterPip()
-                    7 -> {
+                    9 -> if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && !isTelevision) enterPip()
+                    10 -> {
                         val modes = listOf("auto", "stereo", "surround", "passthrough", "spatial")
                         val cur = st.optString("audioOutputMode", "auto")
                         val next = modes[(modes.indexOf(cur) + 1) % modes.size]
@@ -1844,26 +1878,26 @@ class MainActivity : AppCompatActivity() {
                         catalog.updateSettings("{\"audioOutputMode\":\"$next\"}")
                         Toast.makeText(this, "Audio Output: $next", Toast.LENGTH_SHORT).show()
                     }
-                    8 -> {
+                    11 -> {
                         val modes = listOf("off", "lanczos", "ai_cas")
                         val cur = st.optString("upscalingMode", "off")
                         val next = modes[(modes.indexOf(cur) + 1) % modes.size]
                         catalog.updateSettings("{\"upscalingMode\":\"$next\"}")
                         Toast.makeText(this, "Upscaling: $next", Toast.LENGTH_SHORT).show()
                     }
-                    9 -> {
+                    12 -> {
                         val nv = !st.optBoolean("previewEnabled", true)
                         catalog.updateSettings("{\"previewEnabled\":$nv,\"liveSnapshotsEnabled\":$nv}")
                         Toast.makeText(this, "Preview: ${if (nv) "ON" else "OFF"}", Toast.LENGTH_SHORT).show()
                     }
-                    10 -> {
+                    13 -> {
                         val modes = listOf("off", "button", "auto")
                         val cur = st.optString("skipIntroMode", "button")
                         val next = modes[(modes.indexOf(cur) + 1) % modes.size]
                         catalog.updateSettings("{\"skipIntroMode\":\"$next\"}")
                         Toast.makeText(this, "Skip Intros: $next", Toast.LENGTH_SHORT).show()
                     }
-                    11 -> {
+                    14 -> {
                         val et = EditText(this).apply { hint = "Enter 4-digit PIN (blank clears)" }
                         AlertDialog.Builder(this)
                             .setTitle("Parental PIN")
@@ -1877,19 +1911,18 @@ class MainActivity : AppCompatActivity() {
                             .setNegativeButton("Cancel", null)
                             .show()
                     }
-                    12 -> uiScope.launch(Dispatchers.IO) {
+                    15 -> uiScope.launch(Dispatchers.IO) {
                         val msg = runCatching { catalog.pushCloudSync() }.getOrElse { it.message ?: "Sync failed" }
                         withContext(Dispatchers.Main) { Toast.makeText(this@MainActivity, msg, Toast.LENGTH_LONG).show() }
                     }
-                    13 -> uiScope.launch(Dispatchers.IO) {
+                    16 -> uiScope.launch(Dispatchers.IO) {
                         val msg = runCatching { catalog.pullCloudSync() }.getOrElse { it.message ?: "Sync failed" }
                         withContext(Dispatchers.Main) {
                             Toast.makeText(this@MainActivity, msg, Toast.LENGTH_LONG).show()
                             reloadCatalogAndUi()
                         }
                     }
-                    14 -> showNetworkProxyDialog()
-                    15 -> showEngineCapabilitiesDialog()
+                    17 -> showEngineCapabilitiesDialog()
                 }
             }
             .setNegativeButton("Close", null)

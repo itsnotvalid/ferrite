@@ -281,6 +281,8 @@ pub struct WinAppState {
     pub mcp_server: Option<ferrite_core::McpServer>,
     pub mcp_enabled: bool,
     pub mcp_allow_lan: bool,
+    pub mcp_auth_enabled: bool,
+    pub mcp_auth_token: String,
     pub mcp_port: u16,
     pub mcp_endpoint: String,
     pub send_to_tv_server: Option<SendToTvServer>,
@@ -393,6 +395,8 @@ impl WinAppState {
             mcp_server: None,
             mcp_enabled: false,
             mcp_allow_lan: settings.mcp_allow_lan,
+            mcp_auth_enabled: settings.mcp_auth_enabled,
+            mcp_auth_token: settings.mcp_auth_token.unwrap_or_default(),
             mcp_port: settings.mcp_port,
             mcp_endpoint: format!("http://127.0.0.1:{}/mcp", settings.mcp_port),
             send_to_tv_server: None,
@@ -508,6 +512,9 @@ impl WinAppState {
             Ok(srv) => {
                 self.mcp_port = srv.port();
                 self.mcp_endpoint = srv.endpoint_url();
+                if let Some(tok) = srv.auth_token() {
+                    self.mcp_auth_token = tok;
+                }
                 self.mcp_enabled = true;
                 self.mcp_server = Some(srv);
                 if let Ok(guard) = self.store.lock() {
@@ -530,10 +537,37 @@ impl WinAppState {
         self.mcp_allow_lan = allow_lan;
         if let Ok(guard) = self.store.lock() {
             let _ = guard.set_setting("mcp_allow_lan", if allow_lan { "true" } else { "false" });
+            if allow_lan {
+                if let Ok(tok) = guard.ensure_mcp_auth_token() {
+                    self.mcp_auth_token = tok;
+                }
+            }
         }
         if self.mcp_enabled {
             self.set_mcp_enabled(true);
         }
+    }
+
+    pub fn set_mcp_auth_enabled(&mut self, enabled: bool) {
+        self.mcp_auth_enabled = enabled;
+        if let Ok(guard) = self.store.lock() {
+            let _ = guard.set_setting("mcp_auth_enabled", if enabled { "true" } else { "false" });
+            if enabled {
+                if let Ok(tok) = guard.ensure_mcp_auth_token() {
+                    self.mcp_auth_token = tok;
+                }
+            }
+        }
+    }
+
+    pub fn regenerate_mcp_auth_token(&mut self) -> String {
+        if let Ok(guard) = self.store.lock() {
+            if let Ok(tok) = guard.regenerate_mcp_auth_token() {
+                self.mcp_auth_token = tok.clone();
+                return tok;
+            }
+        }
+        self.mcp_auth_token.clone()
     }
 
     pub fn set_send_to_tv_enabled(&mut self, enabled: bool, inbox_dir: std::path::PathBuf) {
@@ -694,12 +728,29 @@ impl WinAppState {
                 if self.mcp_enabled { "ON" } else { "OFF" }
             ),
             format!(
-                "22. Codec Policy : DV P5/P8 (P7->HDR10) · AC-4 Passthrough · VVC={} · Patent-HDR={}",
+                "22. MCP Bearer Auth : {}{}",
+                if self.mcp_auth_enabled || self.mcp_allow_lan {
+                    "ON"
+                } else {
+                    "OFF (opt-in)"
+                },
+                if self.mcp_allow_lan { " (LAN enforced)" } else { "" }
+            ),
+            format!(
+                "23. MCP Bearer Token (click to rotate) : {}",
+                if self.mcp_auth_token.is_empty() {
+                    "(not generated)"
+                } else {
+                    &self.mcp_auth_token
+                }
+            ),
+            format!(
+                "24. Codec Policy : DV P5/P8 (P7->HDR10) · AC-4 Passthrough · VVC={} · Patent-HDR={}",
                 if ferrite_media::VVC_ENABLED { "ON" } else { "OFF" },
                 if ferrite_media::PATENT_HDR_ENABLED { "ON" } else { "OFF" }
             ),
-            "23. Engine Core : Rust SIMD (memchr/Symphonia/quick-xml/flate2/serde_json) + libmpv-2.dll".to_string(),
-            "24. Privacy : Free & Open Source · Zero Telemetry".to_string(),
+            "25. Engine Core : Rust SIMD (memchr/Symphonia/quick-xml/flate2/serde_json) + libmpv-2.dll".to_string(),
+            "26. Privacy : Free & Open Source · Zero Telemetry".to_string(),
         ]
     }
 
@@ -945,6 +996,21 @@ impl WinAppState {
             20 => {
                 self.toggle_mcp_server();
                 format!("MCP Server: {}", if self.mcp_enabled { "ON" } else { "OFF" })
+            }
+            21 => {
+                if self.mcp_allow_lan {
+                    "MCP Bearer Auth stays ON while LAN access is enabled".to_string()
+                } else {
+                    self.set_mcp_auth_enabled(!self.mcp_auth_enabled);
+                    format!(
+                        "MCP Bearer Auth: {}",
+                        if self.mcp_auth_enabled { "ON" } else { "OFF" }
+                    )
+                }
+            }
+            22 => {
+                let tok = self.regenerate_mcp_auth_token();
+                format!("Rotated MCP Bearer token: {}", tok)
             }
             _ => return None,
         };
@@ -1645,7 +1711,16 @@ mod tests {
         let mut app = WinAppState::open(None).expect("in-memory WinAppState");
         assert_eq!(app.workspace_mode, WorkspaceMode::LiveTv);
         assert!(!app.send_to_tv_enabled);
-        assert_eq!(app.settings_rows(false, "backup.json").len(), 24);
+        assert_eq!(app.settings_rows(false, "backup.json").len(), 26);
+
+        // Opt-in MCP Bearer Auth toggle & token rotation
+        assert!(!app.mcp_auth_enabled);
+        app.activate_settings_row(21, Path::new("b.json"), Path::new("in"));
+        assert!(app.mcp_auth_enabled);
+        let first_tok = app.mcp_auth_token.clone();
+        assert!(first_tok.starts_with("frt_"));
+        app.activate_settings_row(22, Path::new("b.json"), Path::new("in"));
+        assert_ne!(app.mcp_auth_token, first_tok);
 
         let tmp_dir = std::env::temp_dir().join("ferrite_win_state_test");
         let _ = std::fs::create_dir_all(&tmp_dir);

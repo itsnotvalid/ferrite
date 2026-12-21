@@ -18,6 +18,8 @@ pub struct AppSettings {
     pub mcp_enabled: bool,
     pub mcp_port: u16,
     pub mcp_allow_lan: bool,
+    pub mcp_auth_enabled: bool,
+    pub mcp_auth_token: Option<String>,
     pub engine_preference: String,
     pub decode_mode: String,
     pub hdr_preference: String,
@@ -71,6 +73,8 @@ impl Default for AppSettings {
             mcp_enabled: false,
             mcp_port: 9876,
             mcp_allow_lan: false,
+            mcp_auth_enabled: false,
+            mcp_auth_token: None,
             engine_preference: "auto".to_string(),
             decode_mode: "auto".to_string(),
             hdr_preference: "auto".to_string(),
@@ -113,7 +117,7 @@ impl Default for AppSettings {
             cloud_sync_password: None,
             parental_controls_enabled: false,
             parental_max_rating: "unrestricted".to_string(),
-            send_to_tv_enabled: true,
+            send_to_tv_enabled: false,
             send_to_tv_port: 8765,
         }
     }
@@ -137,6 +141,10 @@ impl AppSettings {
         out.push_str(&self.mcp_port.to_string());
         out.push_str(",\"mcpAllowLan\":");
         out.push_str(if self.mcp_allow_lan { "true" } else { "false" });
+        out.push_str(",\"mcpAuthEnabled\":");
+        out.push_str(if self.mcp_auth_enabled { "true" } else { "false" });
+        out.push_str(",\"mcpAuthToken\":");
+        push_json_opt_str(out, self.mcp_auth_token.as_deref());
         out.push_str(",\"enginePreference\":");
         push_json_str(out, &self.engine_preference);
         out.push_str(",\"decodeMode\":");
@@ -1503,6 +1511,27 @@ impl CatalogStore {
         Ok(())
     }
 
+    pub fn ensure_mcp_auth_token(&self) -> Result<String> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT value FROM app_settings WHERE key = 'mcp_auth_token';")?;
+        if stmt.step()? {
+            let existing = stmt.column_text(0);
+            let trimmed = existing.trim();
+            if trimmed.len() >= 16 {
+                return Ok(trimmed.to_string());
+            }
+        }
+        drop(stmt);
+        self.regenerate_mcp_auth_token()
+    }
+
+    pub fn regenerate_mcp_auth_token(&self) -> Result<String> {
+        let token = generate_secure_token();
+        self.set_setting("mcp_auth_token", &token)?;
+        Ok(token)
+    }
+
     pub fn get_settings(&self) -> Result<AppSettings> {
         let mut out = AppSettings::default();
         let mut stmt = self.conn.prepare("SELECT key, value FROM app_settings;")?;
@@ -1519,6 +1548,12 @@ impl CatalogStore {
                     }
                 }
                 "mcp_allow_lan" => out.mcp_allow_lan = matches!(v.as_str(), "1" | "true" | "TRUE"),
+                "mcp_auth_enabled" => {
+                    out.mcp_auth_enabled = matches!(v.as_str(), "1" | "true" | "TRUE")
+                }
+                "mcp_auth_token" => {
+                    out.mcp_auth_token = if v.trim().is_empty() { None } else { Some(v) };
+                }
                 "engine_preference" => out.engine_preference = v,
                 "decode_mode" => out.decode_mode = v,
                 "hdr_preference" => out.hdr_preference = v,
@@ -1674,6 +1709,26 @@ impl CatalogStore {
                 "mcpAllowLan" | "mcp_allow_lan" => {
                     if let Some(b) = val.as_bool() {
                         self.set_setting("mcp_allow_lan", if b { "true" } else { "false" })?;
+                        if b {
+                            let _ = self.ensure_mcp_auth_token()?;
+                        }
+                    }
+                }
+                "mcpAuthEnabled" | "mcp_auth_enabled" => {
+                    if let Some(b) = val.as_bool() {
+                        self.set_setting("mcp_auth_enabled", if b { "true" } else { "false" })?;
+                        if b {
+                            let _ = self.ensure_mcp_auth_token()?;
+                        }
+                    }
+                }
+                "mcpAuthToken" | "mcp_auth_token" => {
+                    let clean = val.as_str().unwrap_or("").trim();
+                    self.set_setting("mcp_auth_token", clean)?;
+                }
+                "regenerateMcpAuthToken" | "regenerate_mcp_auth_token" => {
+                    if val.as_bool() == Some(true) {
+                        let _ = self.regenerate_mcp_auth_token()?;
                     }
                 }
                 "enginePreference" | "engine_preference" => {
@@ -2396,4 +2451,46 @@ fn unix_now() -> i64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)
         .unwrap_or(0)
+}
+
+pub fn generate_secure_token() -> String {
+    use sha2::{Digest, Sha256};
+    use std::io::Read;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static COUNTER: AtomicU64 = AtomicU64::new(1);
+    let mut hasher = Sha256::new();
+
+    #[cfg(unix)]
+    if let Ok(mut f) = std::fs::File::open("/dev/urandom") {
+        let mut buf = [0u8; 32];
+        if f.read_exact(&mut buf).is_ok() {
+            hasher.update(buf);
+        }
+    }
+
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    hasher.update(nanos.to_le_bytes());
+    hasher.update(std::process::id().to_le_bytes());
+    let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+    hasher.update(seq.to_le_bytes());
+    let stack_anchor: u8 = 0;
+    hasher.update((&stack_anchor as *const u8 as usize).to_le_bytes());
+    // Mix thread id debug representation + RandomState entropy (uses OS getrandom/BCryptGenRandom under the hood)
+    let rs = std::collections::hash_map::RandomState::new();
+    let h1 = std::hash::BuildHasher::hash_one(&rs, nanos ^ (seq as u128));
+    let h2 = std::hash::BuildHasher::hash_one(&rs, seq.wrapping_mul(0x9E37_79B9_7F4A_7C15));
+    hasher.update(h1.to_le_bytes());
+    hasher.update(h2.to_le_bytes());
+
+    let digest = hasher.finalize();
+    let mut out = String::with_capacity(48);
+    out.push_str("frt_");
+    for byte in &digest[..22] {
+        out.push_str(&format!("{:02x}", byte));
+    }
+    out
 }

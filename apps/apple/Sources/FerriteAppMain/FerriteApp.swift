@@ -36,6 +36,13 @@ struct FerriteApp: App {
                 .frame(minWidth: 1040, minHeight: 620)
         }
         .commands {
+            CommandGroup(replacing: .appSettings) {
+                Button("Preferences…") {
+                    viewModel.universal.activeTab = .settings
+                }
+                .keyboardShortcut(",", modifiers: [.command])
+            }
+
             CommandGroup(after: .newItem) {
                 Button("Add IPTV Source…") {
                     viewModel.isShowingImportSheet = true
@@ -90,34 +97,6 @@ struct FerriteApp: App {
 
                 Divider()
 
-                Menu("Video Decoder (HW / SW)") {
-                    ForEach(DecodeModePreference.allCases) { dec in
-                        Button {
-                            viewModel.player.setDecodePreference(dec, persistIn: viewModel.catalog)
-                        } label: {
-                            if dec == viewModel.player.decodePreference {
-                                Text("✓ \(dec.rawValue)")
-                            } else {
-                                Text(dec.rawValue)
-                            }
-                        }
-                    }
-                }
-
-                Menu("HDR & Dynamic Range") {
-                    ForEach(HdrModePreference.allCases) { hdrPref in
-                        Button {
-                            viewModel.player.setHdrPreference(hdrPref, persistIn: viewModel.catalog)
-                        } label: {
-                            if hdrPref == viewModel.player.hdrPreference {
-                                Text("✓ \(hdrPref.rawValue)")
-                            } else {
-                                Text(hdrPref.rawValue)
-                            }
-                        }
-                    }
-                }
-
                 Menu("Subtitles & Captions") {
                     Toggle(
                         "Enable Subtitles / Closed Captions",
@@ -170,6 +149,47 @@ struct FerriteApp: App {
 
                 Divider()
 
+                Button("Cast / AirPlay / DLNA / Google Cast…") {
+                    viewModel.isShowingCastSheet = true
+                }
+                .keyboardShortcut("k", modifiers: [.command])
+            }
+
+            CommandMenu("Preferences") {
+                Button("Open Preferences…") {
+                    viewModel.universal.activeTab = .settings
+                }
+
+                Divider()
+
+                Menu("Video Decoder (HW / SW)") {
+                    ForEach(DecodeModePreference.allCases) { dec in
+                        Button {
+                            viewModel.player.setDecodePreference(dec, persistIn: viewModel.catalog)
+                        } label: {
+                            if dec == viewModel.player.decodePreference {
+                                Text("✓ \(dec.rawValue)")
+                            } else {
+                                Text(dec.rawValue)
+                            }
+                        }
+                    }
+                }
+
+                Menu("HDR & Dynamic Range") {
+                    ForEach(HdrModePreference.allCases) { hdrPref in
+                        Button {
+                            viewModel.player.setHdrPreference(hdrPref, persistIn: viewModel.catalog)
+                        } label: {
+                            if hdrPref == viewModel.player.hdrPreference {
+                                Text("✓ \(hdrPref.rawValue)")
+                            } else {
+                                Text(hdrPref.rawValue)
+                            }
+                        }
+                    }
+                }
+
                 Toggle(
                     "Off-Screen Background Playback",
                     isOn: Binding(
@@ -178,47 +198,64 @@ struct FerriteApp: App {
                     )
                 )
 
-                Button("Cast / AirPlay / DLNA / Google Cast…") {
-                    viewModel.isShowingCastSheet = true
-                }
-                .keyboardShortcut("k", modifiers: [.command])
+                Divider()
 
                 Button("Network, IPv6, Smart Routing & Proxy…") {
                     viewModel.isShowingNetworkSheet = true
                 }
                 .keyboardShortcut(",", modifiers: [.command, .shift])
-            }
-
-            CommandMenu("MCP Server") {
-                Toggle(
-                    "Enable MCP Server",
-                    isOn: Binding(
-                        get: { viewModel.isMcpEnabled },
-                        set: { viewModel.setMcpEnabled($0) }
-                    )
-                )
-                .keyboardShortcut("m", modifiers: [.command, .shift])
-
-                Toggle(
-                    "Allow LAN Connections",
-                    isOn: Binding(
-                        get: { viewModel.mcpAllowLan },
-                        set: { viewModel.setMcpAllowLan($0) }
-                    )
-                )
 
                 Divider()
 
-                Text(
-                    viewModel.isMcpEnabled
-                        ? "Active: \(viewModel.mcpEndpointURL)"
-                        : "Status: Stopped (port \(viewModel.mcpPort))"
-                )
+                Menu("MCP Server & Auth") {
+                    Toggle(
+                        "Enable MCP Server (:\(viewModel.mcpPort))",
+                        isOn: Binding(
+                            get: { viewModel.isMcpEnabled },
+                            set: { viewModel.setMcpEnabled($0) }
+                        )
+                    )
+                    .keyboardShortcut("m", modifiers: [.command, .shift])
 
-                Button("Copy MCP Endpoint URL") {
-                    viewModel.copyMcpEndpointToPasteboard()
+                    Toggle(
+                        "Require Bearer Token Auth",
+                        isOn: Binding(
+                            get: { viewModel.mcpAuthEnabled || viewModel.mcpAllowLan },
+                            set: { viewModel.setMcpAuthEnabled($0) }
+                        )
+                    )
+                    .disabled(viewModel.mcpAllowLan)
+
+                    Toggle(
+                        "Allow LAN Connections (Auth Required)",
+                        isOn: Binding(
+                            get: { viewModel.mcpAllowLan },
+                            set: { viewModel.setMcpAllowLan($0) }
+                        )
+                    )
+
+                    Divider()
+
+                    Text(
+                        viewModel.isMcpEnabled
+                            ? "Active: \(viewModel.mcpEndpointURL)"
+                            : "Status: Stopped (port \(viewModel.mcpPort))"
+                    )
+
+                    Button("Copy MCP Endpoint URL") {
+                        viewModel.copyMcpEndpointToPasteboard()
+                    }
+                    .disabled(!viewModel.isMcpEnabled)
+
+                    Button("Copy MCP Bearer Token") {
+                        viewModel.copyMcpTokenToPasteboard()
+                    }
+                    .disabled(viewModel.mcpAuthToken.isEmpty)
+
+                    Button("Regenerate MCP Bearer Token") {
+                        viewModel.regenerateMcpAuthToken()
+                    }
                 }
-                .disabled(!viewModel.isMcpEnabled)
             }
         }
         #elseif os(tvOS)

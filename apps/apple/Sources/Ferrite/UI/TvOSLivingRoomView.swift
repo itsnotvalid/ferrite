@@ -190,24 +190,6 @@ public struct TvOSLivingRoomView: View {
                 }
 
                 Button {
-                    let cases = DecodeModePreference.allCases
-                    let idx = cases.firstIndex(of: viewModel.player.decodePreference) ?? 0
-                    let next = cases[(idx + 1) % cases.count]
-                    viewModel.player.setDecodePreference(next, persistIn: viewModel.catalog)
-                } label: {
-                    Label("Decode: \(viewModel.player.decodePreference.shortBadge)", systemImage: "cpu")
-                }
-
-                Button {
-                    let cases = HdrModePreference.allCases
-                    let idx = cases.firstIndex(of: viewModel.player.hdrPreference) ?? 0
-                    let next = cases[(idx + 1) % cases.count]
-                    viewModel.player.setHdrPreference(next, persistIn: viewModel.catalog)
-                } label: {
-                    Label("HDR: \(viewModel.player.hdrPreference.rawValue)", systemImage: "sparkles.tv")
-                }
-
-                Button {
                     viewModel.player.setSubtitlesEnabled(!viewModel.player.subtitlesEnabled, persistIn: viewModel.catalog)
                 } label: {
                     Label(
@@ -236,31 +218,15 @@ public struct TvOSLivingRoomView: View {
                 }
 
                 Button {
-                    viewModel.isShowingNetworkSheet = true
-                } label: {
-                    Label("Network / IPv6 / Proxy", systemImage: "network")
-                }
-
-                Button {
                     viewModel.player.showDiagnosticsHUD.toggle()
                 } label: {
                     Label("Stats HUD", systemImage: "waveform.path.ecg.rectangle")
                 }
 
                 Button {
-                    viewModel.toggleMcpServer()
+                    viewModel.universal.activeTab = .settings
                 } label: {
-                    Label(
-                        viewModel.isMcpEnabled ? "MCP Server: ON" : "MCP Server: OFF",
-                        systemImage: viewModel.isMcpEnabled ? "antenna.radiowaves.left.and.right" : "antenna.radiowaves.left.and.right.slash"
-                    )
-                }
-
-                if viewModel.isMcpEnabled {
-                    Text(viewModel.mcpEndpointURL)
-                        .font(.caption2.monospaced())
-                        .foregroundStyle(.green)
-                        .lineLimit(1)
+                    Label("Preferences", systemImage: "gearshape")
                 }
 
                 if viewModel.player.currentChannel != nil {

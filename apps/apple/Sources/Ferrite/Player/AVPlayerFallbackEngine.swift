@@ -25,7 +25,7 @@ public final class AVPlayerFallbackEngine {
     public init() {
         player.automaticallyWaitsToMinimizeStalling = true
         player.allowsExternalPlayback = true
-        player.audiovisualBackgroundPlaybackPolicy = .continuesIfPossible
+        player.audiovisualBackgroundPlaybackPolicy = .pauses
     }
 
     public func setBackgroundPlayAllowed(_ allowed: Bool) {

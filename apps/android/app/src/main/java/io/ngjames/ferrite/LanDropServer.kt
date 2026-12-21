@@ -35,31 +35,7 @@ class LanDropServer(
                     val sock = srv.accept()
                     sock.soTimeout = 5_000
                     sock.use { client ->
-                        val rawBytes = ByteArray(262_144)
-                        val n = client.getInputStream().read(rawBytes)
-                        if (n > 0) {
-                            val req = String(rawBytes, 0, n, Charsets.UTF_8)
-                            var banner: String? = null
-                            if (req.startsWith("POST ")) {
-                                val splitIdx = req.indexOf("\r\n\r\n")
-                                if (splitIdx >= 0) {
-                                    val form = parseForm(req.substring(splitIdx + 4))
-                                    onSubmission(form)
-                                    banner = "Sent to Ferrite TV!"
-                                }
-                            }
-                            val html = buildPortalHtml(banner).toByteArray(Charsets.UTF_8)
-                            val hdr = (
-                                "HTTP/1.1 200 OK\r\n" +
-                                    "Content-Type: text/html; charset=utf-8\r\n" +
-                                    "Content-Length: ${html.size}\r\n" +
-                                    "Connection: close\r\n\r\n"
-                                ).toByteArray(Charsets.UTF_8)
-                            val out = client.getOutputStream()
-                            out.write(hdr)
-                            out.write(html)
-                            out.flush()
-                        }
+                        handleClient(client)
                     }
                 }
             } catch (_: Throwable) {
@@ -68,10 +44,124 @@ class LanDropServer(
         }, "ferrite-lan-drop").also { it.start() }
     }
 
+    private fun handleClient(client: java.net.Socket) {
+        val inp = client.getInputStream()
+        val headerBuf = java.io.ByteArrayOutputStream()
+        val tmp = ByteArray(4096)
+        var headerEnd = -1
+        while (headerBuf.size() < 32_768) {
+            val n = inp.read(tmp)
+            if (n <= 0) break
+            headerBuf.write(tmp, 0, n)
+            val arr = headerBuf.toByteArray()
+            headerEnd = findHeaderEnd(arr)
+            if (headerEnd >= 0) break
+        }
+        if (headerEnd < 0) return
+
+        val allInitial = headerBuf.toByteArray()
+        val hdrText = String(allInitial, 0, headerEnd, Charsets.UTF_8)
+        val lines = hdrText.split("\r\n")
+        val firstLine = lines.firstOrNull() ?: return
+        val method = firstLine.substringBefore(' ').uppercase()
+
+        var contentLength = 0
+        var hostHdr: String? = null
+        var originHdr: String? = null
+        for (line in lines.drop(1)) {
+            val idx = line.indexOf(':')
+            if (idx <= 0) continue
+            val k = line.substring(0, idx).trim().lowercase()
+            val v = line.substring(idx + 1).trim()
+            when (k) {
+                "content-length" -> contentLength = v.toIntOrNull() ?: 0
+                "host" -> hostHdr = v
+                "origin" -> originHdr = v
+            }
+        }
+
+        val maxBodyBytes = 512 * 1024
+        if (contentLength > maxBodyBytes) {
+            writeHttp(client, 413, "Payload Too Large", "text/plain; charset=utf-8", "Payload too large")
+            return
+        }
+
+        if (method == "POST") {
+            if (originHdr != null && !isSameOrigin(originHdr, hostHdr)) {
+                writeHttp(client, 403, "Forbidden", "text/plain; charset=utf-8", "Cross-origin POST rejected")
+                return
+            }
+        }
+
+        val bodyOut = java.io.ByteArrayOutputStream()
+        val bodyStart = headerEnd + 4
+        if (bodyStart < allInitial.size) {
+            bodyOut.write(allInitial, bodyStart, (allInitial.size - bodyStart).coerceAtMost(contentLength))
+        }
+        while (bodyOut.size() < contentLength) {
+            val rem = contentLength - bodyOut.size()
+            val n = inp.read(tmp, 0, rem.coerceAtMost(tmp.size))
+            if (n <= 0) break
+            bodyOut.write(tmp, 0, n)
+        }
+
+        var banner: String? = null
+        if (method == "POST") {
+            val bodyStr = String(bodyOut.toByteArray(), Charsets.UTF_8)
+            val form = parseForm(bodyStr)
+            onSubmission(form)
+            banner = "Sent to Ferrite TV!"
+        }
+        writeHttp(client, 200, "OK", "text/html; charset=utf-8", buildPortalHtml(banner))
+    }
+
+    private fun findHeaderEnd(buf: ByteArray): Int {
+        for (i in 0..(buf.size - 4)) {
+            if (buf[i] == 13.toByte() && buf[i + 1] == 10.toByte() &&
+                buf[i + 2] == 13.toByte() && buf[i + 3] == 10.toByte()
+            ) {
+                return i
+            }
+        }
+        return -1
+    }
+
+    private fun isSameOrigin(origin: String, host: String?): Boolean {
+        val h = host?.trim()?.takeIf { it.isNotEmpty() } ?: return false
+        val stripped = origin.trim()
+            .removePrefix("http://")
+            .removePrefix("https://")
+            .substringBefore('/')
+        return stripped.isNotEmpty() && stripped.equals(h, ignoreCase = true)
+    }
+
+    private fun writeHttp(
+        client: java.net.Socket,
+        status: Int,
+        reason: String,
+        contentType: String,
+        body: String
+    ) {
+        val bytes = body.toByteArray(Charsets.UTF_8)
+        val hdr = (
+            "HTTP/1.1 $status $reason\r\n" +
+                "Content-Type: $contentType\r\n" +
+                "Content-Length: ${bytes.size}\r\n" +
+                "X-Content-Type-Options: nosniff\r\n" +
+                "Connection: close\r\n\r\n"
+            ).toByteArray(Charsets.UTF_8)
+        val out = client.getOutputStream()
+        out.write(hdr)
+        out.write(bytes)
+        out.flush()
+    }
+
     fun stop() {
         active.set(false)
         try { serverSocket?.close() } catch (_: Throwable) {}
         serverSocket = null
+        acceptThread?.interrupt()
+        acceptThread = null
     }
 
     private fun parseForm(body: String): Map<String, String> {

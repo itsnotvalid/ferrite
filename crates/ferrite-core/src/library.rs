@@ -1229,6 +1229,18 @@ impl CatalogStore {
                 let mut patch = String::from("{");
                 let mut first = true;
                 for (k, v) in so {
+                    // Never allow an imported backup file to silently expose local network listeners.
+                    if matches!(
+                        k.as_str(),
+                        "sendToTvEnabled"
+                            | "send_to_tv_enabled"
+                            | "mcpEnabled"
+                            | "mcp_enabled"
+                            | "mcpAllowLan"
+                            | "mcp_allow_lan"
+                    ) {
+                        continue;
+                    }
                     if !first { patch.push(','); }
                     first = false;
                     push_json_str(&mut patch, k);

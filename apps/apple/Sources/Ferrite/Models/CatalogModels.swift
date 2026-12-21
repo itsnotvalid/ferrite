@@ -461,6 +461,8 @@ public struct AppSettingsRecord: Codable, Equatable, Sendable {
     public var mcpEnabled: Bool
     public var mcpPort: Int
     public var mcpAllowLan: Bool
+    public var mcpAuthEnabled: Bool?
+    public var mcpAuthToken: String?
     public var enginePreference: String
     public var hdrPreference: String?
     public var preferredAudioLanguage: String?

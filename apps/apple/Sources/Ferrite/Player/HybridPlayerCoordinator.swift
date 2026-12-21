@@ -20,7 +20,7 @@ public final class HybridPlayerCoordinator: Identifiable {
     public var proxyMode: ProxyModePreference = .off
     public var proxyURL: String = ""
     public var smartRoutingEnabled: Bool = true
-    public var backgroundPlayOffscreen: Bool = true {
+    public var backgroundPlayOffscreen: Bool = false {
         didSet { avEngine.setBackgroundPlayAllowed(backgroundPlayOffscreen) }
     }
 
@@ -404,11 +404,19 @@ public final class HybridPlayerCoordinator: Identifiable {
         let probeCode = urlStr.withCString { uCStr in
             ferrite_probe_stream(uCStr, nil, nil, 0)
         }
+        let avTransportBlocked = !url.isFileURL
+            && (activeViaProxy || ipStackPreference == .ipv4Only || ipStackPreference == .ipv6Only)
 
         if (url.isFileURL || enginePreference == .forceAVPlayer || enginePreference == .mpv)
             && probeCode != FERRITE_ROUTE_RUST_UDP_RTP
             && probeCode != FERRITE_ROUTE_RUST_FLV
         {
+            if avTransportBlocked {
+                errorMessage = "AVPlayer cannot enforce the configured proxy or strict IPv4/IPv6 stack; switch Engine to Auto or Rust in Preferences."
+                isLoading = false
+                isPlaying = false
+                return
+            }
             let rsn = url.isFileURL ? "local_media_direct" : (enginePreference == .mpv ? "mpv_fallback_avplayer" : "forced_by_user")
             launchAVPlayer(url: url, userAgent: userAgent, referer: referer, reason: rsn)
             return
@@ -430,6 +438,7 @@ public final class HybridPlayerCoordinator: Identifiable {
         default:
             let pathLower = url.path.lowercased()
             if enginePreference == .autoHybrid
+                && !avTransportBlocked
                 && (pathLower.hasSuffix(".mp4")
                     || pathLower.hasSuffix(".m4v")
                     || pathLower.hasSuffix(".mov")
@@ -478,7 +487,10 @@ public final class HybridPlayerCoordinator: Identifiable {
             subtitleDelayMs: subtitleDelayMs
         )
 
+        let avTransportBlocked = !url.isFileURL
+            && (activeViaProxy || ipStackPreference == .ipv4Only || ipStackPreference == .ipv6Only)
         let canFallbackToAVPlayer = enginePreference == .autoHybrid
+            && !avTransportBlocked
             && mode != FERRITE_ROUTE_RUST_UDP_RTP
             && mode != FERRITE_ROUTE_RUST_FLV
         guard canFallbackToAVPlayer else { return }
@@ -511,9 +523,15 @@ public final class HybridPlayerCoordinator: Identifiable {
 
     fileprivate func fallbackFromRustToAVPlayer(reason: String) {
         let scheme = activeAttemptURL?.scheme?.lowercased() ?? ""
-        let canUseAV = (scheme == "http" || scheme == "https") && enginePreference != .forceRust
+        let avTransportBlocked = !(activeAttemptURL?.isFileURL ?? false)
+            && (activeViaProxy || ipStackPreference == .ipv4Only || ipStackPreference == .ipv6Only)
+        let canUseAV = (scheme == "http" || scheme == "https")
+            && enginePreference != .forceRust
+            && !avTransportBlocked
         guard canUseAV, let url = activeAttemptURL else {
-            errorMessage = "Rust engine unable to decode stream (\(reason))"
+            errorMessage = avTransportBlocked
+                ? "Rust engine unable to decode stream (\(reason)); AVPlayer fallback skipped to honor proxy / IP stack."
+                : "Rust engine unable to decode stream (\(reason))"
             isLoading = false
             return
         }

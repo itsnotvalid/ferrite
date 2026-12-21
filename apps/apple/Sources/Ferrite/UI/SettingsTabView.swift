@@ -35,13 +35,12 @@ public struct SettingsTabView: View {
                     }
                 }
 
-                // 1. Send to TV & Browser Drag-and-Drop Portal
+                // 1. Send to TV & Browser Drag-and-Drop Portal (per-session opt-in)
                 Section("Send to TV & Drag-and-Drop Transfers") {
-                    Toggle("Enable LAN Send-to-TV & Web Portal (:\(viewModel.universal.sendToTvPort))", isOn: Binding(
+                    Toggle("Enable LAN Send-to-TV & Web Portal (:\(viewModel.universal.sendToTvPort), this session)", isOn: Binding(
                         get: { viewModel.universal.sendToTvEnabled },
                         set: { val in
                             viewModel.universal.sendToTvEnabled = val
-                            viewModel.universal.persistPatch(["sendToTvEnabled": val], catalog: viewModel.catalog)
                             if val {
                                 viewModel.universal.startSendToTvServer(catalog: viewModel.catalog)
                             } else {
@@ -400,10 +399,56 @@ public struct SettingsTabView: View {
                         get: { viewModel.isMcpEnabled },
                         set: { viewModel.setMcpEnabled($0) }
                     ))
-                    Toggle("Allow LAN MCP Connections", isOn: Binding(
+                    Toggle("Require MCP Bearer Auth Token", isOn: Binding(
+                        get: { viewModel.mcpAuthEnabled || viewModel.mcpAllowLan },
+                        set: { viewModel.setMcpAuthEnabled($0) }
+                    ))
+                    .disabled(viewModel.mcpAllowLan)
+                    Toggle("Allow LAN MCP Connections (Requires Bearer Auth)", isOn: Binding(
                         get: { viewModel.mcpAllowLan },
                         set: { viewModel.setMcpAllowLan($0) }
                     ))
+                    if viewModel.isMcpEnabled {
+                        HStack {
+                            Text(viewModel.mcpEndpointURL)
+                                .font(.caption.monospaced())
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                            Spacer()
+                            Button("Copy URL") {
+                                viewModel.copyMcpEndpointToPasteboard()
+                                backupStatus = "Copied MCP URL"
+                            }
+                            .buttonStyle(.bordered)
+                            .ferriteSmallControl()
+                        }
+                    }
+                    if viewModel.mcpAuthEnabled || viewModel.mcpAllowLan {
+                        HStack {
+                            Text("Token: \(viewModel.mcpAuthToken.isEmpty ? "Generating…" : viewModel.mcpAuthToken)")
+                                .font(.caption2.monospaced())
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+                            Spacer()
+                            Button("Copy Token") {
+                                viewModel.copyMcpTokenToPasteboard()
+                                backupStatus = "Copied MCP Bearer token"
+                            }
+                            .buttonStyle(.bordered)
+                            .ferriteSmallControl()
+                            .disabled(viewModel.mcpAuthToken.isEmpty)
+                            Button("Rotate") {
+                                viewModel.regenerateMcpAuthToken()
+                                backupStatus = "Rotated MCP Bearer token"
+                            }
+                            .buttonStyle(.bordered)
+                            .ferriteSmallControl()
+                        }
+                        Text("Send `Authorization: Bearer <token>` on HTTP/SSE requests, or set `FERRITE_MCP_TOKEN` for `--mcp-stdio`.")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    }
                 }
 
                 // 12. Codec Policy & Engine Capabilities
