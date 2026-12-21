@@ -11,6 +11,8 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+pub use crate::library::BackupRestoreSummary;
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct AppSettings {
     pub mcp_enabled: bool,
@@ -36,6 +38,31 @@ pub struct AppSettings {
     pub show_diagnostics_hud: bool,
     pub target_buffer_ms: u32,
     pub custom_user_agent: Option<String>,
+    // v0.3 Universal Media Player settings
+    pub theme_mode: String,
+    pub accent_color: String,
+    pub pip_enabled: bool,
+    pub auto_pip_on_background: bool,
+    pub audio_output_mode: String,
+    pub audio_output_device: String,
+    pub preview_enabled: bool,
+    pub upscaling_mode: String,
+    pub upscaling_sharpness: f32,
+    pub skip_intro_mode: String,
+    pub skip_credits_mode: String,
+    pub metadata_auto_fetch: bool,
+    pub tmdb_api_key: Option<String>,
+    pub opensubtitles_api_key: Option<String>,
+    pub trakt_client_id: Option<String>,
+    pub trakt_access_token: Option<String>,
+    pub cloud_sync_mode: String,
+    pub cloud_sync_url: Option<String>,
+    pub cloud_sync_username: Option<String>,
+    pub cloud_sync_password: Option<String>,
+    pub parental_controls_enabled: bool,
+    pub parental_max_rating: String,
+    pub send_to_tv_enabled: bool,
+    pub send_to_tv_port: u16,
 }
 
 impl Default for AppSettings {
@@ -64,6 +91,30 @@ impl Default for AppSettings {
             show_diagnostics_hud: true,
             target_buffer_ms: 550,
             custom_user_agent: None,
+            theme_mode: "dark_cinema".to_string(),
+            accent_color: "amber".to_string(),
+            pip_enabled: true,
+            auto_pip_on_background: false,
+            audio_output_mode: "auto".to_string(),
+            audio_output_device: "system_default".to_string(),
+            preview_enabled: true,
+            upscaling_mode: "off".to_string(),
+            upscaling_sharpness: 0.65,
+            skip_intro_mode: "button".to_string(),
+            skip_credits_mode: "button".to_string(),
+            metadata_auto_fetch: true,
+            tmdb_api_key: None,
+            opensubtitles_api_key: None,
+            trakt_client_id: None,
+            trakt_access_token: None,
+            cloud_sync_mode: "off".to_string(),
+            cloud_sync_url: None,
+            cloud_sync_username: None,
+            cloud_sync_password: None,
+            parental_controls_enabled: false,
+            parental_max_rating: "unrestricted".to_string(),
+            send_to_tv_enabled: true,
+            send_to_tv_port: 8765,
         }
     }
 }
@@ -126,6 +177,54 @@ impl AppSettings {
         out.push_str(&self.target_buffer_ms.to_string());
         out.push_str(",\"customUserAgent\":");
         push_json_opt_str(out, self.custom_user_agent.as_deref());
+        out.push_str(",\"themeMode\":");
+        push_json_str(out, &self.theme_mode);
+        out.push_str(",\"accentColor\":");
+        push_json_str(out, &self.accent_color);
+        out.push_str(",\"pipEnabled\":");
+        out.push_str(if self.pip_enabled { "true" } else { "false" });
+        out.push_str(",\"autoPipOnBackground\":");
+        out.push_str(if self.auto_pip_on_background { "true" } else { "false" });
+        out.push_str(",\"audioOutputMode\":");
+        push_json_str(out, &self.audio_output_mode);
+        out.push_str(",\"audioOutputDevice\":");
+        push_json_str(out, &self.audio_output_device);
+        out.push_str(",\"previewEnabled\":");
+        out.push_str(if self.preview_enabled { "true" } else { "false" });
+        out.push_str(",\"upscalingMode\":");
+        push_json_str(out, &self.upscaling_mode);
+        out.push_str(",\"upscalingSharpness\":");
+        out.push_str(&format!("{:.2}", self.upscaling_sharpness.clamp(0.0, 1.0)));
+        out.push_str(",\"skipIntroMode\":");
+        push_json_str(out, &self.skip_intro_mode);
+        out.push_str(",\"skipCreditsMode\":");
+        push_json_str(out, &self.skip_credits_mode);
+        out.push_str(",\"metadataAutoFetch\":");
+        out.push_str(if self.metadata_auto_fetch { "true" } else { "false" });
+        out.push_str(",\"tmdbApiKey\":");
+        push_json_opt_str(out, self.tmdb_api_key.as_deref());
+        out.push_str(",\"opensubtitlesApiKey\":");
+        push_json_opt_str(out, self.opensubtitles_api_key.as_deref());
+        out.push_str(",\"traktClientId\":");
+        push_json_opt_str(out, self.trakt_client_id.as_deref());
+        out.push_str(",\"traktAccessToken\":");
+        push_json_opt_str(out, self.trakt_access_token.as_deref());
+        out.push_str(",\"cloudSyncMode\":");
+        push_json_str(out, &self.cloud_sync_mode);
+        out.push_str(",\"cloudSyncUrl\":");
+        push_json_opt_str(out, self.cloud_sync_url.as_deref());
+        out.push_str(",\"cloudSyncUsername\":");
+        push_json_opt_str(out, self.cloud_sync_username.as_deref());
+        out.push_str(",\"cloudSyncPassword\":");
+        push_json_opt_str(out, self.cloud_sync_password.as_deref());
+        out.push_str(",\"parentalControlsEnabled\":");
+        out.push_str(if self.parental_controls_enabled { "true" } else { "false" });
+        out.push_str(",\"parentalMaxRating\":");
+        push_json_str(out, &self.parental_max_rating);
+        out.push_str(",\"sendToTvEnabled\":");
+        out.push_str(if self.send_to_tv_enabled { "true" } else { "false" });
+        out.push_str(",\"sendToTvPort\":");
+        out.push_str(&self.send_to_tv_port.to_string());
         out.push('}');
     }
 }
@@ -386,6 +485,10 @@ impl CatalogStore {
         self.db_path.as_deref()
     }
 
+    pub(crate) fn conn_ref(&self) -> &Connection {
+        &self.conn
+    }
+
     fn init_schema(&self) -> Result<()> {
         self.conn.execute_batch(
             "CREATE TABLE IF NOT EXISTS app_settings (
@@ -494,6 +597,7 @@ impl CatalogStore {
         let _ = self.conn.execute_batch(
             "CREATE INDEX IF NOT EXISTS idx_channels_matched_epg ON channels(matched_epg_id);",
         );
+        self.init_universal_schema()?;
         Ok(())
     }
 
@@ -1479,6 +1583,62 @@ impl CatalogStore {
                 "custom_user_agent" => {
                     out.custom_user_agent = if v.trim().is_empty() { None } else { Some(v) };
                 }
+                "theme_mode" => out.theme_mode = v,
+                "accent_color" => out.accent_color = v,
+                "pip_enabled" => out.pip_enabled = matches!(v.as_str(), "1" | "true" | "TRUE"),
+                "auto_pip_on_background" => {
+                    out.auto_pip_on_background = matches!(v.as_str(), "1" | "true" | "TRUE")
+                }
+                "audio_output_mode" => out.audio_output_mode = v,
+                "audio_output_device" => out.audio_output_device = v,
+                "preview_enabled" => out.preview_enabled = matches!(v.as_str(), "1" | "true" | "TRUE"),
+                "upscaling_mode" => out.upscaling_mode = v,
+                "upscaling_sharpness" => {
+                    if let Ok(sh) = v.parse::<f32>() {
+                        out.upscaling_sharpness = sh.clamp(0.0, 1.0);
+                    }
+                }
+                "skip_intro_mode" => out.skip_intro_mode = v,
+                "skip_credits_mode" => out.skip_credits_mode = v,
+                "metadata_auto_fetch" => {
+                    out.metadata_auto_fetch = matches!(v.as_str(), "1" | "true" | "TRUE")
+                }
+                "tmdb_api_key" => {
+                    out.tmdb_api_key = if v.trim().is_empty() { None } else { Some(v) };
+                }
+                "opensubtitles_api_key" => {
+                    out.opensubtitles_api_key = if v.trim().is_empty() { None } else { Some(v) };
+                }
+                "trakt_client_id" => {
+                    out.trakt_client_id = if v.trim().is_empty() { None } else { Some(v) };
+                }
+                "trakt_access_token" => {
+                    out.trakt_access_token = if v.trim().is_empty() { None } else { Some(v) };
+                }
+                "cloud_sync_mode" => out.cloud_sync_mode = v,
+                "cloud_sync_url" => {
+                    out.cloud_sync_url = if v.trim().is_empty() { None } else { Some(v) };
+                }
+                "cloud_sync_username" => {
+                    out.cloud_sync_username = if v.trim().is_empty() { None } else { Some(v) };
+                }
+                "cloud_sync_password" => {
+                    out.cloud_sync_password = if v.trim().is_empty() { None } else { Some(v) };
+                }
+                "parental_controls_enabled" => {
+                    out.parental_controls_enabled = matches!(v.as_str(), "1" | "true" | "TRUE")
+                }
+                "parental_max_rating" => out.parental_max_rating = v,
+                "send_to_tv_enabled" => {
+                    out.send_to_tv_enabled = matches!(v.as_str(), "1" | "true" | "TRUE")
+                }
+                "send_to_tv_port" => {
+                    if let Ok(p) = v.parse::<u16>() {
+                        if p >= 1024 {
+                            out.send_to_tv_port = p;
+                        }
+                    }
+                }
                 _ => {}
             }
         }
@@ -1520,6 +1680,7 @@ impl CatalogStore {
                     if let Some(s) = val.as_str() {
                         let norm = match s.trim().to_ascii_lowercase().as_str() {
                             "rust" | "force_rust" => "rust",
+                            "mpv" | "libmpv" => "mpv",
                             "native_fallback" | "avplayer" | "exoplayer" | "fallback" => {
                                 "native_fallback"
                             }
@@ -1659,6 +1820,157 @@ impl CatalogStore {
                 "customUserAgent" | "custom_user_agent" => {
                     let s = val.as_str().unwrap_or("");
                     self.set_setting("custom_user_agent", s)?;
+                }
+                "themeMode" | "theme_mode" => {
+                    if let Some(s) = val.as_str() {
+                        let norm = match s.trim().to_ascii_lowercase().as_str() {
+                            "system" => "system",
+                            "amoled" | "amoled_black" | "black" => "amoled_black",
+                            "light" => "light",
+                            _ => "dark_cinema",
+                        };
+                        self.set_setting("theme_mode", norm)?;
+                    }
+                }
+                "accentColor" | "accent_color" => {
+                    if let Some(s) = val.as_str() {
+                        let clean = s.trim().to_ascii_lowercase();
+                        if !clean.is_empty() {
+                            self.set_setting("accent_color", &clean)?;
+                        }
+                    }
+                }
+                "pipEnabled" | "pip_enabled" => {
+                    if let Some(b) = val.as_bool() {
+                        self.set_setting("pip_enabled", if b { "true" } else { "false" })?;
+                    }
+                }
+                "autoPipOnBackground" | "auto_pip_on_background" => {
+                    if let Some(b) = val.as_bool() {
+                        self.set_setting("auto_pip_on_background", if b { "true" } else { "false" })?;
+                    }
+                }
+                "audioOutputMode" | "audio_output_mode" => {
+                    if let Some(s) = val.as_str() {
+                        let norm = match s.trim().to_ascii_lowercase().as_str() {
+                            "stereo" => "stereo",
+                            "surround" => "surround",
+                            "passthrough" | "hdmi_passthrough" => "passthrough",
+                            "spatial" => "spatial",
+                            _ => "auto",
+                        };
+                        self.set_setting("audio_output_mode", norm)?;
+                    }
+                }
+                "audioOutputDevice" | "audio_output_device" => {
+                    if let Some(s) = val.as_str() {
+                        self.set_setting("audio_output_device", s.trim())?;
+                    }
+                }
+                "previewEnabled" | "preview_enabled" => {
+                    if let Some(b) = val.as_bool() {
+                        self.set_setting("preview_enabled", if b { "true" } else { "false" })?;
+                    }
+                }
+                "upscalingMode" | "upscaling_mode" => {
+                    if let Some(s) = val.as_str() {
+                        let norm = match s.trim().to_ascii_lowercase().as_str() {
+                            "lanczos" => "lanczos",
+                            "ai_cas" | "ai" | "cas" | "spatial" => "ai_cas",
+                            _ => "off",
+                        };
+                        self.set_setting("upscaling_mode", norm)?;
+                    }
+                }
+                "upscalingSharpness" | "upscaling_sharpness" => {
+                    if let Some(f) = val.as_f64() {
+                        self.set_setting(
+                            "upscaling_sharpness",
+                            &format!("{:.2}", (f as f32).clamp(0.0, 1.0)),
+                        )?;
+                    }
+                }
+                "skipIntroMode" | "skip_intro_mode" => {
+                    if let Some(s) = val.as_str() {
+                        let norm = match s.trim().to_ascii_lowercase().as_str() {
+                            "off" => "off",
+                            "auto" => "auto",
+                            _ => "button",
+                        };
+                        self.set_setting("skip_intro_mode", norm)?;
+                    }
+                }
+                "skipCreditsMode" | "skip_credits_mode" => {
+                    if let Some(s) = val.as_str() {
+                        let norm = match s.trim().to_ascii_lowercase().as_str() {
+                            "off" => "off",
+                            "auto" => "auto",
+                            _ => "button",
+                        };
+                        self.set_setting("skip_credits_mode", norm)?;
+                    }
+                }
+                "metadataAutoFetch" | "metadata_auto_fetch" => {
+                    if let Some(b) = val.as_bool() {
+                        self.set_setting("metadata_auto_fetch", if b { "true" } else { "false" })?;
+                    }
+                }
+                "tmdbApiKey" | "tmdb_api_key" => {
+                    self.set_setting("tmdb_api_key", val.as_str().unwrap_or("").trim())?;
+                }
+                "opensubtitlesApiKey" | "opensubtitles_api_key" => {
+                    self.set_setting("opensubtitles_api_key", val.as_str().unwrap_or("").trim())?;
+                }
+                "traktClientId" | "trakt_client_id" => {
+                    self.set_setting("trakt_client_id", val.as_str().unwrap_or("").trim())?;
+                }
+                "traktAccessToken" | "trakt_access_token" => {
+                    self.set_setting("trakt_access_token", val.as_str().unwrap_or("").trim())?;
+                }
+                "cloudSyncMode" | "cloud_sync_mode" => {
+                    if let Some(s) = val.as_str() {
+                        let norm = match s.trim().to_ascii_lowercase().as_str() {
+                            "icloud" => "icloud",
+                            "webdav" => "webdav",
+                            _ => "off",
+                        };
+                        self.set_setting("cloud_sync_mode", norm)?;
+                    }
+                }
+                "cloudSyncUrl" | "cloud_sync_url" => {
+                    self.set_setting("cloud_sync_url", val.as_str().unwrap_or("").trim())?;
+                }
+                "cloudSyncUsername" | "cloud_sync_username" => {
+                    self.set_setting("cloud_sync_username", val.as_str().unwrap_or("").trim())?;
+                }
+                "cloudSyncPassword" | "cloud_sync_password" => {
+                    self.set_setting("cloud_sync_password", val.as_str().unwrap_or("").trim())?;
+                }
+                "parentalControlsEnabled" | "parental_controls_enabled" => {
+                    if let Some(b) = val.as_bool() {
+                        self.set_setting("parental_controls_enabled", if b { "true" } else { "false" })?;
+                    }
+                }
+                "parentalMaxRating" | "parental_max_rating" => {
+                    if let Some(s) = val.as_str() {
+                        let clean = s.trim();
+                        self.set_setting(
+                            "parental_max_rating",
+                            if clean.is_empty() { "unrestricted" } else { clean },
+                        )?;
+                    }
+                }
+                "sendToTvEnabled" | "send_to_tv_enabled" => {
+                    if let Some(b) = val.as_bool() {
+                        self.set_setting("send_to_tv_enabled", if b { "true" } else { "false" })?;
+                    }
+                }
+                "sendToTvPort" | "send_to_tv_port" => {
+                    if let Some(p) = val.as_flexible_i64() {
+                        if (1024..=65535).contains(&p) {
+                            self.set_setting("send_to_tv_port", &p.to_string())?;
+                        }
+                    }
                 }
                 _ => {}
             }

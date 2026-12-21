@@ -650,7 +650,7 @@ fn handle_http_connection(stream: TcpStream, ctx: &Arc<McpSharedContext>, stop: 
 
         if method.eq_ignore_ascii_case("GET") {
             let info = format!(
-                "{{\"server\":\"ferrite-mcp\",\"version\":\"0.2.0\",\"protocolVersion\":\"{}\",\"endpoints\":{{\"streamableHttp\":\"/mcp\",\"sse\":\"/sse\"}}}}",
+                "{{\"server\":\"ferrite-mcp\",\"version\":\"0.3.0\",\"protocolVersion\":\"{}\",\"endpoints\":{{\"streamableHttp\":\"/mcp\",\"sse\":\"/sse\"}}}}",
                 MCP_PROTOCOL_VERSION
             );
             let _ = write_http_json(&mut write_stream, "200 OK", &info, close_conn);
@@ -817,7 +817,7 @@ fn build_initialize_result(params: Option<&JsonValue>) -> String {
     push_json_str(&mut out, negotiated);
     out.push_str(
         ",\"capabilities\":{\"tools\":{\"listChanged\":false},\"resources\":{\"listChanged\":false},\"prompts\":{\"listChanged\":false}}\
-         ,\"serverInfo\":{\"name\":\"ferrite-iptv\",\"version\":\"0.2.0\"}\
+         ,\"serverInfo\":{\"name\":\"ferrite-iptv\",\"version\":\"0.3.0\"}\
          ,\"instructions\":\"Control Ferrite IPTV live playback, Multi-View, catch-up archive, M3U/Xtream sources, channels, EPG, and player settings.\"}",
     );
     out
@@ -944,7 +944,16 @@ fn build_tools_list_json() -> String {
 {"name":"channels_update","description":"Modify a channel's name, group_name, stream_url, logo_url, tvg_id, is_favorite, is_hidden, or preferred_stream_idx.","inputSchema":{"type":"object","properties":{"channel_id":{"type":"integer"},"name":{"type":"string"},"group_name":{"type":"string"},"stream_url":{"type":"string"},"logo_url":{"type":"string"},"tvg_id":{"type":"string"},"is_favorite":{"type":"boolean"},"is_hidden":{"type":"boolean"},"preferred_stream_idx":{"type":"integer"}},"required":["channel_id"]}},
 {"name":"channels_remove","description":"Delete a channel by channel_id.","inputSchema":{"type":"object","properties":{"channel_id":{"type":"integer"}},"required":["channel_id"]}},
 {"name":"settings_get","description":"View all Ferrite application, playback, decodeMode, HDR, audio, subtitle, off-screen playback, IPv4/IPv6 network stack, smart routing, proxy, and MCP server settings.","inputSchema":{"type":"object","properties":{}}},
-{"name":"settings_update","description":"Update Ferrite application settings (enginePreference, decodeMode, hdrPreference, preferredAudioLanguage, backgroundPlayOffscreen, subtitlesEnabled, preferredSubtitleLanguage, subtitleDelayMs, subtitleScale, subtitleBgOpacity, ipStackMode, smartRoutingEnabled, proxyMode, proxyUrl, noProxy, defaultVolume, liveSnapshotsEnabled, showDiagnosticsHud, targetBufferMs, customUserAgent, mcpPort, mcpAllowLan, mcpEnabled).","inputSchema":{"type":"object","properties":{"enginePreference":{"type":"string","enum":["auto","rust","native_fallback"]},"decodeMode":{"type":"string","enum":["auto","hardware","software"]},"hdrPreference":{"type":"string","enum":["auto","dolby_vision","hdr10","hlg","sdr"]},"preferredAudioLanguage":{"type":"string"},"backgroundPlayOffscreen":{"type":"boolean"},"subtitlesEnabled":{"type":"boolean"},"preferredSubtitleLanguage":{"type":"string"},"subtitleDelayMs":{"type":"integer"},"subtitleScale":{"type":"number"},"subtitleBgOpacity":{"type":"number"},"ipStackMode":{"type":"string","enum":["auto","ipv4_only","ipv6_only","prefer_ipv6","prefer_ipv4"]},"smartRoutingEnabled":{"type":"boolean"},"proxyMode":{"type":"string","enum":["off","all","smart"]},"proxyUrl":{"type":"string","description":"HTTP, HTTPS, SOCKS5, or SOCKS5h proxy URL e.g. socks5h://user:pass@127.0.0.1:1080"},"noProxy":{"type":"string"},"defaultVolume":{"type":"number"},"liveSnapshotsEnabled":{"type":"boolean"},"showDiagnosticsHud":{"type":"boolean"},"targetBufferMs":{"type":"integer"},"customUserAgent":{"type":"string"},"mcpPort":{"type":"integer"},"mcpAllowLan":{"type":"boolean"},"mcpEnabled":{"type":"boolean"}}}}
+{"name":"settings_update","description":"Update Ferrite application settings (enginePreference, decodeMode, hdrPreference, preferredAudioLanguage, backgroundPlayOffscreen, subtitlesEnabled, preferredSubtitleLanguage, subtitleDelayMs, subtitleScale, subtitleBgOpacity, ipStackMode, smartRoutingEnabled, proxyMode, proxyUrl, noProxy, defaultVolume, liveSnapshotsEnabled, showDiagnosticsHud, targetBufferMs, customUserAgent, themeMode, pipEnabled, autoPipOnBackground, audioOutputMode, previewEnabled, upscalingMode, skipIntroMode, skipCreditsMode, parentalControlsEnabled, parentalMaxRating, cloudSyncMode, sendToTvEnabled, mcpPort, mcpAllowLan, mcpEnabled).","inputSchema":{"type":"object","properties":{"enginePreference":{"type":"string","enum":["auto","rust","native_fallback","mpv"]},"decodeMode":{"type":"string","enum":["auto","hardware","software"]},"hdrPreference":{"type":"string","enum":["auto","dolby_vision","hdr10","hlg","sdr"]},"themeMode":{"type":"string","enum":["system","dark_cinema","amoled_black","light"]},"audioOutputMode":{"type":"string","enum":["auto","stereo","surround","passthrough","spatial"]},"upscalingMode":{"type":"string","enum":["off","lanczos","ai_cas"]},"skipIntroMode":{"type":"string","enum":["off","button","auto"]},"skipCreditsMode":{"type":"string","enum":["off","button","auto"]},"pipEnabled":{"type":"boolean"},"previewEnabled":{"type":"boolean"},"preferredAudioLanguage":{"type":"string"},"backgroundPlayOffscreen":{"type":"boolean"},"subtitlesEnabled":{"type":"boolean"},"preferredSubtitleLanguage":{"type":"string"},"subtitleDelayMs":{"type":"integer"},"subtitleScale":{"type":"number"},"subtitleBgOpacity":{"type":"number"},"ipStackMode":{"type":"string","enum":["auto","ipv4_only","ipv6_only","prefer_ipv6","prefer_ipv4"]},"smartRoutingEnabled":{"type":"boolean"},"proxyMode":{"type":"string","enum":["off","all","smart"]},"proxyUrl":{"type":"string","description":"HTTP, HTTPS, SOCKS5, or SOCKS5h proxy URL e.g. socks5h://user:pass@127.0.0.1:1080"},"noProxy":{"type":"string"},"defaultVolume":{"type":"number"},"liveSnapshotsEnabled":{"type":"boolean"},"showDiagnosticsHud":{"type":"boolean"},"targetBufferMs":{"type":"integer"},"customUserAgent":{"type":"string"},"mcpPort":{"type":"integer"},"mcpAllowLan":{"type":"boolean"},"mcpEnabled":{"type":"boolean"}}}},
+{"name":"library_list_shares","description":"List all connected local, SMB/NFS/WebDAV, Plex/Jellyfin/Emby, DLNA, FTP, and cloud media shares.","inputSchema":{"type":"object","properties":{}}},
+{"name":"library_scan_share","description":"Scan a connected media share by share_id into the Ferrite library.","inputSchema":{"type":"object","properties":{"share_id":{"type":"integer"}},"required":["share_id"]}},
+{"name":"library_list_items","description":"List or search universal media items (movies, TV episodes, home videos, trailers).","inputSchema":{"type":"object","properties":{"query":{"type":"string"},"media_kind":{"type":"string"},"continue_watching":{"type":"boolean"},"limit":{"type":"integer"}}}},
+{"name":"collections_list","description":"List custom collections and playlists including shuffle and loop settings.","inputSchema":{"type":"object","properties":{}}},
+{"name":"epg_tv_guide_grid","description":"Return the 2D multi-channel TV Guide grid (channels x timeline programmes).","inputSchema":{"type":"object","properties":{"playlist_id":{"type":"integer"},"group_name":{"type":"string"},"hours_ahead":{"type":"integer"},"max_channels":{"type":"integer"}}}},
+{"name":"backup_export","description":"Export the complete Ferrite backup JSON bundle (settings, sources, library, collections, plugins).","inputSchema":{"type":"object","properties":{}}},
+{"name":"send_to_tv_discover","description":"Discover Ferrite TV and desktop receivers on the LAN for Send to TV handoff.","inputSchema":{"type":"object","properties":{"timeout_ms":{"type":"integer"}}}},
+{"name":"plugins_list","description":"List installed IINA-style multi-platform Ferrite plugins and permissions.","inputSchema":{"type":"object","properties":{}}},
+{"name":"plugins_toggle","description":"Enable or disable an installed Ferrite plugin by identifier.","inputSchema":{"type":"object","properties":{"identifier":{"type":"string"},"enabled":{"type":"boolean"}},"required":["identifier","enabled"]}}
 ]}"#,
     )
 }
@@ -1894,6 +1903,109 @@ fn handle_tool_impl(
             updated.to_json(&mut st_json);
             ctx.push_command_json(format!("{{\"cmd\":\"apply_settings\",\"settings\":{}}}", st_json));
             Ok(st_json)
+        }
+
+        "library_list_shares" => ctx.backend.with_store(|store| {
+            let list = store.list_media_shares().map_err(|e| e.to_string())?;
+            let mut out = String::from("[");
+            for (i, s) in list.iter().enumerate() {
+                if i > 0 { out.push(','); }
+                s.to_json(&mut out);
+            }
+            out.push(']');
+            Ok(out)
+        }),
+
+        "library_scan_share" => {
+            let sid = args.get("share_id").and_then(|v| v.as_flexible_i64()).ok_or("Missing share_id")?;
+            let sum = ctx.backend.with_store(|store| crate::vfs::scan_share_into_store(store, sid))?;
+            let mut out = String::new();
+            sum.to_json(&mut out);
+            Ok(out)
+        }
+
+        "library_list_items" => {
+            let q = args.get("query").and_then(|v| v.as_str()).unwrap_or("");
+            let kind = args.get("media_kind").and_then(|v| v.as_str());
+            let cw = args.get("continue_watching").and_then(|v| v.as_bool()).unwrap_or(false);
+            let limit = args.get("limit").and_then(|v| v.as_flexible_i64()).unwrap_or(100).clamp(1, 500) as usize;
+            ctx.backend.with_store(|store| {
+                let items = if !q.trim().is_empty() {
+                    store.search_media_items(q, limit)
+                } else {
+                    store.list_media_items(kind, None, cw, false, limit)
+                }.map_err(|e| e.to_string())?;
+                let mut out = String::from("[");
+                for (i, m) in items.iter().enumerate() {
+                    if i > 0 { out.push(','); }
+                    m.to_json(&mut out);
+                }
+                out.push(']');
+                Ok(out)
+            })
+        }
+
+        "collections_list" => ctx.backend.with_store(|store| {
+            let cols = store.list_collections().map_err(|e| e.to_string())?;
+            let mut out = String::from("[");
+            for (i, c) in cols.iter().enumerate() {
+                if i > 0 { out.push(','); }
+                c.to_json(&mut out);
+            }
+            out.push(']');
+            Ok(out)
+        }),
+
+        "epg_tv_guide_grid" => {
+            let pid = args.get("playlist_id").and_then(|v| v.as_flexible_i64()).filter(|&n| n > 0);
+            let grp = args.get("group_name").and_then(|v| v.as_str()).filter(|s| !s.is_empty());
+            let hrs = args.get("hours_ahead").and_then(|v| v.as_flexible_i64()).unwrap_or(6).clamp(1, 48);
+            let max_ch = args.get("max_channels").and_then(|v| v.as_flexible_i64()).unwrap_or(40).clamp(1, 150) as usize;
+            let now = unix_now();
+            ctx.backend.with_store(|store| {
+                let rows = store.list_tv_guide_grid(pid, grp, now - 3600, now + hrs * 3600, now, max_ch).map_err(|e| e.to_string())?;
+                let mut out = String::from("[");
+                for (i, r) in rows.iter().enumerate() {
+                    if i > 0 { out.push(','); }
+                    r.to_json(&mut out);
+                }
+                out.push(']');
+                Ok(out)
+            })
+        }
+
+        "backup_export" => ctx.backend.with_store(|store| store.export_backup_json().map_err(|e| e.to_string())),
+
+        "send_to_tv_discover" => {
+            let timeout = args.get("timeout_ms").and_then(|v| v.as_flexible_i64()).unwrap_or(900) as u32;
+            let peers = crate::send_to_tv::discover_ferrite_peers(timeout);
+            let mut out = String::from("[");
+            for (i, p) in peers.iter().enumerate() {
+                if i > 0 { out.push(','); }
+                p.to_json(&mut out);
+            }
+            out.push(']');
+            Ok(out)
+        }
+
+        "plugins_list" => ctx.backend.with_store(|store| {
+            let list = store.list_plugins().map_err(|e| e.to_string())?;
+            let mut out = String::from("[");
+            for (i, p) in list.iter().enumerate() {
+                if i > 0 { out.push(','); }
+                p.to_json(&mut out);
+            }
+            out.push(']');
+            Ok(out)
+        }),
+
+        "plugins_toggle" => {
+            let id = args.get("identifier").and_then(|v| v.as_str()).ok_or("Missing identifier")?;
+            let en = args.get("enabled").and_then(|v| v.as_bool()).ok_or("Missing enabled")?;
+            ctx.backend.with_store(|store| {
+                store.set_plugin_enabled(id, en).map_err(|e| e.to_string())
+            })?;
+            Ok(format!("{{\"ok\":true,\"identifier\":{:?},\"enabled\":{}}}", id, en))
         }
 
         other => Err(format!("Unknown MCP tool: {}", other)),

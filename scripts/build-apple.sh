@@ -18,7 +18,7 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "$ROOT_DIR"
 
-VERSION="${FERRITE_VERSION:-0.2.0}"
+VERSION="${FERRITE_VERSION:-0.3.0}"
 UNIVERSAL=0
 BUILD_DMG=0
 ALL_MACOS_DMGS=0

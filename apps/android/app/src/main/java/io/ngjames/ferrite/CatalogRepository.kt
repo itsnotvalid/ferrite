@@ -454,6 +454,48 @@ class CatalogRepository(context: Context) : Closeable {
         }
     }
 
+    // v0.3 Universal Media Player helpers
+    fun getRawSettingsJson(): JSONObject = JSONObject(NativeBridge.nativeStoreGetSettingsJson(handle))
+    fun exportBackupJson(): String = NativeBridge.nativeStoreExportBackupJson(handle)
+    fun importBackupJson(rawJson: String, merge: Boolean = true): JSONObject =
+        JSONObject(NativeBridge.nativeStoreImportBackupJson(handle, rawJson, merge))
+    fun pushCloudSync(): String = NativeBridge.nativeCloudSyncPushJson(handle)
+    fun pullCloudSync(): String = NativeBridge.nativeCloudSyncPullJson(handle)
+    fun listTvGuideGrid(playlistId: Long = 0L, fromTs: Long, toTs: Long, nowTs: Long, maxChannels: Int = 40): JSONArray =
+        JSONArray(NativeBridge.nativeStoreTvGuideGridJson(handle, playlistId, null, fromTs, toTs, nowTs, maxChannels))
+    fun listMediaShares(): JSONArray = JSONArray(NativeBridge.nativeLibraryListSharesJson(handle))
+    fun upsertMediaShare(shareJson: String): JSONObject =
+        JSONObject(NativeBridge.nativeLibraryUpsertShareJson(handle, shareJson))
+    fun scanMediaShare(shareId: Long): JSONObject =
+        JSONObject(NativeBridge.nativeLibraryScanShareJson(handle, shareId))
+    fun importLocalMediaPath(pathOrUrl: String, titleHint: String? = null): JSONObject =
+        JSONObject(NativeBridge.nativeLibraryImportLocalPathJson(handle, pathOrUrl, titleHint))
+    fun listMediaItems(mediaKind: String? = null, continueWatching: Boolean = false, limit: Int = 100): JSONArray =
+        JSONArray(NativeBridge.nativeLibraryListItemsJson(handle, mediaKind, 0L, continueWatching, false, limit))
+    fun enrichMediaItem(itemId: Long): JSONObject =
+        JSONObject(NativeBridge.nativeLibraryEnrichItemJson(handle, itemId))
+    fun searchOpenSubtitles(query: String, language: String = "en"): JSONArray =
+        JSONArray(NativeBridge.nativeSubtitlesSearchOpenSubtitlesJson(handle, query, null, language))
+    fun downloadOpenSubtitlesText(idOrUrl: String): String? =
+        NativeBridge.nativeSubtitlesDownloadOpenSubtitlesText(handle, idOrUrl)
+    fun resolveSkipSegments(itemId: Long): JSONObject =
+        JSONObject(NativeBridge.nativeLibraryResolveSkipSegmentsJson(handle, itemId))
+    fun listCollections(): JSONArray = JSONArray(NativeBridge.nativeCollectionsListJson(handle))
+    fun upsertCollection(json: String): JSONObject = JSONObject(NativeBridge.nativeCollectionsUpsertJson(handle, json))
+    fun setParentalPin(pin: String): Int = NativeBridge.nativeParentalSetPin(handle, pin)
+    fun verifyParentalPin(pin: String): Boolean = NativeBridge.nativeParentalVerifyPin(handle, pin)
+    fun discoverSendToTvPeers(timeoutMs: Int = 900): JSONArray =
+        JSONArray(NativeBridge.nativeSendToTvDiscoverPeersJson(timeoutMs))
+    fun pushToTvPeer(endpoint: String, url: String, title: String): String {
+        val body = JSONObject().put("url", url).put("title", title).toString()
+        return NativeBridge.nativeSendToTvPushJson(handle, endpoint, body)
+    }
+    fun listPlugins(): JSONArray = JSONArray(NativeBridge.nativePluginsListJson(handle))
+    fun setPluginEnabled(identifier: String, enabled: Boolean): Int =
+        NativeBridge.nativePluginsSetEnabled(handle, identifier, enabled)
+    fun triggerPlugin(identifier: String, actionId: String, payloadJson: String = "{}"): JSONObject =
+        JSONObject(NativeBridge.nativePluginsTriggerJson(handle, identifier, actionId, payloadJson))
+
     private fun parseSettings(o: JSONObject) = AppSettingsRecord(
         mcpEnabled = o.optBoolean("mcpEnabled", false),
         mcpPort = o.optInt("mcpPort", 9876),

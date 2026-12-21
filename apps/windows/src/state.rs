@@ -6,10 +6,90 @@ use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use ferrite_core::{
+    discover_ferrite_peers, pull_cloud_sync, push_cloud_sync, push_payload_to_tv,
     CastDevice, CastManager, CatalogStore, ChannelProgrammeRecord, ChannelRecord, GroupSummary,
-    NetworkPolicy, NowPlayingItem, PlaylistSummary, SmartRouter, StreamRoute,
+    MediaItemRecord, MediaShareRecord, NetworkPolicy, NowPlayingItem, PlaylistSummary,
+    PluginRecord, SendToTvCommand, SendToTvServer, SmartRouter, StreamRoute, TvGuideChannelRow,
 };
 use ferrite_media::{probe_stream, EngineRoute};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WorkspaceMode {
+    LiveTv,
+    Library,
+    TvGuide,
+    Shares,
+    Plugins,
+    Settings,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WinThemePalette {
+    pub window_bg: u32,
+    pub tabbar_bg: u32,
+    pub sidebar_bg: u32,
+    pub list_bg: u32,
+    pub stage_bg: u32,
+    pub control_bg: u32,
+    pub hud_bg: u32,
+    pub card_sel_bg: u32,
+    pub text_primary: u32,
+    pub text_secondary: u32,
+    pub accent: u32,
+    pub is_light: bool,
+}
+
+#[inline]
+const fn colorref(r: u8, g: u8, b: u8) -> u32 {
+    (r as u32) | ((g as u32) << 8) | ((b as u32) << 16)
+}
+
+pub fn theme_palette(theme_mode: &str) -> WinThemePalette {
+    match theme_mode {
+        "amoled_black" => WinThemePalette {
+            window_bg: colorref(0, 0, 0),
+            tabbar_bg: colorref(5, 5, 7),
+            sidebar_bg: colorref(5, 5, 7),
+            list_bg: colorref(9, 9, 11),
+            stage_bg: colorref(0, 0, 0),
+            control_bg: colorref(5, 5, 7),
+            hud_bg: colorref(12, 12, 14),
+            card_sel_bg: colorref(39, 39, 42),
+            text_primary: colorref(248, 250, 252),
+            text_secondary: colorref(161, 161, 170),
+            accent: colorref(245, 158, 11),
+            is_light: false,
+        },
+        "light" => WinThemePalette {
+            window_bg: colorref(248, 250, 252),
+            tabbar_bg: colorref(226, 232, 240),
+            sidebar_bg: colorref(241, 245, 249),
+            list_bg: colorref(255, 255, 255),
+            stage_bg: colorref(4, 6, 10),
+            control_bg: colorref(226, 232, 240),
+            hud_bg: colorref(17, 24, 39),
+            card_sel_bg: colorref(37, 99, 235),
+            text_primary: colorref(15, 23, 42),
+            text_secondary: colorref(71, 85, 105),
+            accent: colorref(37, 99, 235),
+            is_light: true,
+        },
+        _ => WinThemePalette {
+            window_bg: colorref(9, 11, 17),
+            tabbar_bg: colorref(12, 18, 32),
+            sidebar_bg: colorref(14, 18, 28),
+            list_bg: colorref(18, 23, 35),
+            stage_bg: colorref(4, 6, 10),
+            control_bg: colorref(15, 23, 42),
+            hud_bg: colorref(17, 24, 39),
+            card_sel_bg: colorref(29, 78, 216),
+            text_primary: colorref(248, 250, 252),
+            text_secondary: colorref(148, 163, 184),
+            accent: colorref(37, 99, 235),
+            is_light: false,
+        },
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RectI32 {
@@ -27,6 +107,7 @@ impl RectI32 {
 
 #[derive(Debug, Clone, Copy)]
 pub struct WorkspaceLayout {
+    pub tab_bar: RectI32,
     pub sidebar: RectI32,
     pub channel_list: RectI32,
     pub video_stage: RectI32,
@@ -46,6 +127,7 @@ pub fn compute_workspace_layout(
 
     if fullscreen {
         return WorkspaceLayout {
+            tab_bar: RectI32 { x: 0, y: 0, w: 0, h: 0 },
             sidebar: RectI32 { x: 0, y: 0, w: 0, h: 0 },
             channel_list: RectI32 { x: 0, y: 0, w: 0, h: 0 },
             video_stage: RectI32 { x: 0, y: 0, w, h },
@@ -65,52 +147,60 @@ pub fn compute_workspace_layout(
         };
     }
 
+    let tab_h = 36;
+    let body_h = (h - tab_h).max(240);
     let sidebar_w = 210;
     let channels_w = 310;
     let epg_w = if show_epg && w >= 1180 { 320 } else { 0 };
     let control_h = 56;
     let stage_x = sidebar_w + channels_w;
     let stage_w = (w - stage_x - epg_w).max(240);
-    let stage_h = (h - control_h).max(180);
+    let stage_h = (body_h - control_h).max(180);
 
     WorkspaceLayout {
-        sidebar: RectI32 {
+        tab_bar: RectI32 {
             x: 0,
             y: 0,
+            w,
+            h: tab_h,
+        },
+        sidebar: RectI32 {
+            x: 0,
+            y: tab_h,
             w: sidebar_w,
-            h,
+            h: body_h,
         },
         channel_list: RectI32 {
             x: sidebar_w,
-            y: 0,
+            y: tab_h,
             w: channels_w,
-            h,
+            h: body_h,
         },
         video_stage: RectI32 {
             x: stage_x,
-            y: 0,
+            y: tab_h,
             w: stage_w,
             h: stage_h,
         },
         control_bar: RectI32 {
             x: stage_x,
-            y: stage_h,
+            y: tab_h + stage_h,
             w: stage_w,
             h: control_h,
         },
         epg_panel: if epg_w > 0 {
             Some(RectI32 {
                 x: stage_x + stage_w,
-                y: 0,
+                y: tab_h,
                 w: epg_w,
-                h,
+                h: body_h,
             })
         } else {
             None
         },
         hud_box: RectI32 {
             x: stage_x + (stage_w - 340).max(12),
-            y: 12,
+            y: tab_h + 12,
             w: 328,
             h: 134,
         },
@@ -192,8 +282,22 @@ pub struct WinAppState {
     pub mcp_allow_lan: bool,
     pub mcp_port: u16,
     pub mcp_endpoint: String,
+    pub send_to_tv_server: Option<SendToTvServer>,
+    pub send_to_tv_enabled: bool,
+    pub send_to_tv_port: u16,
+    pub workspace_mode: WorkspaceMode,
+    pub engine_preference: String,
     pub hdr_preference: String,
     pub decode_mode: String,
+    pub audio_output_mode: String,
+    pub upscaling_mode: String,
+    pub theme_mode: String,
+    pub pip_enabled: bool,
+    pub is_pip_mini: bool,
+    pub preview_enabled: bool,
+    pub skip_intro_mode: String,
+    pub parental_controls_enabled: bool,
+    pub parental_max_rating: String,
     pub background_play_offscreen: bool,
     pub paused_for_offscreen: bool,
     pub subtitles_enabled: bool,
@@ -212,6 +316,11 @@ pub struct WinAppState {
     pub search_query: String,
     pub is_searching: bool,
     pub channels: Vec<ChannelRecord>,
+    pub media_items: Vec<MediaItemRecord>,
+    pub tv_guide_rows: Vec<TvGuideChannelRow>,
+    pub shares: Vec<MediaShareRecord>,
+    pub plugins: Vec<PluginRecord>,
+    pub active_media_title: Option<String>,
     pub channel_scroll: usize,
     pub selected_channel_id: Option<i64>,
     pub active_routes: Vec<StreamRoute>,
@@ -241,6 +350,7 @@ pub enum WinMcpEffect {
     SelectAudioTrack(usize),
     SelectSubtitleTrack(Option<usize>),
     SetSubtitleDelayMs(i32),
+    SetEnginePreference(String),
     SetHdrPreference(String),
     SetDecodeMode(String),
     SetNetworkPolicy(NetworkPolicy),
@@ -278,8 +388,22 @@ impl WinAppState {
             mcp_allow_lan: settings.mcp_allow_lan,
             mcp_port: settings.mcp_port,
             mcp_endpoint: format!("http://127.0.0.1:{}/mcp", settings.mcp_port),
+            send_to_tv_server: None,
+            send_to_tv_enabled: false,
+            send_to_tv_port: settings.send_to_tv_port,
+            workspace_mode: WorkspaceMode::LiveTv,
+            engine_preference: settings.engine_preference,
             hdr_preference: settings.hdr_preference,
             decode_mode: settings.decode_mode,
+            audio_output_mode: settings.audio_output_mode,
+            upscaling_mode: settings.upscaling_mode,
+            theme_mode: settings.theme_mode,
+            pip_enabled: settings.pip_enabled,
+            is_pip_mini: false,
+            preview_enabled: settings.preview_enabled,
+            skip_intro_mode: settings.skip_intro_mode,
+            parental_controls_enabled: settings.parental_controls_enabled,
+            parental_max_rating: settings.parental_max_rating,
             background_play_offscreen: settings.background_play_offscreen,
             paused_for_offscreen: false,
             subtitles_enabled: settings.subtitles_enabled,
@@ -297,6 +421,11 @@ impl WinAppState {
             search_query: String::new(),
             is_searching: false,
             channels: Vec::new(),
+            media_items: Vec::new(),
+            tv_guide_rows: Vec::new(),
+            shares: Vec::new(),
+            plugins: Vec::new(),
+            active_media_title: None,
             channel_scroll: 0,
             selected_channel_id: None,
             active_routes: Vec::new(),
@@ -318,6 +447,13 @@ impl WinAppState {
         s.reload_all();
         if settings.mcp_enabled {
             s.set_mcp_enabled(true);
+        }
+        if db_path.is_some() && settings.send_to_tv_enabled {
+            let inbox = db_path
+                .and_then(|p| p.parent())
+                .map(|dir| dir.join("inbox"))
+                .unwrap_or_else(std::env::temp_dir);
+            s.set_send_to_tv_enabled(true, inbox);
         }
         Ok(s)
     }
@@ -400,6 +536,53 @@ impl WinAppState {
         }
     }
 
+    pub fn set_send_to_tv_enabled(&mut self, enabled: bool, inbox_dir: std::path::PathBuf) {
+        if !enabled {
+            if let Some(mut srv) = self.send_to_tv_server.take() {
+                srv.stop();
+            }
+            self.send_to_tv_enabled = false;
+            if let Ok(guard) = self.store.lock() {
+                let _ = guard.set_setting("send_to_tv_enabled", "false");
+            }
+            self.hud.status_banner = Some("Send to TV Server stopped".to_string());
+            return;
+        }
+        if let Some(mut prev) = self.send_to_tv_server.take() {
+            prev.stop();
+        }
+        match SendToTvServer::start(
+            std::sync::Arc::clone(&self.store),
+            self.send_to_tv_port,
+            inbox_dir,
+            "Ferrite Windows".to_string(),
+        ) {
+            Ok(srv) => {
+                self.send_to_tv_port = srv.port();
+                self.send_to_tv_enabled = true;
+                self.send_to_tv_server = Some(srv);
+                if let Ok(guard) = self.store.lock() {
+                    let _ = guard.set_setting("send_to_tv_enabled", "true");
+                }
+                self.hud.status_banner = Some(format!(
+                    "Send to TV active on :{}",
+                    self.send_to_tv_port
+                ));
+            }
+            Err(err) => {
+                self.send_to_tv_enabled = false;
+                self.hud.status_banner = Some(err);
+            }
+        }
+    }
+
+    pub fn poll_send_to_tv_commands(&mut self) -> Vec<SendToTvCommand> {
+        match &self.send_to_tv_server {
+            Some(srv) => srv.poll_commands(),
+            None => Vec::new(),
+        }
+    }
+
     pub fn reload_all(&mut self) {
         if let Ok(guard) = self.store.lock() {
             self.playlists = guard.list_playlists().unwrap_or_default();
@@ -410,6 +593,351 @@ impl WinAppState {
         self.reload_channels();
         self.reload_now_playing();
         self.reload_schedule();
+        self.reload_universal_lists();
+    }
+
+    pub fn reload_universal_lists(&mut self) {
+        let now = Self::unix_now();
+        let trimmed = self.search_query.trim();
+        if let Ok(guard) = self.store.lock() {
+            self.media_items = if !trimmed.is_empty() && self.workspace_mode == WorkspaceMode::Library {
+                guard.search_media_items(trimmed, 250).unwrap_or_default()
+            } else {
+                guard
+                    .list_media_items(None, None, false, false, 250)
+                    .unwrap_or_default()
+            };
+            self.tv_guide_rows = guard
+                .list_tv_guide_grid(
+                    self.selected_playlist_id,
+                    None,
+                    now - 3600,
+                    now + 12 * 3600,
+                    now,
+                    100,
+                )
+                .unwrap_or_default();
+            self.shares = guard.list_media_shares().unwrap_or_default();
+            self.plugins = guard.list_plugins().unwrap_or_default();
+        }
+    }
+
+    fn cycle_str<'a>(opts: &'a [&'a str], cur: &str) -> &'a str {
+        let pos = opts.iter().position(|o| *o == cur).unwrap_or(0);
+        opts[(pos + 1) % opts.len()]
+    }
+
+    pub fn settings_rows(&self, mpv_ready: bool, backup_path_display: &str) -> Vec<String> {
+        let mpv_tag = if mpv_ready { "libmpv ready" } else { "fallback" };
+        vec![
+            format!(
+                "01. Send to TV Server (:{}) : {}",
+                self.send_to_tv_port,
+                if self.send_to_tv_enabled { "ON" } else { "OFF" }
+            ),
+            "02. Send to TV — Discover LAN Peers & Push".to_string(),
+            format!("03. Backup Export -> {}", backup_path_display),
+            format!("04. Backup Restore <- {}", backup_path_display),
+            format!(
+                "05. Player Engine : {} ({})",
+                self.engine_preference.to_uppercase(),
+                mpv_tag
+            ),
+            format!("06. Video Decode : {}", self.decode_mode.to_uppercase()),
+            format!(
+                "07. Background / Off-Screen Play : {}",
+                if self.background_play_offscreen { "ON" } else { "OFF" }
+            ),
+            format!(
+                "08. Picture-in-Picture (PiP) : {}",
+                if self.pip_enabled { "ON" } else { "OFF" }
+            ),
+            format!(
+                "09. Audio Output : {}",
+                self.audio_output_mode.to_uppercase()
+            ),
+            format!(
+                "10. Preview Thumbnails : {}",
+                if self.preview_enabled { "ON" } else { "OFF" }
+            ),
+            format!("11. Theme : {}", self.theme_mode.to_uppercase()),
+            format!(
+                "12. Video Upscaling : {}",
+                self.upscaling_mode.to_uppercase()
+            ),
+            format!(
+                "13. Skip Intros (IntroDB) : {}",
+                self.skip_intro_mode.to_uppercase()
+            ),
+            format!("14. HDR Preference : {}", self.hdr_preference.to_uppercase()),
+            format!(
+                "15. Subtitles : {}",
+                if self.subtitles_enabled { "ON" } else { "OFF" }
+            ),
+            format!(
+                "16. Parental Controls : {} ({})",
+                if self.parental_controls_enabled { "ON" } else { "OFF" },
+                self.parental_max_rating.to_uppercase()
+            ),
+            "17. Cloud Sync (WebDAV) : Push Library".to_string(),
+            "18. Cloud Sync (WebDAV) : Pull Library".to_string(),
+            format!("19. Network IP Stack : {}", self.ip_stack_mode.to_uppercase()),
+            format!("20. Proxy Routing : {}", self.proxy_mode.to_uppercase()),
+            format!(
+                "21. MCP Server (:{}) : {}",
+                self.mcp_port,
+                if self.mcp_enabled { "ON" } else { "OFF" }
+            ),
+            "22. Privacy : Free & Open Source · Zero Telemetry".to_string(),
+        ]
+    }
+
+    pub fn activate_settings_row(
+        &mut self,
+        idx: usize,
+        backup_path: &Path,
+        inbox_dir: &Path,
+    ) -> Option<String> {
+        let msg = match idx {
+            0 => {
+                self.set_send_to_tv_enabled(!self.send_to_tv_enabled, inbox_dir.to_path_buf());
+                if self.send_to_tv_enabled {
+                    format!("Send to TV Server ON (:{})", self.send_to_tv_port)
+                } else {
+                    "Send to TV Server OFF".to_string()
+                }
+            }
+            1 => {
+                let peers = discover_ferrite_peers(500);
+                if let Some(peer) = peers.first() {
+                    let url = self
+                        .active_routes
+                        .get(self.active_route_idx)
+                        .map(|r| r.url.clone())
+                        .unwrap_or_default();
+                    let title = self
+                        .active_media_title
+                        .clone()
+                        .or_else(|| {
+                            self.selected_channel_id
+                                .and_then(|cid| self.channels.iter().find(|c| c.id == cid))
+                                .map(|c| c.name.clone())
+                        })
+                        .unwrap_or_else(|| "Ferrite Stream".to_string());
+                    if url.is_empty() {
+                        format!("Found {} TV peer(s) — play media first", peers.len())
+                    } else {
+                        let mut payload = String::from("{\"url\":");
+                        ferrite_core::json::push_json_str(&mut payload, &url);
+                        payload.push_str(",\"title\":");
+                        ferrite_core::json::push_json_str(&mut payload, &title);
+                        payload.push_str(",\"positionMs\":0}");
+                        let res = self
+                            .store
+                            .lock()
+                            .map_err(|e| e.to_string())
+                            .and_then(|g| push_payload_to_tv(&g, &peer.endpoint_url, &payload));
+                        match res {
+                            Ok(_) => format!("Sent '{}' to {}", title, peer.name),
+                            Err(e) => format!("Send to TV error: {}", e),
+                        }
+                    }
+                } else {
+                    "No LAN Ferrite TV peers discovered".to_string()
+                }
+            }
+            2 => match self.store.lock() {
+                Ok(g) => match g.export_backup_to_file(backup_path) {
+                    Ok(n) => format!("Backup exported ({} bytes)", n),
+                    Err(e) => format!("Backup export error: {}", e),
+                },
+                Err(e) => format!("Store lock error: {}", e),
+            },
+            3 => {
+                let res = self
+                    .store
+                    .lock()
+                    .map_err(|e| e.to_string())
+                    .and_then(|mut g| g.import_backup_from_file(backup_path, true).map_err(|e| e.to_string()));
+                match res {
+                    Ok(sum) => {
+                        self.reload_all();
+                        format!(
+                            "Restored {} playlists, {} shares, {} items",
+                            sum.playlists_restored, sum.shares_restored, sum.media_items_restored
+                        )
+                    }
+                    Err(e) => format!("Backup restore error: {}", e),
+                }
+            }
+            4 => {
+                let next = Self::cycle_str(&["auto", "rust", "native", "mpv"], &self.engine_preference);
+                self.engine_preference = next.to_string();
+                if let Ok(g) = self.store.lock() {
+                    let _ = g.set_setting("engine_preference", next);
+                }
+                format!("Player Engine: {}", next.to_uppercase())
+            }
+            5 => {
+                let next = Self::cycle_str(&["auto", "hardware", "software"], &self.decode_mode);
+                self.decode_mode = next.to_string();
+                if let Ok(g) = self.store.lock() {
+                    let _ = g.set_setting("decode_mode", next);
+                }
+                format!("Video Decode: {}", next.to_uppercase())
+            }
+            6 => {
+                self.background_play_offscreen = !self.background_play_offscreen;
+                if let Ok(g) = self.store.lock() {
+                    let _ = g.set_setting(
+                        "background_play_offscreen",
+                        if self.background_play_offscreen { "true" } else { "false" },
+                    );
+                }
+                format!(
+                    "Background Play: {}",
+                    if self.background_play_offscreen { "ON" } else { "OFF" }
+                )
+            }
+            7 => {
+                self.pip_enabled = !self.pip_enabled;
+                if let Ok(g) = self.store.lock() {
+                    let _ = g.set_setting("pip_enabled", if self.pip_enabled { "true" } else { "false" });
+                }
+                format!("PiP: {}", if self.pip_enabled { "ON" } else { "OFF" })
+            }
+            8 => {
+                let next = Self::cycle_str(
+                    &["auto", "stereo", "surround", "passthrough", "spatial"],
+                    &self.audio_output_mode,
+                );
+                self.audio_output_mode = next.to_string();
+                if let Ok(g) = self.store.lock() {
+                    let _ = g.set_setting("audio_output_mode", next);
+                }
+                format!("Audio Output: {}", next.to_uppercase())
+            }
+            9 => {
+                self.preview_enabled = !self.preview_enabled;
+                if let Ok(g) = self.store.lock() {
+                    let _ = g.set_setting(
+                        "preview_enabled",
+                        if self.preview_enabled { "true" } else { "false" },
+                    );
+                }
+                format!("Preview: {}", if self.preview_enabled { "ON" } else { "OFF" })
+            }
+            10 => {
+                let next = Self::cycle_str(&["dark_cinema", "amoled_black", "light"], &self.theme_mode);
+                self.theme_mode = next.to_string();
+                if let Ok(g) = self.store.lock() {
+                    let _ = g.set_setting("theme_mode", next);
+                }
+                format!("Theme: {}", next.to_uppercase())
+            }
+            11 => {
+                let next = Self::cycle_str(&["off", "lanczos", "ai_cas"], &self.upscaling_mode);
+                self.upscaling_mode = next.to_string();
+                if let Ok(g) = self.store.lock() {
+                    let _ = g.set_setting("upscaling_mode", next);
+                }
+                format!("Video Upscaling: {}", next.to_uppercase())
+            }
+            12 => {
+                let next = Self::cycle_str(&["button", "auto", "off"], &self.skip_intro_mode);
+                self.skip_intro_mode = next.to_string();
+                if let Ok(g) = self.store.lock() {
+                    let _ = g.set_setting("skip_intro_mode", next);
+                }
+                format!("Skip Intros: {}", next.to_uppercase())
+            }
+            13 => {
+                let next = Self::cycle_str(
+                    &["auto", "dolby_vision", "hdr10", "hlg", "sdr"],
+                    &self.hdr_preference,
+                );
+                self.hdr_preference = next.to_string();
+                if let Ok(g) = self.store.lock() {
+                    let _ = g.set_setting("hdr_preference", next);
+                }
+                format!("HDR Preference: {}", next.to_uppercase())
+            }
+            14 => {
+                self.subtitles_enabled = !self.subtitles_enabled;
+                if let Ok(g) = self.store.lock() {
+                    let _ = g.set_setting(
+                        "subtitles_enabled",
+                        if self.subtitles_enabled { "true" } else { "false" },
+                    );
+                }
+                format!("Subtitles: {}", if self.subtitles_enabled { "ON" } else { "OFF" })
+            }
+            15 => {
+                if !self.parental_controls_enabled {
+                    self.parental_controls_enabled = true;
+                } else {
+                    let next = Self::cycle_str(
+                        &["unrestricted", "R", "PG-13", "PG", "G"],
+                        &self.parental_max_rating,
+                    );
+                    self.parental_max_rating = next.to_string();
+                    if next == "unrestricted" {
+                        self.parental_controls_enabled = false;
+                    }
+                }
+                if let Ok(g) = self.store.lock() {
+                    let _ = g.set_setting(
+                        "parental_controls_enabled",
+                        if self.parental_controls_enabled { "true" } else { "false" },
+                    );
+                    let _ = g.set_setting("parental_max_rating", &self.parental_max_rating);
+                }
+                format!(
+                    "Parental Controls: {} ({})",
+                    if self.parental_controls_enabled { "ON" } else { "OFF" },
+                    self.parental_max_rating.to_uppercase()
+                )
+            }
+            16 => match self.store.lock() {
+                Ok(g) => match push_cloud_sync(&g) {
+                    Ok(m) => format!("Cloud Sync Push: {}", m),
+                    Err(e) => format!("Cloud Sync Push error: {}", e),
+                },
+                Err(e) => format!("Store lock error: {}", e),
+            },
+            17 => match self.store.lock() {
+                Ok(mut g) => match pull_cloud_sync(&mut g) {
+                    Ok(sum) => format!("Cloud Sync Pull: {} items", sum.media_items_restored),
+                    Err(e) => format!("Cloud Sync Pull error: {}", e),
+                },
+                Err(e) => format!("Store lock error: {}", e),
+            },
+            18 => {
+                let next = Self::cycle_str(
+                    &["auto", "prefer_ipv6", "prefer_ipv4", "ipv4_only", "ipv6_only"],
+                    &self.ip_stack_mode,
+                );
+                self.ip_stack_mode = next.to_string();
+                if let Ok(g) = self.store.lock() {
+                    let _ = g.set_setting("ip_stack_mode", next);
+                }
+                format!("IP Stack: {}", next.to_uppercase())
+            }
+            19 => {
+                let next = Self::cycle_str(&["off", "smart", "all"], &self.proxy_mode);
+                self.proxy_mode = next.to_string();
+                if let Ok(g) = self.store.lock() {
+                    let _ = g.set_setting("proxy_mode", next);
+                }
+                format!("Proxy Mode: {}", next.to_uppercase())
+            }
+            20 => {
+                self.toggle_mcp_server();
+                format!("MCP Server: {}", if self.mcp_enabled { "ON" } else { "OFF" })
+            }
+            _ => return None,
+        };
+        Some(msg)
     }
 
     pub fn reload_channels(&mut self) {
@@ -657,6 +1185,21 @@ impl WinAppState {
                                 if let Some(epg) = obj.get("showEpg").and_then(|v| v.as_bool()) {
                                     self.show_epg = epg;
                                 }
+                                if let Some(eng_p) =
+                                    obj.get("enginePreference").and_then(|v| v.as_str())
+                                {
+                                    self.engine_preference = eng_p.to_ascii_lowercase();
+                                    if let Ok(guard) = self.store.lock() {
+                                        let _ = guard.set_setting(
+                                            "engine_preference",
+                                            &self.engine_preference,
+                                        );
+                                    }
+                                    effects.push(WinMcpEffect::SetEnginePreference(
+                                        self.engine_preference.clone(),
+                                    ));
+                                    restart_needed = true;
+                                }
                                 if let Some(hdr_p) =
                                     obj.get("hdrPreference").and_then(|v| v.as_str())
                                 {
@@ -824,6 +1367,14 @@ impl WinAppState {
                                     {
                                         self.show_hud = hud;
                                     }
+                                    if let Some(eng_p) =
+                                        st.get("enginePreference").and_then(|v| v.as_str())
+                                    {
+                                        self.engine_preference = eng_p.to_ascii_lowercase();
+                                        effects.push(WinMcpEffect::SetEnginePreference(
+                                            self.engine_preference.clone(),
+                                        ));
+                                    }
                                     if let Some(hdr_p) =
                                         st.get("hdrPreference").and_then(|v| v.as_str())
                                     {
@@ -910,7 +1461,7 @@ impl WinAppState {
                 is_playing: self.is_playing,
                 is_muted: false,
                 volume: 1.0,
-                engine_preference: "auto".to_string(),
+                engine_preference: self.engine_preference.clone(),
                 hdr_preference: self.hdr_preference.clone(),
                 active_engine: self.hud.engine_label.clone(),
                 is_multiview: self.is_multiview,
@@ -1038,6 +1589,68 @@ mod tests {
         assert_eq!(added.port, 1400);
         app.set_mcp_enabled(false);
         assert!(!app.mcp_enabled);
+    }
+
+    #[test]
+    fn universal_settings_themes_backup_library_and_guide_work() {
+        let layout = compute_workspace_layout(1440, 900, false, true);
+        assert_eq!(layout.tab_bar.h, 36);
+        assert_eq!(layout.sidebar.y, 36);
+        assert_eq!(layout.channel_list.y, 36);
+
+        let p_dark = theme_palette("dark_cinema");
+        let p_amoled = theme_palette("amoled_black");
+        let p_light = theme_palette("light");
+        assert!(!p_dark.is_light);
+        assert_eq!(p_amoled.window_bg, 0);
+        assert!(p_light.is_light);
+
+        let mut app = WinAppState::open(None).expect("in-memory WinAppState");
+        assert_eq!(app.workspace_mode, WorkspaceMode::LiveTv);
+        assert!(!app.send_to_tv_enabled);
+        assert_eq!(app.settings_rows(false, "backup.json").len(), 22);
+
+        let tmp_dir = std::env::temp_dir().join("ferrite_win_state_test");
+        let _ = std::fs::create_dir_all(&tmp_dir);
+        let backup_path = tmp_dir.join("test.ferritebackup.json");
+        let inbox_dir = tmp_dir.join("inbox");
+
+        // Import library item & channel, check 2D TV Guide
+        {
+            let mut g = app.store.lock().unwrap();
+            let _ = g.import_local_media_path("/movies/Interstellar.2014.4K.HDR.mkv", None).unwrap();
+            let _ = g.import_playlist_text(
+                None,
+                "GuideTest",
+                None,
+                "#EXTM3U\n#EXTINF:-1 tvg-id=\"ch1\",News 1\nhttp://x.test/news.ts\n",
+            ).unwrap();
+        }
+        app.reload_all();
+        assert_eq!(app.media_items.len(), 1);
+        assert_eq!(app.tv_guide_rows.len(), 1);
+
+        // Cycle engine -> rust -> native -> mpv
+        assert_eq!(app.engine_preference, "auto");
+        app.activate_settings_row(4, &backup_path, &inbox_dir);
+        assert_eq!(app.engine_preference, "rust");
+        app.activate_settings_row(4, &backup_path, &inbox_dir);
+        assert_eq!(app.engine_preference, "native");
+        app.activate_settings_row(4, &backup_path, &inbox_dir);
+        assert_eq!(app.engine_preference, "mpv");
+
+        // Cycle theme -> amoled_black -> light
+        app.activate_settings_row(10, &backup_path, &inbox_dir);
+        assert_eq!(app.theme_mode, "amoled_black");
+        app.activate_settings_row(10, &backup_path, &inbox_dir);
+        assert_eq!(app.theme_mode, "light");
+
+        // Export & restore backup round-trip
+        let exp_msg = app.activate_settings_row(2, &backup_path, &inbox_dir).unwrap();
+        assert!(exp_msg.contains("Backup exported"));
+        let res_msg = app.activate_settings_row(3, &backup_path, &inbox_dir).unwrap();
+        assert!(res_msg.contains("Restored"));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 
     const CB_TEST: u8 = 0xCB;

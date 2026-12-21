@@ -3,26 +3,27 @@
 [![License: MITNC-1.0](https://img.shields.io/badge/License-MITNC--1.0-red.svg)](LICENSE)
 [![Repository: ngjames/ferrite](https://img.shields.io/badge/GitHub-ngjames%2Fferrite-181717?logo=github)](https://github.com/ngjames/ferrite)
 
-**Ferrite** (`io.ngjames.ferrite`) is a fast, lightweight, 100% clean-room cross-platform IPTV player powered by a **zero-external-crate Rust media, HDR, subtitle, dual-stack network/proxy, smart-routing, cast, EPG, catalog & MCP engine** paired with native hardware- and software-accelerated clients across **macOS, iOS, iPadOS, Apple TV (tvOS), Android, Android TV, Windows, and Linux**.
+**Ferrite v0.3** (`io.ngjames.ferrite`) is a fast, lightweight, 100% free & open-source **Universal Media & IPTV Player** (inspired by **Infuse** and **IINA** — zero Pro paywall, zero tracking, zero telemetry) powered by a **zero-external-crate Rust media, container, metadata, cloud VFS, plugin, HDR, subtitle, dual-stack network/proxy, cast, EPG, catalog & MCP engine** paired with native hardware- and software-accelerated clients across **macOS, iOS, iPadOS, Apple TV (tvOS), Android, Android TV, Windows, and Linux**.
 
-For deep-dive system diagrams, crate boundaries, bitstream normalizers, subtitle & cast protocols, dual-stack Happy Eyeballs & SOCKS5 routing, SQLite FTS5 schema, and FFI/JNI memory layout, see **[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)**.
+For deep-dive system diagrams, crate boundaries, container/bitstream normalizers, subtitle & cast protocols, dual-stack Happy Eyeballs & SOCKS5 routing, SQLite FTS5 schema, IINA-style plugin architecture, and FFI/JNI memory layout, see **[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)**.
 
 ---
 
 ## Table of Contents
 
 1. [Supported Platforms & Native Clients](#supported-platforms--native-clients)
-2. [Feature Overview (Existing & Added)](#feature-overview-existing--added)
+2. [Feature Overview (Existing & v0.3 Universal Media Player)](#feature-overview-existing--added)
    - [IPTV Sources, Xtream Codes & Living-Room LAN Drop](#1-iptv-sources-xtream-codes--living-room-lan-drop)
-   - [Streaming XMLTV EPG & 6-Mode Catch-up Replay](#2-streaming-xmltv-epg--6-mode-catch-up-replay)
+   - [Streaming XMLTV EPG, 2D TV Guide & 6-Mode Catch-up Replay](#2-streaming-xmltv-epg--6-mode-catch-up-replay)
    - [SQLite WAL + Dual FTS5 Instant Search & Catalog](#3-sqlite-wal--dual-fts5-instant-search--catalog)
-   - [Hybrid Hardware / Software Media Engine, Off-Screen Play, Fast-Zap & Multi-View](#4-hybrid-hardware--software-media-engine-off-screen-play-fast-zap--multi-view)
-   - [Video Codecs (`H.264`, `HEVC`, `AV1`) & 7 HDR Formats](#5-video-codecs-h264-hevc-av1--7-hdr-formats)
-   - [15 Audio Formats & Live Multi-Track PMT Switching](#6-15-audio-formats--live-multi-track-pmt-switching)
-   - [Broadcast & Streaming Subtitle Options](#7-broadcast--streaming-subtitle-options)
+   - [Hybrid Hardware / Software Media Engine, Optional `libmpv`, Off-Screen Play & Multi-View](#4-hybrid-hardware--software-media-engine-off-screen-play-fast-zap--multi-view)
+   - [34 Video Formats, 7 HDR Formats & AI / Spatial Upscaling](#5-video-codecs-h264-hevc-av1--7-hdr-formats)
+   - [18 Audio Formats & Live Multi-Track Switching](#6-15-audio-formats--live-multi-track-pmt-switching)
+   - [15 Subtitle Formats & One-Tap OpenSubtitles](#7-broadcast--streaming-subtitle-options)
    - [AirPlay 2, DLNA / UPnP & Google Cast Support](#8-airplay-2-dlna--upnp--google-cast-support)
    - [Dual-Stack IPv4/IPv6 Network Stack, Smart Routing & Proxy Support](#9-dual-stack-ipv4ipv6-network-stack-smart-routing--proxy-support)
-   - [Embedded Model Context Protocol (MCP) Server](#10-embedded-model-context-protocol-mcp-server)
+   - [Embedded 30-Tool Model Context Protocol (MCP) Server](#10-embedded-model-context-protocol-mcp-server)
+   - [Universal Media Player, Cloud VFS, Metadata, IntroDB, Trakt & IINA-Style Plugins (v0.3)](#12-universal-media-player-cloud-vfs-settings-tab--iina-style-plugins-v03)
    - [Real-Time Diagnostics HUD & Controls](#11-real-time-diagnostics-hud--controls)
 3. [Building, Testing & Native Packaging](#building-testing--native-packaging)
 4. [License](#license)
@@ -33,12 +34,12 @@ For deep-dive system diagrams, crate boundaries, bitstream normalizers, subtitle
 
 | Platform | Architectures | Client Directory | Native UI Stack | Primary Hardware / Software Media Pipeline | Automatic Circuit-Breaker Fallback |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| **macOS 14+** | `arm64`, `x86_64`, `Universal` (`.dmg`) | [`apps/apple`](apps/apple) | SwiftUI (`NavigationSplitView` + `.inspector` + 2×2 Multi-View + AirPlay 2 + Menu Bar) | `ferrite-media` → `AVSampleBufferDisplayLayer` (EDR/HDR) + Hardware/Software `VideoToolbox` + Metal `1080i` | Apple `AVPlayer` |
-| **iOS & iPadOS 17+** | `arm64` (`.ipa` + `.xcframework`) | [`apps/apple`](apps/apple) | SwiftUI (iPad 3-pane split; iPhone 16:9 swipe-to-zap + PiP + AirPlay 2 + `Files` importer) | `ferrite-media` → `AVSampleBufferDisplayLayer` (EDR/HDR) + HW/SW `VideoToolbox` + Metal `1080i` + `AVAudioSession` | Apple `AVPlayerViewController` |
-| **Apple TV (`tvOS 17+`)** | `arm64` (`.ipa` + `.xcframework`) | [`apps/apple`](apps/apple) | 10-Foot Siri Remote Focus UI + 2×2 Multi-View + AirPlay 2 + Embedded LAN Web Drop (`:8765`) | `ferrite-media` → `AVSampleBufferDisplayLayer` + HW/SW `VideoToolbox` + Metal `1080i` + `CoreAudio` Surround/Atmos | Apple `AVPlayerViewController` |
-| **Android & Android TV** (`API 26–35`) | `arm64-v8a`, `armeabi-v7a`, `x86_64`, `Universal` (`.apk`) | [`apps/android`](apps/android) | Kotlin Adaptive Phone/Tablet (Touch + PiP) & Android TV (`LEANBACK_LAUNCHER` D-pad + `0–9` Zap + LAN Drop) | Zero-GC `DirectByteBuffer` JNI → Hardware or Software `MediaCodec` (`Surface`) + `AudioTrack` / IEC 61937 Passthrough | `androidx.media3.exoplayer` (`ExoPlayer`) |
-| **Windows 10 / 11** | `x86_64`, `ARM64` (`Setup.exe` + `.zip`) | [`apps/windows`](apps/windows) | 100% Rust Native Win32 Dark-Cinema GUI (`user32` / `gdi32` / `dwmapi`) | `ferrite-media` + `WinHTTP`/SOCKS5 → Direct3D 11 (`D3D11VA`) Hardware MFTs or Software MFTs | Windows Media Foundation URL Engine |
-| **Linux Desktop** (`Wayland` & `X11`) | `x86_64`, `arm64` (`.deb`, `.rpm`, `.AppImage`, `.tar.gz`) | [`apps/linux`](apps/linux) | 100% Rust Runtime-Bound GTK 4 (`libgtk-4.so.1`) | `ferrite-media` + `libcurl` → GStreamer `appsrc` + VA-API / NVDEC / V4L2 HW or `avdec_*`/`dav1ddec` SW → `gtk4paintablesink` | GStreamer `playbin3` / `playbin` |
+| **macOS 14+** | `arm64`, `x86_64`, `Universal` (`.dmg`) | [`apps/apple`](apps/apple) | SwiftUI (`Library`, `Live TV`, `TV Guide`, `Shares`, `Plugins`, `Settings` + 2×2 Multi-View + AirPlay 2) | `ferrite-media` → `AVSampleBufferDisplayLayer` (EDR/HDR) + HW/SW `VideoToolbox` + Metal `1080i` & CAS/Lanczos-3 Upscaling + optional `libmpv` | Apple `AVPlayer` |
+| **iOS & iPadOS 17+** | `arm64` (`.ipa` + `.xcframework`) | [`apps/apple`](apps/apple) | SwiftUI (iPad split tabs; iPhone bottom tab bar + swipe-to-zap + PiP + `.fileExporter`/`.fileImporter` Backup/Restore) | `ferrite-media` → `AVSampleBufferDisplayLayer` (EDR/HDR) + HW/SW `VideoToolbox` + Metal `1080i` & Upscaling + `AVAudioSession` | Apple `AVPlayerViewController` |
+| **Apple TV (`tvOS 17+`)** | `arm64` (`.ipa` + `.xcframework`) | [`apps/apple`](apps/apple) | 10-Foot Siri Remote Focus UI + Quick Tab Pills + 2×2 Multi-View + AirPlay 2 + Send-to-TV Web Portal (`:8765`) | `ferrite-media` → `AVSampleBufferDisplayLayer` + HW/SW `VideoToolbox` + Metal `1080i` + `CoreAudio` Surround/Atmos | Apple `AVPlayerViewController` |
+| **Android & Android TV** (`API 26–35`) | `arm64-v8a`, `armeabi-v7a`, `x86_64`, `Universal` (`.apk`) | [`apps/android`](apps/android) | Kotlin Adaptive Phone/Tablet & Android TV (`Lib`/`Guide`/`Shares`/`Plug`/`Set` + SAF Backup/Restore + `0–9` Zap + `:8765` Portal) | Zero-GC `DirectByteBuffer` JNI → HW/SW `MediaCodec` (`Surface`) + `AudioTrack` / IEC 61937 Passthrough | `androidx.media3.exoplayer` (`ExoPlayer`) |
+| **Windows 10 / 11** | `x86_64`, `ARM64` (`Setup.exe` + `.zip`) | [`apps/windows`](apps/windows) | 100% Rust Native Win32 GUI (Top Tab Bar + Topmost PiP `Ctrl+P` + Themes + 22-row Settings + `SendToTvServer`) | `ferrite-media` + `WinHTTP`/SOCKS5 → `D3D11VA` HW / SW MFTs + optional runtime `libmpv-2.dll` | Windows Media Foundation URL Engine |
+| **Linux Desktop** (`Wayland` & `X11`) | `x86_64`, `arm64` (`.deb`, `.rpm`, `.AppImage`, `.tar.gz`) | [`apps/linux`](apps/linux) | 100% Rust Runtime-Bound GTK 4 (Top Mode Bar + Live Theme CSS + PiP + 22-row Settings + `SendToTvServer`) | `ferrite-media` + `libcurl` → GStreamer `appsrc` + VA-API / NVDEC / V4L2 HW or `avdec_*`/`dav1ddec` SW + optional `libmpv.so` | GStreamer `playbin3` / `playbin` |
 
 ---
 
@@ -207,14 +208,38 @@ Ferrite embeds a zero-dependency **Model Context Protocol** server inside `ferri
 | | `channels_update` | Modify `name`, `group_name`, `stream_url`, `logo_url`, `tvg_id`, `is_favorite`, `is_hidden`, or `preferred_stream_idx`. |
 | | `channels_remove` | Permanently delete a channel by `channel_id`. |
 | **Settings & Resources** | `settings_get` / `settings_update` | Read or persist `enginePreference`, `decodeMode`, `hdrPreference`, `preferredAudioLanguage`, `backgroundPlayOffscreen`, `subtitlesEnabled`, `preferredSubtitleLanguage`, `subtitleDelayMs`, `subtitleScale`, `subtitleBgOpacity`, `ipStackMode`, `smartRoutingEnabled`, `proxyMode`, `proxyUrl`, `noProxy`, `defaultVolume`, `liveSnapshotsEnabled`, `showDiagnosticsHud`, `targetBufferMs`, `customUserAgent`, `mcpPort`, `mcpAllowLan`, `mcpEnabled`. |
+| | `library_list_shares` · `library_scan_share` · `library_list_items` · `collections_list` · `epg_tv_guide_grid` · `backup_export` · `send_to_tv_discover` · `plugins_list` · `plugins_toggle` | **v0.3 Universal Media MCP Tools** (30 tools total): inspect/scan NAS/cloud/media-server shares, query library items & collections, fetch the 2D TV Guide grid, export `.ferritebackup.json`, discover LAN Send-to-TV peers, and list/toggle IINA-style plugins. |
 | | `ferrite://status` · `ferrite://sources` · `ferrite://channels/favorites` · `ferrite://settings` | Direct JSON MCP resources for zero-tool-call context inspection. |
+
+### 12. Universal Media Player, Cloud VFS, Settings Tab & IINA-Style Plugins (v0.3)
+
+Everything is **100% free & open source** under `MITNC-1.0` — no Pro subscription, no ads, no tracking, and zero telemetry.
+
+- **Play Everything (`crates/ferrite-media/src/containers.rs` & `mpv_backend.rs`)**:
+  - **34 Video Formats**: `3GP`, `ASF`, `AV1`, `AVI`, `BDMV`, `DivX`, `DVDMEDIA`, `DVR-MS`, `FLV`, `H.264 (AVC)`, `H.265 (HEVC)`, `H.266 (VVC)`, `ISO/IMG`, `M4V`, `MKV`, `MOV`, `MP4`, `MPEG-1/2`, `MTS/M2TS`, `MXF`, `OGM`, `OGV`, `RMVB`, `STRM`, `STRMLNK`, `TS`, `VC-1`, `VIDEO_TS`, `VOB`, `VP8`, `VP9`, `WebM`, `WMV`, `WTV`.
+  - **18 Audio Formats**: `AAC`, `HE-AAC v1/v2`, `AIFF`, `ALAC`, `Dolby Digital (AC-3)`, `Dolby Digital Plus (E-AC-3 / Atmos)`, `Dolby TrueHD`, `AC-4`, `DTS`, `DTS-HD MA`, `FLAC`, `MP2`, `MP3`, `Ogg/Vorbis`, `Opus`, `24-bit PCM`, `TTA`, `WAV`, `WMA`.
+  - **15 Subtitle Formats + One-Tap OpenSubtitles**: `DVB`, `DVDSub`, `MicroDVD`, `MPL2`, `PGS/SUP`, `SAMI/SMI`, `SRT`, `SSA/ASS`, `SUB`, `Timed Text (TTML)`, `TMP`, `TXT`, `VobSub`, `WebVTT`, `XSUB`, plus embedded `CEA-608`/`Teletext`, automatic `OpenSubtitles` file-hash search & download.
+  - **Discs, Links & Optional `libmpv`**: `.strm`/`.strmlnk` resolver (with Kodi pipe headers), `BDMV`/`VIDEO_TS`/ISO UDF detection, zero-dependency `EBML/MKV` & `ISO-BMFF/MP4` track/metadata/chapter parsers, and an IINA-style runtime `dlopen`/`LoadLibraryA` **`libmpv`** backend.
+- **Stream from Anywhere (`crates/ferrite-core/src/vfs.rs` & `media_servers.rs`)**:
+  - Local folders, `SMB`, `NFS`, `SFTP`, `WebDAV`, `OpenList`, `UPnP/DLNA`, `FTP`/`FTPS`/`FTPES`, `HTTP/HTTPS` autoindex, Wi-Fi Travel Drives (`AirStash`, `SanDisk Connect`).
+  - **Media Servers**: **Plex**, **Emby**, and **Jellyfin** browsing plus 2-way watched/progress sync.
+  - **12 Cloud Services**: `Dropbox`, `Google Drive`, `OneDrive`, `Box`, `pCloud`, `Yandex.Disk`, `MEGA`, `Aliyun Drive`, `123 Drive`, `115 Drive`, `Baidu NetDisk`, `GuangYaPan`.
+- **Get Organized, Automagically (`crates/ferrite-core/src/enrichment.rs` & `library.rs`)**:
+  - Automatic metadata, posters, backdrops, ratings & HD video trailers (TMDB API or zero-key Apple iTunes / TVMaze).
+  - **Skip Intros & Credits**: Powered by MKV/MP4 chapters, **TheIntroDB.org**, and **IntroDB.app** (floating `Skip Intro` button or automatic skip).
+  - **Trakt.tv Scrobbling**, **Custom Collections & Playlists** (Shuffle & Loop), **AI / Spatial CAS & Lanczos-3 Video Upscaling**, and **Parental Controls** (salted SHA-256 PIN + max rating filter).
+- **Dedicated 2D TV Guide & Settings Tab (All 6 Platforms)**:
+  - **2D TV Guide Grid**: Multi-channel × timeline EPG with live indicator, instant tune, and 6-mode catch-up replay.
+  - **Settings Tab**: **Send to TV** (`:8765` HTML5 Drag-and-Drop Web Transfer Portal, `/api/upload`, `/api/import-m3u`, `/api/restore-backup`, HTTP 206 Range local file streamer, and UDP `:8766` LAN peer handoff), **Backup & Restore** (`.ferritebackup.json` read/write local file via native panels/SAF), **Player Engine Selector** (`Auto Hybrid` / `Ferrite Rust` / `Native OS` / `libmpv`), **HW/SW Decode**, **Background Playback**, **Picture-in-Picture (PiP)**, **Audio Output** (`Auto` / `Stereo` / `Surround` / `Passthrough` / `Spatial`), **Preview On/Off**, **Themes** (`Dark Cinema` / `AMOLED Pure Black` / `Light` + accent), **iCloud / WebDAV Cloud Sync**, **Parental Controls**, **Plugins**, **Network IPv4/IPv6 & Proxy**, and **MCP Server**.
+- **IINA-Style Cross-Platform Plugin System (`crates/ferrite-core/src/plugins.rs`)**:
+  - Standard `Info.json` manifest loader supporting 4 built-in free plugins (`opensubtitles`, `introdb`, `trakt`, `metadata-trailers`) and installing custom plugin directories from disk.
 
 ### 11. Real-Time Diagnostics HUD & Controls
 
 - **Live Telemetry Overlay**: Toggleable monospace HUD displaying active engine & decode mode badge (`[HW]`, `[SW]`, `[AUDIO]`), video codec, resolution/scan (`3840x2160p`), HDR badge (`Dolby Vision P8`, `HDR10 · 1000 nits`, `HDR10+`, `HLG · BT.2100`, `HDR Vivid`, `SL-HDR`), audio codec/kHz/channels (`Dolby Atmos (E-AC-3 JOC) · 48 kHz · 6ch`), PI clock rate (`1.00x`), buffer cushion (`ms`), live bitrate (`Mbps`), TS packet count, continuity-counter errors, active network stack/proxy/route (`NET : AUTO · PROXY · Route #1`), and fast-zap first-keyframe latency (`ms`).
 - **Keyboard & Remote Shortcuts**:
-  - **Desktop (`macOS` / `Windows` / `Linux`)**: `Space` Play/Pause · `↑` / `↓` Instant Channel Zap · `C` Cycle Subtitles (Windows) · `⌘I` / `Ctrl+I` Toggle Diagnostics HUD · `⌘G` / `Ctrl+G` Toggle EPG Guide · `⇧⌘M` / `Ctrl+Shift+M` Toggle MCP Server · `F11` Fullscreen (Windows).
-  - **Living-Room TV (`tvOS` & `Android TV`)**: D-pad `Up`/`Down` & `CH+`/`CH-` instant zapping while fullscreen · `0–9` direct numeric channel jump OSD (`CH 12`) · `CAPTIONS` button direct subtitle toggle · `Menu`/`Back`/`Center` translucent Live Guide overlay · `AV/Sub`, `Cast`, and `Net` remote dialogs.
+  - **Desktop (`macOS` / `Windows` / `Linux`)**: `Space` Play/Pause · `↑` / `↓` Instant Channel Zap · `C` Cycle Subtitles (Windows) · `Ctrl+P` Toggle Topmost PiP (Windows) · `⌘I` / `Ctrl+I` Toggle Diagnostics HUD · `⌘G` / `Ctrl+G` Toggle EPG Guide · `⇧⌘M` / `Ctrl+Shift+M` Toggle MCP Server · `F11` Fullscreen (Windows).
+  - **Living-Room TV (`tvOS` & `Android TV`)**: D-pad `Up`/`Down` & `CH+`/`CH-` instant zapping while fullscreen · `0–9` direct numeric channel jump OSD (`CH 12`) · `CAPTIONS` button direct subtitle toggle · `Menu`/`Back`/`Center` translucent Live Guide overlay · Quick tabs (`Lib`/`Guide`/`Shares`/`Plug`/`Set`), `Cast`, and `Net` remote dialogs.
 
 ---
 
@@ -229,6 +254,7 @@ cargo test --workspace
 # Verify C-ABI header (ferrite.h) with Clang -Wall -Wextra -Werror
 cargo build --release -p ferrite-ffi
 clang -Wall -Wextra -Werror \
+  -Icrates/ferrite-ffi/include \
   -Iapps/apple/Sources/CFerrite/include \
   crates/ferrite-ffi/tests/c_abi_smoke.c \
   -Ltarget/release -lferrite_ffi -Wl,-rpath,"$PWD/target/release" \
@@ -244,8 +270,8 @@ java -ea -Djava.library.path="$PWD/target/release" -cp target/jni-test io.ngjame
 ### 2. Apple — macOS (`arm64`, `x86_64`, `Universal`), iOS/iPadOS & Apple TV (`tvOS`)
 
 ```bash
-# Builds Ferrite-0.2.0-macos-{arm64,x86_64,universal}.dmg, FerriteFFI.xcframework,
-# Ferrite-0.2.0-ios-arm64.ipa, and Ferrite-0.2.0-tvos-arm64.ipa into dist/
+# Builds Ferrite-0.3.0-macos-{arm64,x86_64,universal}.dmg, FerriteFFI.xcframework,
+# Ferrite-0.3.0-ios-arm64.ipa, and Ferrite-0.3.0-tvos-arm64.ipa into dist/
 ./scripts/build-apple.sh --xcframework --ipa --all-macos-dmgs
 ```
 
@@ -254,21 +280,21 @@ java -ea -Djava.library.path="$PWD/target/release" -cp target/jni-test io.ngjame
 ```bash
 export ANDROID_NDK_HOME=/path/to/android-ndk
 export SQLITE_AMALGAMATION_DIR=/path/to/sqlite-amalgamation
-# Builds Ferrite-0.2.0-android-{arm64-v8a,armeabi-v7a,x86_64,universal}.apk into dist/
+# Builds Ferrite-0.3.0-android-{arm64-v8a,armeabi-v7a,x86_64,universal}.apk into dist/
 ./scripts/build-android.sh
 ```
 
 ### 4. Windows 10 / 11 (`x86_64` & `ARM64` `Setup.exe` Installers + Portable `.zip`)
 
 ```powershell
-# Builds Ferrite-0.2.0-windows-{x86_64,arm64}-setup.exe and portable .zip archives into dist\
+# Builds Ferrite-0.3.0-windows-{x86_64,arm64}-setup.exe and portable .zip archives into dist\
 pwsh ./scripts/build-windows.ps1 -AllArch
 ```
 
 ### 5. Linux Desktop (`x86_64` & `arm64` `.deb`, `.rpm`, `.AppImage` & `.tar.gz`)
 
 ```bash
-# Builds ferrite_0.2.0_{amd64,arm64}.deb, .rpm, .AppImage, and .tar.gz into dist/
+# Builds ferrite_0.3.0_{amd64,arm64}.deb, .rpm, .AppImage, and .tar.gz into dist/
 ./scripts/build-linux.sh --package
 ```
 

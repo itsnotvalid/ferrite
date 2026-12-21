@@ -156,6 +156,54 @@ int main(void) {
 
     assert(ferrite_store_delete_channel(store, 2) == 0);
 
+    // v0.3 Universal Media Player C-ABI smoke checks
+    char *grid = ferrite_store_tv_guide_grid_json(store, 0, NULL, 0, 2000000000, 1797755400, 20);
+    assert(grid != NULL && strstr(grid, "\"programmes\":") != NULL);
+    ferrite_string_free(grid);
+
+    char *share = ferrite_library_upsert_share_json(
+        store,
+        "{\"name\":\"Home NAS\",\"protocol\":\"webdav\",\"endpointUrl\":\"http://nas.local/dav\"}"
+    );
+    assert(share != NULL && strstr(share, "\"protocol\":\"webdav\"") != NULL);
+    ferrite_string_free(share);
+
+    char *mitem = ferrite_library_import_local_path_json(
+        store,
+        "/nas/Dune.Part.Two.2024.2160p.DV.Atmos.mkv",
+        NULL
+    );
+    assert(mitem != NULL && strstr(mitem, "Dune Part Two") != NULL);
+    ferrite_string_free(mitem);
+
+    char *mlist = ferrite_library_list_items_json(store, NULL, 0, false, false, 50);
+    assert(mlist != NULL && strstr(mlist, "Dolby Vision") != NULL);
+    ferrite_string_free(mlist);
+
+    char *col = ferrite_collections_upsert_json(
+        store,
+        "{\"name\":\"4K Demo\",\"kind\":\"playlist\",\"shuffleEnabled\":true,\"loopMode\":\"all\"}"
+    );
+    assert(col != NULL && strstr(col, "\"shuffleEnabled\":true") != NULL);
+    ferrite_string_free(col);
+
+    assert(ferrite_parental_set_pin(store, "1234") == 0);
+    assert(ferrite_parental_verify_pin(store, "1234") == true);
+    assert(ferrite_parental_verify_pin(store, "9999") == false);
+
+    char *plugins = ferrite_plugins_list_json(store);
+    assert(plugins != NULL && strstr(plugins, "io.ferrite.plugin.opensubtitles") != NULL);
+    ferrite_string_free(plugins);
+
+    char *backup = ferrite_store_export_backup_json(store);
+    assert(backup != NULL && strstr(backup, "\"formatVersion\":3") != NULL);
+    char *restored = ferrite_store_import_backup_json(store, backup, true);
+    assert(restored != NULL && strstr(restored, "\"settingsRestored\":true") != NULL);
+    ferrite_string_free(restored);
+    ferrite_string_free(backup);
+
+    (void)ferrite_mpv_is_available();
+
     ferrite_store_free(store);
 
     // 2. Phase 3: Probe Routing (MPEG-TS, HLS, HTTP-FLV, UDP/RTP) + HLS HDR Variant & Subtitle Rendition Selection

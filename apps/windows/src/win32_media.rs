@@ -21,8 +21,8 @@ use ferrite_core::{NetworkPolicy, ProxyRoutingMode, SmartRouter, StreamRoute};
 use ferrite_media::{
     parse_hls_manifest, parse_hls_subtitle_renditions, probe_stream, resolve_relative_url,
     select_best_variant_with_hdr, ContainerFormat, EngineRoute, HdrPreference, HlsLiveTracker,
-    HlsManifest, IpFamilyPreference, PipelineEvent, SubtitleCue, SubtitleFormat, TsMediaSession,
-    UdpEndpoint, VideoCodec,
+    HlsManifest, IpFamilyPreference, MpvConfig, MpvRuntimeEngine, PipelineEvent, SubtitleCue,
+    SubtitleFormat, TsMediaSession, UdpEndpoint, VideoCodec,
 };
 
 use crate::state::{avcc_to_annex_b, WinPlaybackHud};
@@ -244,6 +244,10 @@ pub struct WinHybridMediaController {
     paused_flag: Arc<AtomicBool>,
     offscreen_audio_only: Arc<AtomicBool>,
     subtitles_enabled: Arc<AtomicBool>,
+    engine_preference: Arc<Mutex<String>>,
+    audio_output_mode: Arc<Mutex<String>>,
+    upscaling_mode: Arc<Mutex<String>>,
+    target_hwnd: Arc<Mutex<Option<u64>>>,
     hdr_preference: Arc<Mutex<String>>,
     decode_mode: Arc<Mutex<String>>,
     subtitle_delay_ms: Arc<Mutex<i32>>,
@@ -251,6 +255,7 @@ pub struct WinHybridMediaController {
     smart_router: SmartRouter,
     pending_audio_track: Arc<Mutex<Option<usize>>>,
     pending_subtitle_track: Arc<Mutex<Option<Option<usize>>>>,
+    mpv_engine: Arc<Mutex<Option<MpvRuntimeEngine>>>,
     shared_hud: Arc<Mutex<WinPlaybackHud>>,
     worker: Option<JoinHandle<()>>,
 }
@@ -262,6 +267,10 @@ impl WinHybridMediaController {
             paused_flag: Arc::new(AtomicBool::new(false)),
             offscreen_audio_only: Arc::new(AtomicBool::new(false)),
             subtitles_enabled: Arc::new(AtomicBool::new(true)),
+            engine_preference: Arc::new(Mutex::new("auto".to_string())),
+            audio_output_mode: Arc::new(Mutex::new("auto".to_string())),
+            upscaling_mode: Arc::new(Mutex::new("off".to_string())),
+            target_hwnd: Arc::new(Mutex::new(None)),
             hdr_preference: Arc::new(Mutex::new("auto".to_string())),
             decode_mode: Arc::new(Mutex::new("auto".to_string())),
             subtitle_delay_ms: Arc::new(Mutex::new(0)),
@@ -269,8 +278,37 @@ impl WinHybridMediaController {
             smart_router,
             pending_audio_track: Arc::new(Mutex::new(None)),
             pending_subtitle_track: Arc::new(Mutex::new(None)),
+            mpv_engine: Arc::new(Mutex::new(None)),
             shared_hud,
             worker: None,
+        }
+    }
+
+    pub fn mpv_available() -> bool {
+        MpvRuntimeEngine::is_library_available()
+    }
+
+    pub fn set_target_hwnd(&self, hwnd_val: u64) {
+        if let Ok(mut slot) = self.target_hwnd.lock() {
+            *slot = if hwnd_val != 0 { Some(hwnd_val) } else { None };
+        }
+    }
+
+    pub fn set_engine_preference(&self, engine: &str) {
+        if let Ok(mut slot) = self.engine_preference.lock() {
+            *slot = engine.to_ascii_lowercase();
+        }
+    }
+
+    pub fn set_audio_output_mode(&self, mode: &str) {
+        if let Ok(mut slot) = self.audio_output_mode.lock() {
+            *slot = mode.to_ascii_lowercase();
+        }
+    }
+
+    pub fn set_upscaling_mode(&self, mode: &str) {
+        if let Ok(mut slot) = self.upscaling_mode.lock() {
+            *slot = mode.to_ascii_lowercase();
         }
     }
 
@@ -324,10 +362,21 @@ impl WinHybridMediaController {
 
     pub fn set_paused(&self, paused: bool) {
         self.paused_flag.store(paused, Ordering::Relaxed);
+        if let Ok(guard) = self.mpv_engine.lock() {
+            if let Some(mpv) = guard.as_ref() {
+                mpv.set_paused(paused);
+            }
+        }
     }
 
     pub fn stop(&mut self) {
         self.stop_flag.store(true, Ordering::Relaxed);
+        if let Ok(mut guard) = self.mpv_engine.lock() {
+            if let Some(mpv) = guard.take() {
+                mpv.stop();
+                drop(mpv);
+            }
+        }
         if let Some(w) = self.worker.take() {
             let _ = w.join();
         }
@@ -385,6 +434,10 @@ impl WinHybridMediaController {
         let paused = Arc::clone(&self.paused_flag);
         let offscreen = Arc::clone(&self.offscreen_audio_only);
         let subs_enabled = Arc::clone(&self.subtitles_enabled);
+        let engine_pref = Arc::clone(&self.engine_preference);
+        let audio_out = Arc::clone(&self.audio_output_mode);
+        let upscaling = Arc::clone(&self.upscaling_mode);
+        let hwnd_slot = Arc::clone(&self.target_hwnd);
         let hdr_pref = Arc::clone(&self.hdr_preference);
         let dec_mode = Arc::clone(&self.decode_mode);
         let sub_delay = Arc::clone(&self.subtitle_delay_ms);
@@ -392,6 +445,7 @@ impl WinHybridMediaController {
         let router = self.smart_router.clone();
         let pending_track = Arc::clone(&self.pending_audio_track);
         let pending_sub = Arc::clone(&self.pending_subtitle_track);
+        let mpv_slot = Arc::clone(&self.mpv_engine);
         let hud = Arc::clone(&self.shared_hud);
 
         self.worker = thread::Builder::new()
@@ -405,6 +459,10 @@ impl WinHybridMediaController {
                     paused,
                     offscreen,
                     subs_enabled,
+                    engine_pref,
+                    audio_out,
+                    upscaling,
+                    hwnd_slot,
                     hdr_pref,
                     dec_mode,
                     sub_delay,
@@ -412,6 +470,7 @@ impl WinHybridMediaController {
                     router,
                     pending_track,
                     pending_sub,
+                    mpv_slot,
                     hud,
                 );
             })
@@ -434,6 +493,10 @@ fn run_windows_hybrid_worker(
     paused: Arc<AtomicBool>,
     offscreen: Arc<AtomicBool>,
     subs_enabled: Arc<AtomicBool>,
+    engine_pref_arc: Arc<Mutex<String>>,
+    audio_out_arc: Arc<Mutex<String>>,
+    upscaling_arc: Arc<Mutex<String>>,
+    hwnd_arc: Arc<Mutex<Option<u64>>>,
     hdr_pref_arc: Arc<Mutex<String>>,
     dec_mode_arc: Arc<Mutex<String>>,
     sub_delay_arc: Arc<Mutex<i32>>,
@@ -441,12 +504,74 @@ fn run_windows_hybrid_worker(
     router: SmartRouter,
     pending_audio_track: Arc<Mutex<Option<usize>>>,
     pending_subtitle_track: Arc<Mutex<Option<Option<usize>>>>,
+    mpv_slot: Arc<Mutex<Option<MpvRuntimeEngine>>>,
     hud_arc: Arc<Mutex<WinPlaybackHud>>,
 ) {
     let policy = net_policy_arc
         .lock()
         .map(|p| p.clone())
         .unwrap_or_default();
+
+    let engine_pref = engine_pref_arc
+        .lock()
+        .map(|e| e.clone())
+        .unwrap_or_else(|_| "auto".to_string());
+    let decode_mode = dec_mode_arc
+        .lock()
+        .map(|m| m.clone())
+        .unwrap_or_else(|_| "auto".to_string());
+    let audio_out = audio_out_arc
+        .lock()
+        .map(|m| m.clone())
+        .unwrap_or_else(|_| "auto".to_string());
+    let upscaling = upscaling_arc
+        .lock()
+        .map(|m| m.clone())
+        .unwrap_or_else(|_| "off".to_string());
+    let target_hwnd = hwnd_arc.lock().ok().and_then(|v| *v);
+
+    // Optional IINA-style runtime libmpv backend when explicitly selected and installed
+    if engine_pref == "mpv" && MpvRuntimeEngine::is_library_available() {
+        let r = &routes[preferred_idx.min(routes.len().saturating_sub(1))];
+        let cfg = MpvConfig {
+            hwdec: decode_mode != "software",
+            passthrough_audio: audio_out == "passthrough",
+            upscaling_mode: upscaling,
+            window_id: target_hwnd,
+            user_agent: r.user_agent.clone(),
+            proxy_url: policy
+                .effective_proxy_for_url(&r.url, Some(&router))
+                .map(|p| p.to_url_string()),
+        };
+        if let Ok(mpv) = MpvRuntimeEngine::new(&cfg) {
+            if mpv.load_file(&r.url).is_ok() {
+                if let Ok(mut slot) = mpv_slot.lock() {
+                    *slot = Some(mpv);
+                }
+                if let Ok(mut h) = hud_arc.lock() {
+                    h.engine_label = "LIBMPV (IINA-STYLE)".to_string();
+                    h.video_summary = "libmpv universal decoder".to_string();
+                    h.audio_summary = audio_out.to_uppercase();
+                    h.decode_badge = if cfg.hwdec { "HW".to_string() } else { "SW".to_string() };
+                    h.network_badge = format!(
+                        "{} · R#{}",
+                        policy.ip_stack.as_code().to_uppercase(),
+                        preferred_idx + 1
+                    );
+                    h.status_banner = None;
+                }
+                while !stop.load(Ordering::Relaxed) {
+                    thread::sleep(std::time::Duration::from_millis(100));
+                }
+                if let Ok(mut slot) = mpv_slot.lock() {
+                    if let Some(m) = slot.take() {
+                        m.stop();
+                    }
+                }
+                return;
+            }
+        }
+    }
 
     let mut cur_idx = preferred_idx.min(routes.len().saturating_sub(1));
     let mut via_proxy = policy.proxy_mode == ProxyRoutingMode::All && policy.proxy.is_some();
@@ -493,6 +618,7 @@ fn run_windows_hybrid_worker(
             &paused,
             &offscreen,
             &subs_enabled,
+            &engine_pref_arc,
             &hdr_pref_arc,
             &dec_mode_arc,
             &sub_delay_arc,
@@ -531,6 +657,7 @@ fn run_windows_single_route(
     paused: &Arc<AtomicBool>,
     offscreen: &Arc<AtomicBool>,
     subs_enabled: &Arc<AtomicBool>,
+    engine_pref_arc: &Arc<Mutex<String>>,
     hdr_pref_arc: &Arc<Mutex<String>>,
     dec_mode_arc: &Arc<Mutex<String>>,
     sub_delay_arc: &Arc<Mutex<i32>>,
@@ -540,6 +667,10 @@ fn run_windows_single_route(
 ) -> bool {
     let start_instant = Instant::now();
     let (gpu_caps, d3d_dev, d3d_ctx, dxgi_mgr) = init_d3d11_and_probe_mfts();
+    let engine_pref = engine_pref_arc
+        .lock()
+        .map(|s| s.clone())
+        .unwrap_or_else(|_| "auto".to_string());
     let decode_mode = dec_mode_arc
         .lock()
         .map(|s| s.clone())
@@ -548,6 +679,56 @@ fn run_windows_single_route(
     let force_hw = decode_mode == "hardware";
 
     let route = probe_stream(url, None, &[]);
+    let is_local_path = url.starts_with("file://")
+        || url.as_bytes().get(1) == Some(&b':')
+        || url.starts_with("\\\\");
+    let direct_mf_reason = if engine_pref == "native" {
+        Some("native_engine".to_string())
+    } else if is_local_path {
+        Some("local_media".to_string())
+    } else if let EngineRoute::NativePlayerFallback(ref rsn) = route {
+        Some(rsn.as_code_str().to_string())
+    } else {
+        None
+    };
+
+    if let Some(reason) = direct_mf_reason {
+        let mut ok = false;
+        if let Ok(mut h) = hud_arc.lock() {
+            h.engine_label = format!("MF ENGINE ({})", reason.to_uppercase());
+            h.video_summary = if is_local_path {
+                "Local Media (Media Foundation)".to_string()
+            } else {
+                "Windows Media Foundation URL Engine".to_string()
+            };
+            h.decode_badge = if force_sw { "SW".to_string() } else { "HW".to_string() };
+            h.network_badge = net_badge.to_string();
+            h.active_route_index = route_idx;
+            h.status_banner = None;
+        }
+        unsafe {
+            let mf_url = url.strip_prefix("file:///").unwrap_or(url);
+            let url_w: Vec<u16> = mf_url.encode_utf16().chain(std::iter::once(0)).collect();
+            let mut reader: *mut c_void = ptr::null_mut();
+            let hr = MFCreateSourceReaderFromURL(url_w.as_ptr(), ptr::null_mut(), &mut reader);
+            if hr >= 0 && !reader.is_null() {
+                ok = true;
+                if let Ok(mut h) = hud_arc.lock() {
+                    h.startup_ms = Some(start_instant.elapsed().as_millis() as u64);
+                }
+                while !stop.load(Ordering::Relaxed) {
+                    thread::sleep(std::time::Duration::from_millis(100));
+                }
+                com_release(reader);
+            }
+            com_release(dxgi_mgr);
+            com_release(d3d_ctx);
+            com_release(d3d_dev);
+            let _ = MFShutdown();
+        }
+        return ok;
+    }
+
     if let Ok(mut h) = hud_arc.lock() {
         h.engine_label = if force_sw {
             "RUST + SW MF MFT".to_string()

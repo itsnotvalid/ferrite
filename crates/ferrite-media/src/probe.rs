@@ -96,14 +96,41 @@ pub fn probe_stream(url: &str, content_type: Option<&str>, initial_bytes: &[u8])
         return EngineRoute::RustPipeline(ContainerFormat::Flv);
     }
 
-    if ct_lower.contains("mp2t") || path_lower.ends_with(".ts") {
+    if ct_lower.contains("mp2t")
+        || path_lower.ends_with(".ts")
+        || path_lower.ends_with(".m2ts")
+        || path_lower.ends_with(".mts")
+    {
         return EngineRoute::RustPipeline(ContainerFormat::MpegTs {
-            packet_stride: 188,
+            packet_stride: if path_lower.ends_with(".m2ts") || path_lower.ends_with(".mts") {
+                192
+            } else {
+                188
+            },
             sync_offset: 0,
         });
     }
 
-    if ct_lower.contains("video/mp4") || path_lower.ends_with(".mp4") || path_lower.ends_with(".m4v")
+    if ct_lower.contains("video/mp4")
+        || path_lower.ends_with(".mp4")
+        || path_lower.ends_with(".m4v")
+        || path_lower.ends_with(".mov")
+        || path_lower.ends_with(".3gp")
+        || path_lower.ends_with(".mkv")
+        || path_lower.ends_with(".webm")
+        || path_lower.ends_with(".avi")
+        || path_lower.ends_with(".divx")
+        || path_lower.ends_with(".wmv")
+        || path_lower.ends_with(".asf")
+        || path_lower.ends_with(".mxf")
+        || path_lower.ends_with(".ogv")
+        || path_lower.ends_with(".ogm")
+        || path_lower.ends_with(".rmvb")
+        || path_lower.ends_with(".vob")
+        || path_lower.ends_with(".iso")
+        || path_lower.ends_with(".img")
+        || path_lower.ends_with(".wtv")
+        || path_lower.ends_with(".dvr-ms")
     {
         return EngineRoute::NativePlayerFallback(FallbackReason::DirectMp4Vod);
     }

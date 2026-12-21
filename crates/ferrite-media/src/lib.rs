@@ -3,8 +3,10 @@
 
 pub mod audio;
 pub mod bitreader;
+pub mod containers;
 pub mod flv;
 pub mod hls;
+pub mod mpv_backend;
 pub mod pipeline;
 pub mod probe;
 pub mod rtp_udp;
@@ -15,20 +17,30 @@ pub mod video;
 pub use audio::{
     AdtsAudioFramer, AudioCodec, AudioFormat, BroadcastAudioFramer, NormalizedAudioFrame,
 };
+pub use containers::{
+    classify_media_path_or_magic, extract_extension, inspect_ebml_mkv, inspect_isobmff_mp4,
+    is_audio_extension, is_iso_or_udf_magic, is_media_extension, is_subtitle_extension,
+    is_video_extension, parse_strm_pointer, resolve_disc_folder, ChapterMarker,
+    ContainerMetadata, ContainerTrack, MediaFileInspection, MediaStreamKind, StrmPointer,
+    AUDIO_EXTENSIONS, SUBTITLE_EXTENSIONS, VIDEO_EXTENSIONS,
+};
 pub use flv::FlvDemuxer;
 pub use hls::{
     parse_hls_manifest, parse_hls_subtitle_renditions, resolve_relative_url, select_best_variant,
     select_best_variant_with_hdr, HdrPreference, HlsLiveTracker, HlsManifest, HlsMediaPlaylist,
     HlsSegment, HlsSubtitleRendition, HlsVariant,
 };
+pub use mpv_backend::{MpvConfig, MpvRuntimeEngine};
 pub use pipeline::{LiveRateController, PipelineEvent, TsMediaSession};
 pub use probe::{detect_mpeg_ts_sync, probe_stream, ContainerFormat, EngineRoute, FallbackReason};
 pub use rtp_udp::{
     unpack_rtp_payload, IpFamilyPreference, RtpReorderBuffer, RtpReorderStats, UdpEndpoint,
 };
 pub use subtitles::{
-    parse_srt, parse_subtitles_auto, parse_webvtt, Cea608Decoder, SubtitleCue, SubtitleFormat,
-    SubtitleTrackInfo, TeletextSubtitleDecoder,
+    compute_opensubtitles_hash_reader, is_pgs_sup_magic, is_vobsub_idx_text, parse_microdvd,
+    parse_mpl2, parse_sami, parse_srt, parse_ssa_ass, parse_subtitles_auto, parse_tmp, parse_ttml,
+    parse_webvtt, Cea608Decoder, SubtitleCue, SubtitleFormat, SubtitleTrackInfo,
+    TeletextSubtitleDecoder,
 };
 pub use ts::{AudioTrackInfo, DemuxPacket, MpegTsDemuxer, PtsUnwrapper, TsDemuxStats};
 pub use video::{
@@ -774,5 +786,149 @@ mod tests {
             })
             .expect("expected switched Cantonese HE-AAC v2 audio frame");
         assert_eq!(af.codec, AudioCodec::HeAacV2);
+    }
+
+    #[test]
+    fn universal_containers_strm_ebml_mp4_and_extended_subtitles() {
+        // 1. .strm / .strmlnk pointer with Kodi pipe headers
+        let strm = "# Comment\nhttps://media.example.com/movie.mkv|User-Agent=Ferrite%2F0.3&Referer=https://nas.local/\n";
+        let ptr = parse_strm_pointer(strm).expect("strm parse");
+        assert_eq!(ptr.url, "https://media.example.com/movie.mkv");
+        assert_eq!(ptr.user_agent.as_deref(), Some("Ferrite/0.3"));
+        assert_eq!(ptr.referer.as_deref(), Some("https://nas.local/"));
+
+        // 2. Universal container extensions coverage
+        assert!(is_video_extension("mkv"));
+        assert!(is_video_extension("rmvb"));
+        assert!(is_video_extension("vvc"));
+        assert!(is_video_extension("wtv"));
+        assert!(is_video_extension("bdmv"));
+        assert!(is_audio_extension("tta"));
+        assert!(is_audio_extension("aiff"));
+        assert!(is_audio_extension("alac"));
+        assert!(is_subtitle_extension("ass"));
+        assert!(is_subtitle_extension("smi"));
+        assert!(is_subtitle_extension("sup"));
+        assert!(is_subtitle_extension("ttml"));
+
+        let insp = classify_media_path_or_magic("/nas/Film.2026.2160p.flac", &[]);
+        assert_eq!(insp.kind, MediaStreamKind::Audio);
+        assert!(insp.is_lossless_audio);
+
+        // 3. Minimal EBML Matroska with HEVC video, TrueHD audio & Opening/Credits chapters
+        fn ebml_elem(id: &[u8], payload: &[u8]) -> Vec<u8> {
+            let mut v = Vec::from(id);
+            let len = payload.len();
+            assert!(len < 127);
+            v.push(0x80 | (len as u8));
+            v.extend_from_slice(payload);
+            v
+        }
+        let doctype = ebml_elem(&[0x42, 0x82], b"matroska");
+        let header = ebml_elem(&[0x1A, 0x45, 0xDF, 0xA3], &doctype);
+
+        let title = ebml_elem(&[0x7B, 0xA9], b"Oceanic");
+        let info = ebml_elem(&[0x15, 0x49, 0xA9, 0x66], &title);
+
+        let mut v_track = ebml_elem(&[0x83], &[1]);
+        v_track.extend_from_slice(&ebml_elem(&[0x86], b"V_MPEGH/ISO/HEVC"));
+        let mut a_track = ebml_elem(&[0x83], &[2]);
+        a_track.extend_from_slice(&ebml_elem(&[0x86], b"A_TRUEHD"));
+        let mut tracks_body = ebml_elem(&[0xAE], &v_track);
+        tracks_body.extend_from_slice(&ebml_elem(&[0xAE], &a_track));
+        let tracks = ebml_elem(&[0x16, 0x54, 0xAE, 0x6B], &tracks_body);
+
+        let mut ch_intro = ebml_elem(&[0x91], &(10_000u64 * 1_000_000).to_be_bytes());
+        ch_intro.extend_from_slice(&ebml_elem(&[0x92], &(95_000u64 * 1_000_000).to_be_bytes()));
+        ch_intro.extend_from_slice(&ebml_elem(&[0x80], &ebml_elem(&[0x85], b"Opening Theme")));
+        let mut ch_cred = ebml_elem(&[0x91], &(1_300_000u64 * 1_000_000).to_be_bytes());
+        ch_cred.extend_from_slice(&ebml_elem(&[0x80], &ebml_elem(&[0x85], b"End Credits")));
+        let mut ed_body = ebml_elem(&[0xB6], &ch_intro);
+        ed_body.extend_from_slice(&ebml_elem(&[0xB6], &ch_cred));
+        let chapters = ebml_elem(&[0x10, 0x43, 0xA7, 0x70], &ebml_elem(&[0x45, 0xB9], &ed_body));
+
+        let mut seg_body = Vec::new();
+        seg_body.extend_from_slice(&info);
+        seg_body.extend_from_slice(&tracks);
+        seg_body.extend_from_slice(&chapters);
+        let mut mkv = header;
+        mkv.extend_from_slice(&[0x18, 0x53, 0x80, 0x67, 0x01, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF]);
+        mkv.extend_from_slice(&seg_body);
+
+        let meta = inspect_ebml_mkv(&mkv).expect("ebml mkv parse");
+        assert_eq!(meta.container, "MKV");
+        assert_eq!(meta.title.as_deref(), Some("Oceanic"));
+        assert_eq!(meta.video_codec.as_deref(), Some("HEVC"));
+        assert_eq!(meta.audio_codec.as_deref(), Some("Dolby TrueHD"));
+        assert_eq!(meta.detect_intro_window(), Some((10_000, 95_000)));
+        assert_eq!(meta.detect_credits_window(), Some((1_300_000, 1_420_000)));
+
+        // 4. Minimal ISO-BMFF MP4 with Dolby Vision (`dvh1`) & `mvhd` duration
+        fn bmff_box(fourcc: &[u8; 4], body: &[u8]) -> Vec<u8> {
+            let mut v = ((8 + body.len()) as u32).to_be_bytes().to_vec();
+            v.extend_from_slice(fourcc);
+            v.extend_from_slice(body);
+            v
+        }
+        let ftyp = bmff_box(b"ftyp", b"isom\x00\x00\x02\x00isomdvh1");
+        let mut mvhd_body = vec![0u8; 20];
+        mvhd_body[12..16].copy_from_slice(&1000u32.to_be_bytes()); // timescale
+        mvhd_body[16..20].copy_from_slice(&125_000u32.to_be_bytes()); // duration = 125s
+        let dvh1_entry = bmff_box(b"dvh1", &[0u8; 8]);
+        let mut stsd_body = vec![0u8; 8];
+        stsd_body[4..8].copy_from_slice(&1u32.to_be_bytes());
+        stsd_body.extend_from_slice(&dvh1_entry);
+        let mut moov_body = bmff_box(b"mvhd", &mvhd_body);
+        moov_body.extend_from_slice(&bmff_box(b"trak", &bmff_box(b"stsd", &stsd_body)));
+        let mut mp4 = ftyp;
+        mp4.extend_from_slice(&bmff_box(b"moov", &moov_body));
+
+        let mp4_meta = inspect_isobmff_mp4(&mp4).expect("mp4 parse");
+        assert_eq!(mp4_meta.duration_ms, Some(125_000));
+        assert_eq!(mp4_meta.hdr_tag.as_deref(), Some("Dolby Vision"));
+
+        // 5. Extended subtitle formats (ASS/SSA, MicroDVD, MPL2, SAMI, TMP, TTML)
+        let ass = "[Script Info]\nTitle: Test\n[Events]\nFormat: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\nDialogue: 0,0:00:01.50,0:00:04.25,Default,,0,0,0,,{\\i1}Hello\\NWorld\n";
+        let ass_cues = parse_subtitles_auto(ass, 0);
+        assert_eq!(ass_cues.len(), 1);
+        assert_eq!(ass_cues[0].format, SubtitleFormat::SsaAss);
+        assert_eq!(ass_cues[0].text, "Hello\nWorld");
+        assert_eq!(ass_cues[0].start_pts_90k, 1_500 * 90);
+
+        let mdvd = "{1}{1}25.0\n{25}{75}Frame One|Line Two\n";
+        let mdvd_cues = parse_subtitles_auto(mdvd, 0);
+        assert_eq!(mdvd_cues.len(), 1);
+        assert_eq!(mdvd_cues[0].format, SubtitleFormat::MicroDvd);
+        assert_eq!(mdvd_cues[0].start_pts_90k, 1_000 * 90);
+        assert_eq!(mdvd_cues[0].end_pts_90k, 3_000 * 90);
+
+        let mpl2 = "[10][35]/Italicized|MPL2 line\n";
+        let mpl_cues = parse_subtitles_auto(mpl2, 0);
+        assert_eq!(mpl_cues.len(), 1);
+        assert_eq!(mpl_cues[0].format, SubtitleFormat::Mpl2);
+        assert_eq!(mpl_cues[0].text, "Italicized\nMPL2 line");
+
+        let smi = "<SAMI><BODY><SYNC Start=2000><P>First<br>Line<SYNC Start=5000><P>&nbsp;</BODY></SAMI>";
+        let smi_cues = parse_subtitles_auto(smi, 0);
+        assert_eq!(smi_cues.len(), 1);
+        assert_eq!(smi_cues[0].format, SubtitleFormat::Sami);
+        assert_eq!(smi_cues[0].start_pts_90k, 2_000 * 90);
+
+        let tmp = "00:00:05:Hello TMP|Second line\n00:00:08:Bye\n";
+        let tmp_cues = parse_subtitles_auto(tmp, 0);
+        assert_eq!(tmp_cues.len(), 2);
+        assert_eq!(tmp_cues[0].format, SubtitleFormat::Tmp);
+
+        let ttml = "<tt><body><div><p begin=\"00:00:01.000\" end=\"00:00:03.000\">TTML Cue</p></div></body></tt>";
+        let ttml_cues = parse_subtitles_auto(ttml, 0);
+        assert_eq!(ttml_cues.len(), 1);
+        assert_eq!(ttml_cues[0].format, SubtitleFormat::Ttml);
+        assert_eq!(ttml_cues[0].text, "TTML Cue");
+
+        // 6. OpenSubtitles 64-bit hash calculation
+        let sample = vec![0x01u8; 131_072];
+        let mut cursor = std::io::Cursor::new(&sample);
+        let hash = compute_opensubtitles_hash_reader(&mut cursor, sample.len() as u64).unwrap();
+        assert_eq!(hash.len(), 16);
     }
 }

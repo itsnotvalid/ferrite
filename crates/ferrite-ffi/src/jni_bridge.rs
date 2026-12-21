@@ -159,8 +159,8 @@ unsafe fn jni_direct_buffer_mut<'a>(env: JNIEnv, buf: JObject) -> Option<&'a mut
     Some(slice::from_raw_parts_mut(ptr, cap as usize))
 }
 
-struct JniStoreBox {
-    store: Arc<Mutex<CatalogStore>>,
+pub(crate) struct JniStoreBox {
+    pub(crate) store: Arc<Mutex<CatalogStore>>,
     router: SmartRouter,
     cast: CastManager,
 }

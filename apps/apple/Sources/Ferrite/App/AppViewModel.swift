@@ -21,6 +21,7 @@ public final class AppViewModel {
     public let catalog: RustCatalogBridge?
     public let primaryPlayer = HybridPlayerCoordinator()
     public let snapshots = ChannelSnapshotService()
+    public let universal = UniversalMediaState()
 
     // Embedded Model Context Protocol (MCP) Server state
     public var isMcpEnabled: Bool = false
@@ -92,6 +93,7 @@ public final class AppViewModel {
 
         loadPersistedSettings()
         reloadAll()
+        universal.loadFromCatalog(self.catalog)
         startLiveGuideClock()
     }
 
@@ -694,6 +696,8 @@ public final class AppViewModel {
             return .forceRust
         case "native_fallback", "avplayer", "force_avplayer", "force avplayer":
             return .forceAVPlayer
+        case "mpv", "libmpv":
+            return .mpv
         default:
             return .autoHybrid
         }
@@ -707,6 +711,8 @@ public final class AppViewModel {
             return "rust"
         case .forceAVPlayer:
             return "native_fallback"
+        case .mpv:
+            return "mpv"
         }
     }
 

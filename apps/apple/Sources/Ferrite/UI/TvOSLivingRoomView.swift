@@ -78,7 +78,30 @@ public struct TvOSLivingRoomView: View {
                     .padding(40)
                 }
             }
+
+            // Top-left Quick Universal Tab Pills on Apple TV
+            VStack {
+                HStack(spacing: 14) {
+                    ForEach(WorkspaceTab.allCases) { tab in
+                        if tab != .liveTV {
+                            Button {
+                                viewModel.universal.activeTab = tab
+                            } label: {
+                                Label(tab.rawValue, systemImage: tab.systemImage)
+                                    .font(.caption.weight(.semibold))
+                            }
+                            .buttonStyle(.bordered)
+                        }
+                    }
+                    Spacer()
+                }
+                .padding(.horizontal, 44)
+                .padding(.top, 24)
+                Spacer()
+            }
         }
+        .preferredColorScheme(viewModel.universal.themeMode.colorScheme)
+        .tint(viewModel.universal.accentPalette.color)
         .onChange(of: scenePhase) { _, newPhase in
             viewModel.handleSceneActivityChange(isActive: newPhase == .active)
         }
@@ -86,8 +109,23 @@ public struct TvOSLivingRoomView: View {
             viewModel.player.togglePlayPause()
         }
         .onExitCommand {
-            if viewModel.player.currentChannel != nil {
+            if viewModel.universal.activeTab != .liveTV {
+                viewModel.universal.activeTab = .liveTV
+            } else if viewModel.player.currentChannel != nil {
                 isGuideOverlayVisible.toggle()
+            }
+        }
+        .sheet(isPresented: Binding(
+            get: { viewModel.universal.activeTab != .liveTV },
+            set: { if !$0 { viewModel.universal.activeTab = .liveTV } }
+        )) {
+            switch viewModel.universal.activeTab {
+            case .library: MediaLibraryView(viewModel: viewModel)
+            case .tvGuide: TVGuideGridView(viewModel: viewModel)
+            case .shares: FilesAndSharesView(viewModel: viewModel)
+            case .plugins: PluginsManagerView(viewModel: viewModel)
+            case .settings: SettingsTabView(viewModel: viewModel)
+            case .liveTV: EmptyView()
             }
         }
         .sheet(isPresented: $viewModel.isShowingImportSheet) {

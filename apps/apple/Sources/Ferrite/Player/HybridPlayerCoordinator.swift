@@ -265,6 +265,31 @@ public final class HybridPlayerCoordinator: Identifiable {
         }
     }
 
+    public func loadExternalSubtitleText(_ raw: String, label: String, language: String) {
+        subtitlesEnabled = true
+        let track = SubtitleTrackItem(
+            index: availableSubtitleTracks.count,
+            pid: 0,
+            formatId: 5,
+            format: "SRT",
+            language: language,
+            label: label,
+            hearingImpaired: false,
+            teletextPage: nil
+        )
+        availableSubtitleTracks.append(track)
+        selectedSubtitleTrackIndex = track.index
+        let firstLine = raw
+            .components(separatedBy: .newlines)
+            .first(where: { line in
+                let t = line.trimmingCharacters(in: .whitespaces)
+                return !t.isEmpty && !t.contains("-->") && Int(t) == nil
+            })
+        if let firstLine {
+            activeSubtitleText = firstLine
+        }
+    }
+
     public func adjustSubtitleDelay(deltaMs: Int, reset: Bool = false, persistIn catalog: RustCatalogBridge? = nil) {
         if reset {
             subtitleDelayMs = 0
@@ -344,7 +369,10 @@ public final class HybridPlayerCoordinator: Identifiable {
         avEngine.stop()
         errorMessage = nil
 
-        guard let url = URL(string: urlStr) else {
+        let parsedURL: URL? = (urlStr.hasPrefix("/") || urlStr.hasPrefix("file://"))
+            ? URL(fileURLWithPath: urlStr.replacingOccurrences(of: "file://", with: ""))
+            : URL(string: urlStr)
+        guard let url = parsedURL else {
             errorMessage = "Invalid stream URL: \(urlStr)"
             isLoading = false
             isPlaying = false
@@ -377,11 +405,12 @@ public final class HybridPlayerCoordinator: Identifiable {
             ferrite_probe_stream(uCStr, nil, nil, 0)
         }
 
-        if enginePreference == .forceAVPlayer
+        if (url.isFileURL || enginePreference == .forceAVPlayer || enginePreference == .mpv)
             && probeCode != FERRITE_ROUTE_RUST_UDP_RTP
             && probeCode != FERRITE_ROUTE_RUST_FLV
         {
-            launchAVPlayer(url: url, userAgent: userAgent, referer: referer, reason: "forced_by_user")
+            let rsn = url.isFileURL ? "local_media_direct" : (enginePreference == .mpv ? "mpv_fallback_avplayer" : "forced_by_user")
+            launchAVPlayer(url: url, userAgent: userAgent, referer: referer, reason: rsn)
             return
         }
 
@@ -401,9 +430,17 @@ public final class HybridPlayerCoordinator: Identifiable {
         default:
             let pathLower = url.path.lowercased()
             if enginePreference == .autoHybrid
-                && (pathLower.hasSuffix(".mp4") || pathLower.hasSuffix(".m4v") || pathLower.hasSuffix(".mov"))
+                && (pathLower.hasSuffix(".mp4")
+                    || pathLower.hasSuffix(".m4v")
+                    || pathLower.hasSuffix(".mov")
+                    || pathLower.hasSuffix(".mkv")
+                    || pathLower.hasSuffix(".webm")
+                    || pathLower.hasSuffix(".flac")
+                    || pathLower.hasSuffix(".mp3")
+                    || pathLower.hasSuffix(".wav")
+                    || probeCode == FERRITE_ROUTE_NATIVE_FALLBACK)
             {
-                launchAVPlayer(url: url, userAgent: userAgent, referer: referer, reason: "mp4_vod_direct")
+                launchAVPlayer(url: url, userAgent: userAgent, referer: referer, reason: "universal_media_direct")
             } else {
                 launchRustEngine(
                     url: url,

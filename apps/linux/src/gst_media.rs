@@ -23,8 +23,9 @@ use ferrite_core::{NetworkPolicy, ProxyRoutingMode, SmartRouter, StreamRoute};
 use ferrite_media::{
     parse_hls_manifest, parse_hls_subtitle_renditions, probe_stream, resolve_relative_url,
     select_best_variant_with_hdr, AudioCodec, AudioTrackInfo, ContainerFormat, EngineRoute,
-    HdrPreference, HlsLiveTracker, HlsManifest, IpFamilyPreference, PipelineEvent, SubtitleCue,
-    SubtitleFormat, SubtitleTrackInfo, TsMediaSession, UdpEndpoint, VideoCodec,
+    HdrPreference, HlsLiveTracker, HlsManifest, IpFamilyPreference, MpvConfig, MpvRuntimeEngine,
+    PipelineEvent, SubtitleCue, SubtitleFormat, SubtitleTrackInfo, TsMediaSession, UdpEndpoint,
+    VideoCodec,
 };
 
 use crate::curl_net::{http_get_bytes_with_policy, http_stream_chunks_with_policy};
@@ -302,6 +303,9 @@ pub struct LinuxHybridPlayer {
     subtitles_enabled: Arc<AtomicBool>,
     hdr_preference: Arc<Mutex<String>>,
     decode_mode: Arc<Mutex<String>>,
+    engine_preference: Arc<Mutex<String>>,
+    audio_output_mode: Arc<Mutex<String>>,
+    upscaling_mode: Arc<Mutex<String>>,
     subtitle_delay_ms: Arc<Mutex<i32>>,
     network_policy: Arc<Mutex<NetworkPolicy>>,
     smart_router: SmartRouter,
@@ -309,6 +313,7 @@ pub struct LinuxHybridPlayer {
     pending_subtitle_track: Arc<Mutex<Option<Option<usize>>>>,
     audio_tracks: Arc<Mutex<Vec<AudioTrackInfo>>>,
     subtitle_tracks: Arc<Mutex<Vec<SubtitleTrackInfo>>>,
+    mpv_engine: Arc<Mutex<Option<MpvRuntimeEngine>>>,
     pub hud: Arc<Mutex<LinuxHudMetrics>>,
     pub pending_paintable: Arc<Mutex<Option<usize>>>,
     worker: Option<JoinHandle<()>>,
@@ -323,6 +328,9 @@ impl LinuxHybridPlayer {
             subtitles_enabled: Arc::new(AtomicBool::new(true)),
             hdr_preference: Arc::new(Mutex::new("auto".to_string())),
             decode_mode: Arc::new(Mutex::new("auto".to_string())),
+            engine_preference: Arc::new(Mutex::new("auto".to_string())),
+            audio_output_mode: Arc::new(Mutex::new("auto".to_string())),
+            upscaling_mode: Arc::new(Mutex::new("off".to_string())),
             subtitle_delay_ms: Arc::new(Mutex::new(0)),
             network_policy: Arc::new(Mutex::new(NetworkPolicy::default())),
             smart_router: SmartRouter::new(),
@@ -330,6 +338,7 @@ impl LinuxHybridPlayer {
             pending_subtitle_track: Arc::new(Mutex::new(None)),
             audio_tracks: Arc::new(Mutex::new(Vec::new())),
             subtitle_tracks: Arc::new(Mutex::new(Vec::new())),
+            mpv_engine: Arc::new(Mutex::new(None)),
             hud: Arc::new(Mutex::new(LinuxHudMetrics {
                 engine_label: "IDLE".to_string(),
                 rate: 1.0,
@@ -338,6 +347,49 @@ impl LinuxHybridPlayer {
             pending_paintable: Arc::new(Mutex::new(None)),
             worker: None,
         }
+    }
+
+    pub fn mpv_available() -> bool {
+        MpvRuntimeEngine::is_library_available()
+    }
+
+    pub fn set_engine_preference(&self, engine: &str) {
+        if let Ok(mut e) = self.engine_preference.lock() {
+            *e = engine.to_ascii_lowercase();
+        }
+    }
+
+    pub fn engine_preference(&self) -> String {
+        self.engine_preference
+            .lock()
+            .map(|e| e.clone())
+            .unwrap_or_else(|_| "auto".to_string())
+    }
+
+    pub fn set_audio_output_mode(&self, mode: &str) {
+        if let Ok(mut m) = self.audio_output_mode.lock() {
+            *m = mode.to_ascii_lowercase();
+        }
+    }
+
+    pub fn audio_output_mode(&self) -> String {
+        self.audio_output_mode
+            .lock()
+            .map(|m| m.clone())
+            .unwrap_or_else(|_| "auto".to_string())
+    }
+
+    pub fn set_upscaling_mode(&self, mode: &str) {
+        if let Ok(mut m) = self.upscaling_mode.lock() {
+            *m = mode.to_ascii_lowercase();
+        }
+    }
+
+    pub fn upscaling_mode(&self) -> String {
+        self.upscaling_mode
+            .lock()
+            .map(|m| m.clone())
+            .unwrap_or_else(|_| "off".to_string())
     }
 
     pub fn set_hdr_preference(&self, code: &str) {
@@ -457,16 +509,27 @@ impl LinuxHybridPlayer {
 
     pub fn set_paused(&self, paused: bool) {
         self.paused_flag.store(paused, Ordering::Relaxed);
+        if let Ok(guard) = self.mpv_engine.lock() {
+            if let Some(mpv) = guard.as_ref() {
+                mpv.set_paused(paused);
+            }
+        }
     }
 
     pub fn toggle_pause(&self) -> bool {
-        let prev = self.paused_flag.load(Ordering::Relaxed);
-        self.paused_flag.store(!prev, Ordering::Relaxed);
-        !prev
+        let next = !self.paused_flag.load(Ordering::Relaxed);
+        self.set_paused(next);
+        next
     }
 
     pub fn stop(&mut self) {
         self.stop_flag.store(true, Ordering::Relaxed);
+        if let Ok(mut guard) = self.mpv_engine.lock() {
+            if let Some(mpv) = guard.take() {
+                mpv.stop();
+                drop(mpv);
+            }
+        }
         if let Some(w) = self.worker.take() {
             let _ = w.join();
         }
@@ -532,6 +595,9 @@ impl LinuxHybridPlayer {
         let subs_enabled = Arc::clone(&self.subtitles_enabled);
         let hdr_pref = Arc::clone(&self.hdr_preference);
         let dec_mode = Arc::clone(&self.decode_mode);
+        let engine_pref = Arc::clone(&self.engine_preference);
+        let audio_out = Arc::clone(&self.audio_output_mode);
+        let upscaling = Arc::clone(&self.upscaling_mode);
         let sub_delay = Arc::clone(&self.subtitle_delay_ms);
         let net_policy = Arc::clone(&self.network_policy);
         let router = self.smart_router.clone();
@@ -539,6 +605,7 @@ impl LinuxHybridPlayer {
         let pending_sub = Arc::clone(&self.pending_subtitle_track);
         let tracks_out = Arc::clone(&self.audio_tracks);
         let sub_tracks_out = Arc::clone(&self.subtitle_tracks);
+        let mpv_slot = Arc::clone(&self.mpv_engine);
         let hud = Arc::clone(&self.hud);
         let paintable_slot = Arc::clone(&self.pending_paintable);
 
@@ -555,6 +622,9 @@ impl LinuxHybridPlayer {
                     subs_enabled,
                     hdr_pref,
                     dec_mode,
+                    engine_pref,
+                    audio_out,
+                    upscaling,
                     sub_delay,
                     net_policy,
                     router,
@@ -562,6 +632,7 @@ impl LinuxHybridPlayer {
                     pending_sub,
                     tracks_out,
                     sub_tracks_out,
+                    mpv_slot,
                     hud,
                     paintable_slot,
                 );
@@ -740,6 +811,9 @@ fn run_gst_hybrid_worker(
     subs_enabled: Arc<AtomicBool>,
     hdr_pref_arc: Arc<Mutex<String>>,
     decode_mode_arc: Arc<Mutex<String>>,
+    engine_pref_arc: Arc<Mutex<String>>,
+    audio_out_arc: Arc<Mutex<String>>,
+    upscaling_arc: Arc<Mutex<String>>,
     sub_delay_arc: Arc<Mutex<i32>>,
     net_policy_arc: Arc<Mutex<NetworkPolicy>>,
     router: SmartRouter,
@@ -747,20 +821,81 @@ fn run_gst_hybrid_worker(
     pending_subtitle_track: Arc<Mutex<Option<Option<usize>>>>,
     audio_tracks_out: Arc<Mutex<Vec<AudioTrackInfo>>>,
     subtitle_tracks_out: Arc<Mutex<Vec<SubtitleTrackInfo>>>,
+    mpv_slot: Arc<Mutex<Option<MpvRuntimeEngine>>>,
     hud_arc: Arc<Mutex<LinuxHudMetrics>>,
     paintable_slot: Arc<Mutex<Option<usize>>>,
 ) {
+    let policy = net_policy_arc
+        .lock()
+        .map(|p| p.clone())
+        .unwrap_or_default();
+
+    let engine_pref = engine_pref_arc
+        .lock()
+        .map(|e| e.clone())
+        .unwrap_or_else(|_| "auto".to_string());
+    let decode_mode = decode_mode_arc
+        .lock()
+        .map(|m| m.clone())
+        .unwrap_or_else(|_| "auto".to_string());
+    let audio_out = audio_out_arc
+        .lock()
+        .map(|m| m.clone())
+        .unwrap_or_else(|_| "auto".to_string());
+    let upscaling = upscaling_arc
+        .lock()
+        .map(|m| m.clone())
+        .unwrap_or_else(|_| "off".to_string());
+
+    // Optional IINA-style runtime libmpv backend when explicitly selected and installed
+    if engine_pref == "mpv" && MpvRuntimeEngine::is_library_available() {
+        let active_route = &routes[preferred_idx.min(routes.len().saturating_sub(1))];
+        let cfg = MpvConfig {
+            hwdec: decode_mode != "software",
+            passthrough_audio: audio_out == "passthrough",
+            upscaling_mode: upscaling.clone(),
+            window_id: None,
+            user_agent: active_route.user_agent.clone(),
+            proxy_url: policy
+                .effective_proxy_for_url(&active_route.url, Some(&router))
+                .map(|p| p.to_url_string()),
+        };
+        if let Ok(mpv) = MpvRuntimeEngine::new(&cfg) {
+            if mpv.load_file(&active_route.url).is_ok() {
+                if let Ok(mut slot) = mpv_slot.lock() {
+                    *slot = Some(mpv);
+                }
+                if let Ok(mut h) = hud_arc.lock() {
+                    h.engine_label = "LIBMPV (IINA-STYLE)".to_string();
+                    h.video_summary = "libmpv universal decoder".to_string();
+                    h.audio_summary = audio_out.to_uppercase();
+                    h.decode_badge = if cfg.hwdec { "HW".to_string() } else { "SW".to_string() };
+                    h.network_badge = format!(
+                        "{} · R#{}",
+                        policy.ip_stack.as_code().to_uppercase(),
+                        preferred_idx + 1
+                    );
+                    h.status_banner = None;
+                }
+                while !stop.load(Ordering::Relaxed) {
+                    thread::sleep(Duration::from_millis(100));
+                }
+                if let Ok(mut slot) = mpv_slot.lock() {
+                    if let Some(m) = slot.take() {
+                        m.stop();
+                    }
+                }
+                return;
+            }
+        }
+    }
+
     let Ok(api) = GstApi::get() else {
         if let Ok(mut h) = hud_arc.lock() {
             h.status_banner = Some("GStreamer 1.0 runtime libraries not found".to_string());
         }
         return;
     };
-
-    let policy = net_policy_arc
-        .lock()
-        .map(|p| p.clone())
-        .unwrap_or_default();
 
     let mut cur_route_idx = preferred_idx.min(routes.len().saturating_sub(1));
     let mut via_proxy = policy.proxy_mode == ProxyRoutingMode::All && policy.proxy.is_some();
@@ -815,6 +950,7 @@ fn run_gst_hybrid_worker(
             &subs_enabled,
             &hdr_pref_arc,
             &decode_mode_arc,
+            &engine_pref_arc,
             &sub_delay_arc,
             &pending_audio_track,
             &pending_subtitle_track,
@@ -859,6 +995,7 @@ fn run_single_route_attempt(
     subs_enabled: &Arc<AtomicBool>,
     hdr_pref_arc: &Arc<Mutex<String>>,
     decode_mode_arc: &Arc<Mutex<String>>,
+    engine_pref_arc: &Arc<Mutex<String>>,
     sub_delay_arc: &Arc<Mutex<i32>>,
     pending_audio_track: &Arc<Mutex<Option<usize>>>,
     pending_subtitle_track: &Arc<Mutex<Option<Option<usize>>>>,
@@ -868,6 +1005,66 @@ fn run_single_route_attempt(
     paintable_slot: &Arc<Mutex<Option<usize>>>,
 ) -> bool {
     let start_time = Instant::now();
+    let engine_pref_str = engine_pref_arc
+        .lock()
+        .map(|s| s.clone())
+        .unwrap_or_else(|_| "auto".to_string());
+    let is_local_file = url.starts_with("file://") || url.starts_with('/');
+    let playbin_uri = if url.starts_with('/') {
+        format!("file://{}", url)
+    } else {
+        url.to_string()
+    };
+    if engine_pref_str == "native" || is_local_file {
+        unsafe {
+            let bin_name = if api.has_factory("playbin3") {
+                "playbin3"
+            } else {
+                "playbin"
+            };
+            let launch = CString::new(bin_name).unwrap();
+            let mut err: *mut c_void = ptr::null_mut();
+            let pb = (api.gst_parse_launch)(launch.as_ptr(), &mut err);
+            if !pb.is_null() {
+                let uri_prop = CString::new("uri").unwrap();
+                if let Ok(url_c) = CString::new(playbin_uri.as_str()) {
+                    (api.g_object_set_str)(
+                        pb as *mut c_void,
+                        uri_prop.as_ptr(),
+                        url_c.as_ptr(),
+                        ptr::null(),
+                    );
+                }
+                (api.gst_element_set_state)(pb, GST_STATE_PLAYING);
+                if let Ok(mut h) = hud_arc.lock() {
+                    h.engine_label = format!("GSTREAMER {}", bin_name.to_uppercase());
+                    h.video_summary = if is_local_file {
+                        "Local Media Playback".to_string()
+                    } else {
+                        "Native GStreamer Engine".to_string()
+                    };
+                    h.network_badge = net_badge.to_string();
+                    h.startup_ms = Some(start_time.elapsed().as_millis() as u64);
+                }
+                let mut was_paused = false;
+                while !stop.load(Ordering::Relaxed) {
+                    let now_p = paused.load(Ordering::Relaxed);
+                    if now_p != was_paused {
+                        was_paused = now_p;
+                        (api.gst_element_set_state)(
+                            pb,
+                            if now_p { GST_STATE_PAUSED } else { GST_STATE_PLAYING },
+                        );
+                    }
+                    thread::sleep(Duration::from_millis(100));
+                }
+                (api.gst_element_set_state)(pb, GST_STATE_NULL);
+                (api.gst_object_unref)(pb as *mut c_void);
+                return true;
+            }
+        }
+    }
+
     let route = probe_stream(url, None, &[]);
     let mut session = TsMediaSession::new(url, 550.0);
     if !subs_enabled.load(Ordering::Relaxed) {

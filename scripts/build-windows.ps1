@@ -16,7 +16,7 @@
 param(
     [string]$Target = "x86_64-pc-windows-msvc",
     [switch]$AllArch,
-    [string]$Version = "0.2.0"
+    [string]$Version = "0.3.0"
 )
 
 $ErrorActionPreference = "Stop"

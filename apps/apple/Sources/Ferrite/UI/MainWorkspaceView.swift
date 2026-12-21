@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: LicenseRef-MITNC-1.0
 // Copyright (c) 2026 James Ng
 
+import CoreMedia
 import SwiftUI
 
 public struct MainWorkspaceView: View {
@@ -32,13 +33,80 @@ public struct MainWorkspaceView: View {
     }
 
     public var body: some View {
-        Group {
+        VStack(spacing: 0) {
+            if !isCompactPhoneLayout {
+                HStack(spacing: 6) {
+                    ForEach(WorkspaceTab.allCases) { tab in
+                        Button {
+                            viewModel.universal.activeTab = tab
+                        } label: {
+                            Label(tab.rawValue, systemImage: tab.systemImage)
+                                .font(.subheadline.weight(viewModel.universal.activeTab == tab ? .semibold : .regular))
+                                .padding(.horizontal, 12)
+                                .padding(.vertical, 6)
+                                .background(
+                                    viewModel.universal.activeTab == tab
+                                        ? viewModel.universal.accentPalette.color.opacity(0.22)
+                                        : Color.clear,
+                                    in: RoundedRectangle(cornerRadius: 8)
+                                )
+                        }
+                        .buttonStyle(.plain)
+                    }
+                    Spacer()
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 6)
+                .background(.bar)
+                Divider()
+            }
+
+            Group {
+                switch viewModel.universal.activeTab {
+                case .library:
+                    MediaLibraryView(viewModel: viewModel)
+                case .tvGuide:
+                    TVGuideGridView(viewModel: viewModel)
+                case .shares:
+                    FilesAndSharesView(viewModel: viewModel)
+                case .plugins:
+                    PluginsManagerView(viewModel: viewModel)
+                case .settings:
+                    SettingsTabView(viewModel: viewModel)
+                case .liveTV:
+                    if isCompactPhoneLayout {
+                        compactPhoneWorkspace
+                    } else {
+                        splitDesktopAndTabletWorkspace
+                    }
+                }
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+
             if isCompactPhoneLayout {
-                compactPhoneWorkspace
-            } else {
-                splitDesktopAndTabletWorkspace
+                Divider()
+                HStack(spacing: 0) {
+                    ForEach(WorkspaceTab.allCases) { tab in
+                        Button {
+                            viewModel.universal.activeTab = tab
+                        } label: {
+                            VStack(spacing: 2) {
+                                Image(systemName: tab.systemImage).font(.callout)
+                                Text(tab.rawValue).font(.system(size: 9)).lineLimit(1)
+                            }
+                            .frame(maxWidth: .infinity)
+                            .padding(.vertical, 6)
+                            .foregroundStyle(viewModel.universal.activeTab == tab ? viewModel.universal.accentPalette.color : .secondary)
+                        }
+                        .buttonStyle(.plain)
+                    }
+                }
+                .background(.bar)
             }
         }
+        .preferredColorScheme(viewModel.universal.themeMode.colorScheme)
+        .tint(viewModel.universal.accentPalette.color)
+        .background(viewModel.universal.themeMode == .amoledBlack ? Color.black : Color.clear)
         .onChange(of: scenePhase) { _, newPhase in
             viewModel.handleSceneActivityChange(isActive: newPhase == .active)
         }
@@ -641,6 +709,32 @@ public struct MainWorkspaceView: View {
                         bgOpacity: viewModel.player.subtitleBgOpacity
                     )
                     .padding(.bottom, 76)
+                }
+            }
+
+            if let seg = viewModel.universal.activeSkipSegments,
+               let endMs = seg.introEndMs,
+               viewModel.universal.skipIntroMode != .off,
+               !viewModel.isMultiViewEnabled
+            {
+                VStack {
+                    Spacer()
+                    HStack {
+                        Spacer()
+                        Button {
+                            let target = CMTime(value: endMs, timescale: 1000)
+                            viewModel.primaryPlayer.avEngine.player.seek(to: target)
+                            viewModel.universal.activeSkipSegments = nil
+                        } label: {
+                            Label("Skip Intro", systemImage: "forward.end.fill")
+                                .font(.subheadline.bold())
+                                .padding(.horizontal, 14)
+                                .padding(.vertical, 8)
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .padding(.trailing, 20)
+                        .padding(.bottom, 82)
+                    }
                 }
             }
 

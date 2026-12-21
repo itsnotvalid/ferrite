@@ -3,26 +3,50 @@
 
 pub mod cast;
 pub mod catchup;
+pub mod enrichment;
 pub mod epg;
 pub mod gzip;
+pub mod http_client;
 pub mod json;
+pub mod library;
 pub mod mcp;
+pub mod media_servers;
 pub mod network;
 pub mod playlist;
+pub mod plugins;
+pub mod send_to_tv;
+pub mod sha256;
 pub mod sqlite;
 pub mod store;
+pub mod vfs;
 pub mod xtream;
 
 pub use cast::{CastDevice, CastManager, CastProtocol, CastSessionState};
 pub use catchup::{build_catchup_url, expand_catchup_template, UtcDateTime};
+pub use enrichment::{
+    download_opensubtitles_content, enrich_media_item, parse_media_filename,
+    resolve_skip_segments, search_opensubtitles, trakt_scrobble, ParsedMediaFilename,
+    SkipSegmentsRecord, SubtitleDownloadCandidate,
+};
 pub use epg::{
     canonicalize_channel_keys, decode_xml_entities, parse_xmltv_streaming, parse_xmltv_timestamp,
     EpgChannelDef, EpgProgramme,
 };
 pub use gzip::{is_gzip_bytes, stream_maybe_gzip};
+pub use http_client::{
+    execute_http_request, set_custom_http_transport, url_encode_component, HttpRequestSpec,
+    HttpResponseData,
+};
+pub use library::{
+    is_rating_allowed, rating_rank, BackupRestoreSummary, CollectionRecord, MediaItemRecord,
+    MediaShareRecord, TvGuideChannelRow,
+};
 pub use mcp::{
     run_stdio_proxy, McpCatalogBackend, McpPlayerSnapshot, McpServer, MCP_DEFAULT_PORT,
     MCP_PROTOCOL_VERSION,
+};
+pub use media_servers::{
+    scan_jellyfin_or_emby, scan_plex, sync_progress_to_media_server, MediaItemUpsertInput,
 };
 pub use network::{
     base64_encode, connect_stream_with_policy, connect_tcp_with_stack,
@@ -31,10 +55,24 @@ pub use network::{
     RouteHealthEntry, SmartRouteSelection, SmartRouter,
 };
 pub use playlist::{parse_playlist, ParsedChannel, ParsedPlaylist, StreamRoute};
+pub use plugins::{
+    builtin_plugin_manifests, install_plugin_from_dir, parse_plugin_manifest,
+    trigger_plugin_action, PluginEffect, PluginMenuItem, PluginRecord,
+};
+pub use send_to_tv::{
+    discover_ferrite_peers, push_payload_to_tv, SendToTvCommand, SendToTvPeer, SendToTvServer,
+    SEND_TO_TV_DEFAULT_PORT, SEND_TO_TV_DISCOVERY_PORT,
+};
+pub use sha256::{hash_parental_pin, sha256_bytes, sha256_hex};
 pub use sqlite::{Result as CoreResult, SqliteError};
 pub use store::{
     AppSettings, CatalogStore, ChannelProgrammeRecord, ChannelRecord, EpgImportSummary,
     GroupSummary, NowPlayingItem, PlaylistSummary, ProgrammeSearchHit,
+};
+pub use vfs::{
+    build_item_from_path, is_supported_media_file, pull_cloud_sync, push_cloud_sync,
+    scan_dlna_content_directory, scan_local_directory, scan_share_into_store, scan_webdav,
+    ShareScanSummary, SUPPORTED_PROTOCOLS,
 };
 pub use xtream::{
     build_xtream_api_urls, normalize_xtream_base_url, parse_xtream_live_bundle, XtreamAccountInfo,
@@ -371,5 +409,92 @@ http://cdn1.example.com/live/f1_4k.ts
             out.truncate(total);
         }
         out
+    }
+
+    #[test]
+    fn universal_library_tv_guide_backup_parental_plugins_and_filename_parser() {
+        // 1. Scene filename parser
+        let m = parse_media_filename("Dune.Part.Two.2024.2160p.UHD.BluRay.DV.TrueHD.Atmos.mkv");
+        assert_eq!(m.clean_title, "Dune Part Two");
+        assert_eq!(m.media_kind, "movie");
+        assert_eq!(m.year, Some(2024));
+        assert_eq!(m.resolution_tag.as_deref(), Some("4K UHD"));
+        assert_eq!(m.hdr_tag.as_deref(), Some("Dolby Vision"));
+        assert_eq!(m.audio_tag.as_deref(), Some("Dolby Atmos"));
+
+        let ep = parse_media_filename("Severance.S02E03.1080p.WEB.HEVC.mkv");
+        assert_eq!(ep.media_kind, "episode");
+        assert_eq!(ep.series_title.as_deref(), Some("Severance"));
+        assert_eq!(ep.season_num, Some(2));
+        assert_eq!(ep.episode_num, Some(3));
+        assert_eq!(ep.video_codec.as_deref(), Some("HEVC"));
+
+        // 2. Store, shares, items, collections, parental PIN, plugins, backup/restore
+        let mut store = CatalogStore::open_in_memory().unwrap();
+        let share = store
+            .upsert_media_share(None, "NAS", "webdav", "http://nas.local/dav", Some("user"), None, Some("/Movies"), false)
+            .unwrap();
+        assert_eq!(share.protocol, "webdav");
+
+        let item = store.import_local_media_path("/nas/Interstellar.2014.2160p.HDR10.FLAC.mkv", None).unwrap();
+        assert_eq!(item.clean_title, "Interstellar");
+        store.update_media_playback_progress(item.id, 120_000, 9_000_000, None).unwrap();
+        let cw = store.list_media_items(None, None, true, false, 20).unwrap();
+        assert_eq!(cw.len(), 1);
+        assert_eq!(cw[0].position_ms, 120_000);
+
+        let col = store.upsert_collection(None, "Sci-Fi 4K", "playlist", Some("Favorites"), true, "all").unwrap();
+        assert!(col.shuffle_enabled);
+        assert_eq!(col.loop_mode, "all");
+        store.add_collection_item(col.id, "media", item.id).unwrap();
+        let col_items = store.list_collection_items_json(col.id).unwrap();
+        assert!(col_items.contains("Interstellar"));
+
+        // Parental PIN & rating check
+        assert!(!store.has_parental_pin());
+        store.set_parental_pin("4321").unwrap();
+        assert!(store.has_parental_pin());
+        assert!(store.verify_parental_pin("4321").unwrap());
+        assert!(!store.verify_parental_pin("0000").unwrap());
+        assert!(is_rating_allowed(Some("PG"), "PG-13"));
+        assert!(!is_rating_allowed(Some("R"), "PG-13"));
+
+        // Built-in IINA-style plugins
+        let plugins = store.list_plugins().unwrap();
+        assert!(plugins.len() >= 4);
+        assert!(plugins.iter().any(|p| p.identifier == "io.ferrite.plugin.opensubtitles"));
+        store.set_plugin_enabled("io.ferrite.plugin.trakt", false).unwrap();
+
+        // Backup & restore roundtrip
+        let updated_settings = store
+            .update_settings_json(r#"{"themeMode":"amoled_black","upscalingMode":"ai_cas","audioOutputMode":"passthrough","enginePreference":"mpv"}"#)
+            .unwrap();
+        assert_eq!(updated_settings.theme_mode, "amoled_black");
+        assert_eq!(updated_settings.upscaling_mode, "ai_cas");
+        assert_eq!(updated_settings.audio_output_mode, "passthrough");
+        assert_eq!(updated_settings.engine_preference, "mpv");
+        let backup = store.export_backup_json().unwrap();
+        assert!(backup.contains("\"formatVersion\":3"));
+
+        let mut store2 = CatalogStore::open_in_memory().unwrap();
+        let sum = store2.import_backup_json(&backup, true).unwrap();
+        assert!(sum.settings_restored);
+        assert_eq!(sum.media_items_restored, 1);
+        assert_eq!(sum.shares_restored, 1);
+        assert_eq!(sum.collections_restored, 1);
+        assert_eq!(store2.get_settings().unwrap().theme_mode, "amoled_black");
+
+        // 2D TV Guide grid
+        store.import_playlist_text(None, "TV", None, SAMPLE_M3U).unwrap();
+        let grid = store.list_tv_guide_grid(None, None, 0, 100_000, 50_000, 10).unwrap();
+        assert_eq!(grid.len(), 2);
+
+        // Ensure Send-to-TV portal starts & stops cleanly
+        let inbox = std::env::temp_dir().join("ferrite_test_inbox_v03");
+        let shared = std::sync::Arc::new(std::sync::Mutex::new(store2));
+        let mut stv = SendToTvServer::start(shared, 0, inbox.clone(), "UnitTestTV".to_string()).unwrap();
+        assert!(stv.port() > 0);
+        stv.stop();
+        let _ = std::fs::remove_dir_all(inbox);
     }
 }

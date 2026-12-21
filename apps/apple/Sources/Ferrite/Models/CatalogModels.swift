@@ -147,8 +147,27 @@ public enum EnginePreference: String, CaseIterable, Identifiable, Sendable {
     case autoHybrid = "Auto (Hybrid)"
     case forceRust = "Force Rust Core"
     case forceAVPlayer = "Force AVPlayer"
+    case mpv = "libmpv (IINA-style)"
 
     public var id: String { rawValue }
+
+    public var code: String {
+        switch self {
+        case .autoHybrid: return "auto"
+        case .forceRust: return "rust"
+        case .forceAVPlayer: return "native_fallback"
+        case .mpv: return "mpv"
+        }
+    }
+
+    public static func fromCode(_ raw: String) -> EnginePreference {
+        switch raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+        case "rust", "force_rust": return .forceRust
+        case "native_fallback", "avplayer", "exoplayer": return .forceAVPlayer
+        case "mpv", "libmpv": return .mpv
+        default: return .autoHybrid
+        }
+    }
 }
 
 public enum HdrModePreference: String, CaseIterable, Identifiable, Sendable {

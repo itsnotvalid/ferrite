@@ -516,6 +516,10 @@ public final class RustCatalogBridge: @unchecked Sendable {
         return text
     }
 
+    func withHandleInternal<T>(_ body: (OpaquePointer) throws -> T) throws -> T {
+        try withHandle(body)
+    }
+
     private func withHandle<T>(_ body: (OpaquePointer) throws -> T) throws -> T {
         lock.lock()
         defer { lock.unlock() }

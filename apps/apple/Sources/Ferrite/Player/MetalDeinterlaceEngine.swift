@@ -26,11 +26,15 @@ public final class MetalDeinterlaceEngine {
     private var previousPixelBuffer: CVPixelBuffer?
     private var lastHardwareEnabled: Bool = true
     private var applyDeinterlaceFilter: Bool = true
+    public var upscaleMode: UInt32 = 0       // 0 = Off, 1 = Lanczos-3 Sharp, 2 = AI / Spatial CAS
+    public var upscaleSharpness: Float = 0.65
     private let renderLock = NSLock()
 
     private struct ShaderParams {
         var fieldParity: UInt32
         var enableDeinterlace: UInt32
+        var upscaleMode: UInt32
+        var sharpness: Float
     }
 
     private static let shaderSource = """
@@ -40,6 +44,8 @@ public final class MetalDeinterlaceEngine {
     struct DeinterlaceParams {
         uint fieldParity;       // 0 = top-field primary, 1 = bottom-field primary
         uint enableDeinterlace; // 0 = progressive passthrough (software VT decode), 1 = motion-adaptive deinterlace
+        uint upscaleMode;       // 0 = Off, 1 = Lanczos-3 Sharp, 2 = AI / Spatial CAS
+        float sharpness;        // 0.0 .. 1.0
     };
 
     kernel void deinterlace_nv12_motion_adaptive(
@@ -72,6 +78,25 @@ public final class MetalDeinterlaceEngine {
             float motion = abs(weaveSample - prevSample);
             float alpha = smoothstep(0.025f, 0.11f, motion);
             yVal = mix(weaveSample, spatialBob, alpha);
+        }
+
+        // Optional Edge-Directed Contrast-Adaptive Sharpening (CAS) / Lanczos-inspired luma boost
+        if (params.upscaleMode > 0u && params.sharpness > 0.01f) {
+            uint xL = (gid.x > 0u) ? (gid.x - 1u) : 0u;
+            uint xR = (gid.x + 1u < width) ? (gid.x + 1u) : (width - 1u);
+            uint yU = (gid.y > 0u) ? (gid.y - 1u) : 0u;
+            uint yD = (gid.y + 1u < height) ? (gid.y + 1u) : (height - 1u);
+            float n = yCurr.read(uint2(gid.x, yU)).r;
+            float s = yCurr.read(uint2(gid.x, yD)).r;
+            float l = yCurr.read(uint2(xL, gid.y)).r;
+            float r = yCurr.read(uint2(xR, gid.y)).r;
+            float localAvg = 0.25f * (n + s + l + r);
+            float minL = min(yVal, min(min(n, s), min(l, r)));
+            float maxL = max(yVal, max(max(n, s), max(l, r)));
+            float detail = yVal - localAvg;
+            float gain = (params.upscaleMode == 2u) ? (params.sharpness * 1.45f) : (params.sharpness * 0.85f);
+            float edgeWeight = (params.upscaleMode == 2u) ? clamp(1.0f - (maxL - minL) * 2.0f, 0.25f, 1.0f) : 1.0f;
+            yVal = clamp(yVal + detail * gain * edgeWeight, minL * 0.96f, min(1.0f, maxL * 1.04f));
         }
 
         uint2 uvCoord = uint2(gid.x >> 1u, gid.y >> 1u);
@@ -251,7 +276,9 @@ public final class MetalDeinterlaceEngine {
 
         var params = ShaderParams(
             fieldParity: fieldParity,
-            enableDeinterlace: applyDeinterlaceFilter ? 1 : 0
+            enableDeinterlace: applyDeinterlaceFilter ? 1 : 0,
+            upscaleMode: upscaleMode,
+            sharpness: upscaleSharpness
         )
         encoder.setComputePipelineState(pipeline)
         encoder.setTexture(yTexCurr, index: 0)

@@ -37,8 +37,8 @@ fn main() {
 1 24 "{manifest}"
 
 1 VERSIONINFO
-FILEVERSION 0,2,0,0
-PRODUCTVERSION 0,2,0,0
+FILEVERSION 0,3,0,0
+PRODUCTVERSION 0,3,0,0
 FILEOS 0x40004
 FILETYPE 0x1
 BEGIN
@@ -47,13 +47,13 @@ BEGIN
     BLOCK "040904B0"
     BEGIN
       VALUE "CompanyName", "James Ng\0"
-      VALUE "FileDescription", "Ferrite IPTV Player\0"
-      VALUE "FileVersion", "0.2.0\0"
+      VALUE "FileDescription", "Ferrite Universal Media & IPTV Player\0"
+      VALUE "FileVersion", "0.3.0\0"
       VALUE "InternalName", "Ferrite\0"
       VALUE "LegalCopyright", "Copyright (c) 2026 James Ng (MITNC-1.0)\0"
       VALUE "OriginalFilename", "Ferrite.exe\0"
       VALUE "ProductName", "Ferrite\0"
-      VALUE "ProductVersion", "0.2.0\0"
+      VALUE "ProductVersion", "0.3.0\0"
     END
   END
   BLOCK "VarFileInfo"
@@ -199,7 +199,7 @@ fn inside_rounded_rect(px: i32, py: i32, rx: i32, ry: i32, rw: i32, rh: i32, rad
 
 const WINDOWS_MANIFEST_XML: &str = r#"<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <assembly xmlns="urn:schemas-microsoft-com:asm.v1" manifestVersion="1.0" xmlns:asmv3="urn:schemas-microsoft-com:asm.v3">
-  <assemblyIdentity version="0.2.0.0" processorArchitecture="*" name="io.ngjames.ferrite" type="win32"/>
+  <assemblyIdentity version="0.3.0.0" processorArchitecture="*" name="io.ngjames.ferrite" type="win32"/>
   <description>Ferrite IPTV Player</description>
   <compatibility xmlns="urn:schemas-microsoft-com:compatibility.v1">
     <application>

@@ -15,6 +15,16 @@ pub enum SubtitleFormat {
     DvbSubtitles,
     WebVtt,
     SubRip,
+    SsaAss,
+    MicroDvd,
+    Mpl2,
+    Sami,
+    Tmp,
+    Ttml,
+    VobSub,
+    PgsSup,
+    DvdSub,
+    Xsub,
 }
 
 impl SubtitleFormat {
@@ -25,6 +35,16 @@ impl SubtitleFormat {
             Self::DvbSubtitles => 3,
             Self::WebVtt => 4,
             Self::SubRip => 5,
+            Self::SsaAss => 6,
+            Self::MicroDvd => 7,
+            Self::Mpl2 => 8,
+            Self::Sami => 9,
+            Self::Tmp => 10,
+            Self::Ttml => 11,
+            Self::VobSub => 12,
+            Self::PgsSup => 13,
+            Self::DvdSub => 14,
+            Self::Xsub => 15,
         }
     }
 
@@ -35,7 +55,21 @@ impl SubtitleFormat {
             Self::DvbSubtitles => "DVB Subtitles",
             Self::WebVtt => "WebVTT",
             Self::SubRip => "SubRip (SRT)",
+            Self::SsaAss => "SSA / ASS",
+            Self::MicroDvd => "MicroDVD",
+            Self::Mpl2 => "MPL2",
+            Self::Sami => "SAMI (SMI)",
+            Self::Tmp => "TMP",
+            Self::Ttml => "TTML / Timed Text",
+            Self::VobSub => "VobSub",
+            Self::PgsSup => "PGS (SUP)",
+            Self::DvdSub => "DVDSub",
+            Self::Xsub => "XSUB",
         }
+    }
+
+    pub fn is_bitmap(self) -> bool {
+        matches!(self, Self::DvbSubtitles | Self::VobSub | Self::PgsSup | Self::DvdSub | Self::Xsub)
     }
 }
 
@@ -64,14 +98,441 @@ pub struct SubtitleCue {
     pub format: SubtitleFormat,
 }
 
-/// Auto-detects WebVTT vs SubRip (`.srt`) text and returns normalized `90 kHz` [`SubtitleCue`]s.
+/// Auto-detects WebVTT, SRT, SSA/ASS, SAMI/SMI, TTML/DFXP, MicroDVD, MPL2, or TMP
+/// text subtitles and returns normalized `90 kHz` [`SubtitleCue`]s.
 pub fn parse_subtitles_auto(raw: &str, base_pts_90k: i64) -> Vec<SubtitleCue> {
     let trimmed = raw.trim_start_matches('\u{feff}').trim_start();
     if trimmed.starts_with("WEBVTT") {
-        parse_webvtt(trimmed, base_pts_90k)
-    } else {
-        parse_srt(trimmed, base_pts_90k)
+        return parse_webvtt(trimmed, base_pts_90k);
     }
+    let head_upper = trimmed
+        .chars()
+        .take(512)
+        .collect::<String>()
+        .to_ascii_uppercase();
+    if head_upper.contains("[SCRIPT INFO]")
+        || head_upper.contains("[EVENTS]")
+        || head_upper.contains("\nDIALOGUE:")
+        || head_upper.starts_with("DIALOGUE:")
+    {
+        return parse_ssa_ass(trimmed, base_pts_90k);
+    }
+    if head_upper.contains("<SAMI") || head_upper.contains("<SYNC ") {
+        return parse_sami(trimmed, base_pts_90k);
+    }
+    if head_upper.contains("<TT ") || head_upper.contains("<TT>") || head_upper.contains("TTML") {
+        return parse_ttml(trimmed, base_pts_90k);
+    }
+    if let Some(first_line) = trimmed.lines().find(|l| !l.trim().is_empty()) {
+        let fl = first_line.trim();
+        if fl.starts_with('{') && fl.contains("}{") {
+            return parse_microdvd(trimmed, base_pts_90k, 23.976);
+        }
+        if fl.starts_with('[') && fl.contains("][") {
+            return parse_mpl2(trimmed, base_pts_90k);
+        }
+        if fl.len() >= 9
+            && fl.as_bytes()[2] == b':'
+            && fl.as_bytes()[5] == b':'
+            && fl.as_bytes()[8] == b':'
+            && fl.as_bytes()[..2].iter().all(|b| b.is_ascii_digit())
+        {
+            return parse_tmp(trimmed, base_pts_90k);
+        }
+    }
+    parse_srt(trimmed, base_pts_90k)
+}
+
+/// Parses SubStation Alpha / Advanced SubStation Alpha (`.ssa` / `.ass`) into `90 kHz` cues.
+pub fn parse_ssa_ass(raw: &str, base_pts_90k: i64) -> Vec<SubtitleCue> {
+    let mut cues = Vec::new();
+    let mut in_events = false;
+    let mut start_col = 1usize;
+    let mut end_col = 2usize;
+    let mut text_col = 9usize;
+    let mut max_cols = 10usize;
+
+    for line in raw.trim_start_matches('\u{feff}').lines() {
+        let t = line.trim();
+        if t.is_empty() || t.starts_with(';') {
+            continue;
+        }
+        if t.starts_with('[') && t.ends_with(']') {
+            in_events = t.eq_ignore_ascii_case("[events]");
+            continue;
+        }
+        if let Some(rest) = t.strip_prefix("Format:") {
+            if in_events {
+                let cols: Vec<String> = rest
+                    .split(',')
+                    .map(|c| c.trim().to_ascii_lowercase())
+                    .collect();
+                for (i, c) in cols.iter().enumerate() {
+                    match c.as_str() {
+                        "start" => start_col = i,
+                        "end" => end_col = i,
+                        "text" => text_col = i,
+                        _ => {}
+                    }
+                }
+                max_cols = cols.len().max(1);
+            }
+            continue;
+        }
+        let dialogue_rest = t
+            .strip_prefix("Dialogue:")
+            .or_else(|| t.strip_prefix("dialogue:"));
+        let Some(rest) = dialogue_rest else {
+            continue;
+        };
+        let fields: Vec<&str> = rest.splitn(max_cols, ',').collect();
+        if fields.len() <= text_col || fields.len() <= end_col || fields.len() <= start_col {
+            continue;
+        }
+        let Some(start_ms) = parse_timestamp_ms(fields[start_col].trim()) else {
+            continue;
+        };
+        let Some(end_ms) = parse_timestamp_ms(fields[end_col].trim()) else {
+            continue;
+        };
+        let text_raw = fields[text_col]
+            .replace("\\N", "\n")
+            .replace("\\n", "\n")
+            .replace("\\h", " ");
+        let cleaned = strip_ass_overrides_and_trim(&text_raw);
+        if !cleaned.is_empty() && end_ms > start_ms {
+            cues.push(SubtitleCue {
+                start_pts_90k: base_pts_90k + start_ms * 90,
+                end_pts_90k: base_pts_90k + end_ms * 90,
+                text: cleaned,
+                format: SubtitleFormat::SsaAss,
+            });
+        }
+    }
+    cues
+}
+
+fn strip_ass_overrides_and_trim(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut in_brace = false;
+    for ch in input.chars() {
+        match ch {
+            '{' => in_brace = true,
+            '}' => in_brace = false,
+            _ if !in_brace => out.push(ch),
+            _ => {}
+        }
+    }
+    out.lines()
+        .map(|l| l.trim())
+        .filter(|l| !l.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// Parses MicroDVD (`.sub` / `.txt`: `{start_frame}{end_frame}Line1|Line2`) into `90 kHz` cues.
+pub fn parse_microdvd(raw: &str, base_pts_90k: i64, default_fps: f64) -> Vec<SubtitleCue> {
+    let mut fps = if default_fps > 1.0 { default_fps } else { 23.976 };
+    let mut cues = Vec::new();
+    for line in raw.trim_start_matches('\u{feff}').lines() {
+        let t = line.trim();
+        let Some(after_first) = t.strip_prefix('{') else {
+            continue;
+        };
+        let Some((s_str, rest)) = after_first.split_once("}{") else {
+            continue;
+        };
+        let Some((e_str, text_part)) = rest.split_once('}') else {
+            continue;
+        };
+        let (Ok(start_f), Ok(end_f)) = (s_str.trim().parse::<u64>(), e_str.trim().parse::<u64>()) else {
+            continue;
+        };
+        if start_f == 1 && end_f == 1 {
+            if let Ok(parsed_fps) = text_part.trim().parse::<f64>() {
+                if parsed_fps > 5.0 && parsed_fps < 240.0 {
+                    fps = parsed_fps;
+                    continue;
+                }
+            }
+        }
+        let cleaned = strip_ass_overrides_and_trim(&text_part.replace('|', "\n"));
+        let start_ms = ((start_f as f64 / fps) * 1000.0) as i64;
+        let end_ms = ((end_f as f64 / fps) * 1000.0) as i64;
+        if !cleaned.is_empty() && end_ms > start_ms {
+            cues.push(SubtitleCue {
+                start_pts_90k: base_pts_90k + start_ms * 90,
+                end_pts_90k: base_pts_90k + end_ms * 90,
+                text: cleaned,
+                format: SubtitleFormat::MicroDvd,
+            });
+        }
+    }
+    cues
+}
+
+/// Parses MPL2 (`.mpl` / `.txt`: `[start_ds][end_ds]Line1|Line2`) where timestamps are deciseconds (`0.1s`).
+pub fn parse_mpl2(raw: &str, base_pts_90k: i64) -> Vec<SubtitleCue> {
+    let mut cues = Vec::new();
+    for line in raw.trim_start_matches('\u{feff}').lines() {
+        let t = line.trim();
+        let Some(after_first) = t.strip_prefix('[') else {
+            continue;
+        };
+        let Some((s_str, rest)) = after_first.split_once("][") else {
+            continue;
+        };
+        let Some((e_str, text_part)) = rest.split_once(']') else {
+            continue;
+        };
+        let (Ok(s_ds), Ok(e_ds)) = (s_str.trim().parse::<i64>(), e_str.trim().parse::<i64>()) else {
+            continue;
+        };
+        let text = text_part
+            .split('|')
+            .map(|l| l.trim().trim_start_matches('/'))
+            .filter(|l| !l.is_empty())
+            .collect::<Vec<_>>()
+            .join("\n");
+        if !text.is_empty() && e_ds > s_ds {
+            cues.push(SubtitleCue {
+                start_pts_90k: base_pts_90k + s_ds * 100 * 90,
+                end_pts_90k: base_pts_90k + e_ds * 100 * 90,
+                text,
+                format: SubtitleFormat::Mpl2,
+            });
+        }
+    }
+    cues
+}
+
+/// Parses SAMI (`.smi`: `<SYNC Start=ms><P ...>text`) into `90 kHz` cues.
+pub fn parse_sami(raw: &str, base_pts_90k: i64) -> Vec<SubtitleCue> {
+    let mut entries: Vec<(i64, String)> = Vec::new();
+    let lower = raw.to_ascii_lowercase();
+    let mut search_from = 0usize;
+    while let Some(rel) = lower[search_from..].find("<sync") {
+        let tag_start = search_from + rel;
+        let Some(tag_end_rel) = raw[tag_start..].find('>') else {
+            break;
+        };
+        let tag = &raw[tag_start..tag_start + tag_end_rel + 1];
+        let body_start = tag_start + tag_end_rel + 1;
+        let next_sync = lower[body_start..]
+            .find("<sync")
+            .map(|r| body_start + r)
+            .unwrap_or(raw.len());
+        search_from = next_sync;
+
+        let tag_lower = tag.to_ascii_lowercase();
+        let Some(st_pos) = tag_lower.find("start=") else {
+            continue;
+        };
+        let num_str: String = tag[st_pos + 6..]
+            .trim_start_matches(['"', '\'', ' '])
+            .chars()
+            .take_while(|c| c.is_ascii_digit())
+            .collect();
+        let Ok(ms) = num_str.parse::<i64>() else {
+            continue;
+        };
+        let snippet = raw[body_start..next_sync]
+            .replace("<br>", "\n")
+            .replace("<BR>", "\n")
+            .replace("<br/>", "\n")
+            .replace("<BR/>", "\n")
+            .replace("<br />", "\n");
+        let text = strip_subtitle_markup(&snippet)
+            .lines()
+            .map(|l| l.trim())
+            .filter(|l| !l.is_empty())
+            .collect::<Vec<_>>()
+            .join("\n");
+        entries.push((ms, text));
+    }
+
+    let mut cues = Vec::new();
+    for i in 0..entries.len() {
+        let (start_ms, ref txt) = entries[i];
+        if txt.is_empty() {
+            continue;
+        }
+        let end_ms = entries
+            .get(i + 1)
+            .map(|(n, _)| *n)
+            .unwrap_or(start_ms + 4_000);
+        if end_ms > start_ms {
+            cues.push(SubtitleCue {
+                start_pts_90k: base_pts_90k + start_ms * 90,
+                end_pts_90k: base_pts_90k + end_ms * 90,
+                text: txt.clone(),
+                format: SubtitleFormat::Sami,
+            });
+        }
+    }
+    cues
+}
+
+/// Parses TMP (`.tmp` / `.txt`: `HH:MM:SS:Line1|Line2`) into `90 kHz` cues.
+pub fn parse_tmp(raw: &str, base_pts_90k: i64) -> Vec<SubtitleCue> {
+    let mut rows: Vec<(i64, String)> = Vec::new();
+    for line in raw.trim_start_matches('\u{feff}').lines() {
+        let t = line.trim();
+        if t.len() >= 10 && t.as_bytes()[2] == b':' && t.as_bytes()[5] == b':' && t.as_bytes()[8] == b':' {
+            if let Some(ms) = parse_timestamp_ms(&t[..8]) {
+                let text = t[9..]
+                    .split('|')
+                    .map(|l| l.trim())
+                    .filter(|l| !l.is_empty())
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                if !text.is_empty() {
+                    rows.push((ms, text));
+                }
+            }
+        }
+    }
+    let mut cues = Vec::new();
+    for i in 0..rows.len() {
+        let (start_ms, ref txt) = rows[i];
+        let max_dur = ((txt.len() as i64) * 75).clamp(2_500, 6_000);
+        let next_start = rows.get(i + 1).map(|(n, _)| *n).unwrap_or(start_ms + max_dur);
+        let end_ms = (start_ms + max_dur).min(next_start).max(start_ms + 500);
+        cues.push(SubtitleCue {
+            start_pts_90k: base_pts_90k + start_ms * 90,
+            end_pts_90k: base_pts_90k + end_ms * 90,
+            text: txt.clone(),
+            format: SubtitleFormat::Tmp,
+        });
+    }
+    cues
+}
+
+/// Parses TTML / DFXP Timed Text (`<p begin="..." end="...">...</p>`) into `90 kHz` cues.
+pub fn parse_ttml(raw: &str, base_pts_90k: i64) -> Vec<SubtitleCue> {
+    let mut cues = Vec::new();
+    let lower = raw.to_ascii_lowercase();
+    let mut from = 0usize;
+    while let Some(rel) = lower[from..].find("<p ") {
+        let p_start = from + rel;
+        let Some(gt_rel) = raw[p_start..].find('>') else {
+            break;
+        };
+        let attrs = &raw[p_start..p_start + gt_rel];
+        let content_start = p_start + gt_rel + 1;
+        let Some(end_rel) = lower[content_start..].find("</p>") else {
+            break;
+        };
+        let content = &raw[content_start..content_start + end_rel];
+        from = content_start + end_rel + 4;
+
+        let Some(begin_str) = extract_xml_attr_ci(attrs, "begin") else {
+            continue;
+        };
+        let Some(start_ms) = parse_ttml_time_ms(&begin_str) else {
+            continue;
+        };
+        let end_ms = extract_xml_attr_ci(attrs, "end")
+            .and_then(|s| parse_ttml_time_ms(&s))
+            .or_else(|| extract_xml_attr_ci(attrs, "dur").and_then(|s| parse_ttml_time_ms(&s)).map(|d| start_ms + d))
+            .unwrap_or(start_ms + 3_000);
+        let text = strip_subtitle_markup(
+            &content
+                .replace("<br/>", "\n")
+                .replace("<br />", "\n")
+                .replace("<br>", "\n"),
+        )
+        .lines()
+        .map(|l| l.trim())
+        .filter(|l| !l.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n");
+        if !text.is_empty() && end_ms > start_ms {
+            cues.push(SubtitleCue {
+                start_pts_90k: base_pts_90k + start_ms * 90,
+                end_pts_90k: base_pts_90k + end_ms * 90,
+                text,
+                format: SubtitleFormat::Ttml,
+            });
+        }
+    }
+    cues
+}
+
+fn parse_ttml_time_ms(tok: &str) -> Option<i64> {
+    let t = tok.trim();
+    if let Some(secs) = t.strip_suffix('s') {
+        return secs.trim().parse::<f64>().ok().map(|v| (v * 1000.0) as i64);
+    }
+    if let Some(ms) = t.strip_suffix("ms") {
+        return ms.trim().parse::<f64>().ok().map(|v| v as i64);
+    }
+    parse_timestamp_ms(t)
+}
+
+fn extract_xml_attr_ci(attrs: &str, key: &str) -> Option<String> {
+    let lower = attrs.to_ascii_lowercase();
+    let needle = format!("{}=", key.to_ascii_lowercase());
+    let pos = lower.find(&needle)?;
+    let rest = &attrs[pos + needle.len()..];
+    let quote = rest.chars().next()?;
+    if quote != '"' && quote != '\'' {
+        return None;
+    }
+    let val_start = &rest[1..];
+    let end = val_start.find(quote)?;
+    Some(val_start[..end].to_string())
+}
+
+/// Computes the standard **OpenSubtitles 64-bit movie hash** (16-char lowercase hex)
+/// from any seekable reader and total file size (`file_len >= 65536`).
+pub fn compute_opensubtitles_hash_reader<R: std::io::Read + std::io::Seek>(
+    reader: &mut R,
+    file_len: u64,
+) -> std::io::Result<String> {
+    use std::io::SeekFrom;
+    const CHUNK: usize = 65_536;
+    let mut hash = file_len;
+    let mut buf = vec![0u8; CHUNK];
+
+    reader.seek(SeekFrom::Start(0))?;
+    let head_read = read_up_to(reader, &mut buf)?;
+    for chunk in buf[..head_read].chunks_exact(8) {
+        hash = hash.wrapping_add(u64::from_le_bytes(chunk.try_into().unwrap()));
+    }
+
+    let tail_pos = file_len.saturating_sub(CHUNK as u64);
+    reader.seek(SeekFrom::Start(tail_pos))?;
+    let tail_read = read_up_to(reader, &mut buf)?;
+    for chunk in buf[..tail_read].chunks_exact(8) {
+        hash = hash.wrapping_add(u64::from_le_bytes(chunk.try_into().unwrap()));
+    }
+
+    Ok(format!("{:016x}", hash))
+}
+
+fn read_up_to<R: std::io::Read>(reader: &mut R, buf: &mut [u8]) -> std::io::Result<usize> {
+    let mut total = 0usize;
+    while total < buf.len() {
+        let n = reader.read(&mut buf[total..])?;
+        if n == 0 {
+            break;
+        }
+        total += n;
+    }
+    Ok(total)
+}
+
+/// Detects Blu-ray PGS (`.sup`) header magic (`"PG"`).
+pub fn is_pgs_sup_magic(bytes: &[u8]) -> bool {
+    bytes.len() >= 10 && bytes[0] == 0x50 && bytes[1] == 0x47
+}
+
+/// Detects VobSub `.idx` metadata header.
+pub fn is_vobsub_idx_text(text: &str) -> bool {
+    text.trim_start_matches('\u{feff}')
+        .to_ascii_lowercase()
+        .contains("vobsub index file")
 }
 
 /// Parses a `WEBVTT` document (including HLS `X-TIMESTAMP-MAP=MPEGTS:<ticks>,LOCAL:<ts>`)

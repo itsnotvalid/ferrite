@@ -134,6 +134,39 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private val exportBackupLauncher = registerForActivityResult(
+        ActivityResultContracts.CreateDocument("application/json")
+    ) { uri ->
+        if (uri != null) {
+            runCatching {
+                val json = catalog.exportBackupJson()
+                contentResolver.openOutputStream(uri)?.use { it.write(json.toByteArray(Charsets.UTF_8)) }
+                Toast.makeText(this, "Backup saved!", Toast.LENGTH_SHORT).show()
+            }.onFailure {
+                Toast.makeText(this, "Backup failed: ${it.message}", Toast.LENGTH_LONG).show()
+            }
+        }
+    }
+
+    private val restoreBackupLauncher = registerForActivityResult(
+        ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri != null) {
+            runCatching {
+                val raw = contentResolver.openInputStream(uri)?.use { String(it.readBytes(), Charsets.UTF_8) } ?: ""
+                val sum = catalog.importBackupJson(raw, merge = true)
+                Toast.makeText(
+                    this,
+                    "Restored ${sum.optInt("mediaItemsRestored")} items & ${sum.optInt("sharesRestored")} shares",
+                    Toast.LENGTH_LONG
+                ).show()
+                reloadCatalogAndUi()
+            }.onFailure {
+                Toast.makeText(this, "Restore failed: ${it.message}", Toast.LENGTH_LONG).show()
+            }
+        }
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
@@ -446,6 +479,17 @@ class MainActivity : AppCompatActivity() {
             actionRow2.addView(makeActionButton("PiP") { enterPip() })
         }
         leftRail.addView(actionRow2)
+
+        val actionRow3 = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setPadding(0, dp(2), 0, dp(8))
+        }
+        actionRow3.addView(makeActionButton("Lib") { showLibraryDialog() })
+        actionRow3.addView(makeActionButton("Guide") { showTvGuideGridDialog() })
+        actionRow3.addView(makeActionButton("Shares") { showSharesDialog() })
+        actionRow3.addView(makeActionButton("Plug") { showPluginsDialog() })
+        actionRow3.addView(makeActionButton("Set") { showSettingsDialog() })
+        leftRail.addView(actionRow3)
 
         groupListView = ListView(this).apply {
             dividerHeight = 0
@@ -1559,4 +1603,279 @@ class MainActivity : AppCompatActivity() {
         }
 
     private fun dp(value: Int): Int = (value * resources.displayMetrics.density).toInt()
+
+    // =========================================================================
+    // Ferrite v0.3 Universal Media Player, 2D TV Guide, Shares, Plugins & Settings
+    // =========================================================================
+
+    private fun showLibraryDialog() {
+        val items = runCatching { catalog.listMediaItems(limit = 100) }.getOrNull() ?: org.json.JSONArray()
+        val labels = Array(items.length()) { i ->
+            val o = items.getJSONObject(i)
+            val tag = listOfNotNull(
+                o.optString("resolutionTag").takeIf { it.isNotBlank() },
+                o.optString("hdrTag").takeIf { it.isNotBlank() },
+                o.optString("audioTag").takeIf { it.isNotBlank() }
+            ).joinToString(" · ")
+            val suffix = if (tag.isNotEmpty()) " [$tag]" else ""
+            "${o.optString("cleanTitle")}$suffix"
+        }
+        val msg = if (labels.isEmpty()) "No media items yet. Add Local/SMB/WebDAV/Plex/Jellyfin/Emby/Cloud shares under Shares." else null
+        AlertDialog.Builder(this)
+            .setTitle("Media Library (${labels.size})")
+            .apply {
+                if (msg != null) setMessage(msg)
+                else setItems(labels) { _, which ->
+                    val o = items.getJSONObject(which)
+                    val url = o.optString("streamUrl")
+                    val title = o.optString("cleanTitle")
+                    val ch = ChannelRecord(
+                        id = -1L, playlistId = 0L, name = title, groupName = "Library",
+                        logoUrl = o.optString("posterUrl").ifBlank { null },
+                        hasCatchup = false, catchupDays = 0, isFavorite = false,
+                        preferredStreamIdx = 0, activeUrl = url,
+                        activeUserAgent = null, activeReferer = null, streamCount = 1
+                    )
+                    player.playChannel(ch, listOf(StreamRoute(0, url, "Direct", null, null)))
+                    if (isTelevision) isGuideVisible = false
+                }
+            }
+            .setNeutralButton("Add URL/Path") { _, _ ->
+                val input = EditText(this).apply { hint = "/sdcard/Movies/film.mkv or https://..." }
+                AlertDialog.Builder(this)
+                    .setTitle("Add Media Item")
+                    .setView(input)
+                    .setPositiveButton("Add") { _, _ ->
+                        val p = input.text.toString().trim()
+                        if (p.isNotEmpty()) {
+                            runCatching { catalog.importLocalMediaPath(p) }
+                            Toast.makeText(this, "Added to Library", Toast.LENGTH_SHORT).show()
+                        }
+                    }
+                    .setNegativeButton("Cancel", null)
+                    .show()
+            }
+            .setNegativeButton("Close", null)
+            .show()
+    }
+
+    private fun showTvGuideGridDialog() {
+        val now = System.currentTimeMillis() / 1000L
+        val rows = runCatching {
+            catalog.listTvGuideGrid(0L, now - 1800L, now + 6 * 3600L, now, 40)
+        }.getOrNull() ?: org.json.JSONArray()
+        val lines = Array(rows.length()) { i ->
+            val r = rows.getJSONObject(i)
+            val ch = r.getJSONObject("channel")
+            val progs = r.getJSONArray("programmes")
+            val summary = if (progs.length() == 0) {
+                "Live stream"
+            } else {
+                buildString {
+                    for (j in 0 until minOf(3, progs.length())) {
+                        if (j > 0) append("  |  ")
+                        val p = progs.getJSONObject(j)
+                        if (p.optBoolean("isLive")) append("● ")
+                        append(p.optString("title"))
+                    }
+                }
+            }
+            "${ch.optString("name")} — $summary"
+        }
+        AlertDialog.Builder(this)
+            .setTitle("TV Guide Grid (${lines.size} ch)")
+            .apply {
+                if (lines.isEmpty()) setMessage("Import a playlist and sync XMLTV EPG to view the TV Guide.")
+                else setItems(lines) { _, which ->
+                    val chId = rows.getJSONObject(which).getJSONObject("channel").optLong("id")
+                    channels.firstOrNull { it.id == chId }?.let { playChannel(it, hideGuideOnSelect = isTelevision) }
+                }
+            }
+            .setNegativeButton("Close", null)
+            .show()
+    }
+
+    private fun showSharesDialog() {
+        val shares = runCatching { catalog.listMediaShares() }.getOrNull() ?: org.json.JSONArray()
+        val labels = Array(shares.length()) { i ->
+            val s = shares.getJSONObject(i)
+            "${s.optString("name")} [${s.optString("protocol").uppercase()}] (${s.optInt("itemCount")} items)"
+        }
+        AlertDialog.Builder(this)
+            .setTitle("Files, Servers & Cloud Shares")
+            .apply {
+                if (labels.isEmpty()) setMessage("Tap 'Add Share' to connect SMB, NFS, WebDAV/OpenList, Plex, Jellyfin, Emby, DLNA, FTP, Google Drive, Dropbox, OneDrive, Box, pCloud, Yandex, Aliyun, MEGA, or local folders.")
+                else setItems(labels) { _, which ->
+                    val sid = shares.getJSONObject(which).optLong("id")
+                    Toast.makeText(this@MainActivity, "Scanning share...", Toast.LENGTH_SHORT).show()
+                    uiScope.launch(Dispatchers.IO) {
+                        val msg = runCatching { catalog.scanMediaShare(sid).optString("message", "Scanned!") }
+                            .getOrElse { "Scan error: ${it.message}" }
+                        withContext(Dispatchers.Main) {
+                            Toast.makeText(this@MainActivity, msg, Toast.LENGTH_LONG).show()
+                        }
+                    }
+                }
+            }
+            .setPositiveButton("Add Share") { _, _ ->
+                val form = LinearLayout(this).apply {
+                    orientation = LinearLayout.VERTICAL
+                    setPadding(dp(18), dp(12), dp(18), dp(4))
+                }
+                val protoEt = EditText(this).apply { hint = "Protocol: webdav, plex, jellyfin, emby, gdrive, dropbox, onedrive, smb, local, ftp, dlna"; setText("webdav") }
+                val nameEt = EditText(this).apply { hint = "Display Name" }
+                val urlEt = EditText(this).apply { hint = "Endpoint URL or mounted path" }
+                val userEt = EditText(this).apply { hint = "Username (optional)" }
+                val tokenEt = EditText(this).apply { hint = "Password / API Token / OAuth Token" }
+                listOf(protoEt, nameEt, urlEt, userEt, tokenEt).forEach { form.addView(it) }
+                AlertDialog.Builder(this)
+                    .setTitle("Add Server or Cloud Drive")
+                    .setView(form)
+                    .setPositiveButton("Save") { _, _ ->
+                        val payload = JSONObject()
+                            .put("name", nameEt.text.toString().ifBlank { protoEt.text.toString().uppercase() })
+                            .put("protocol", protoEt.text.toString().trim().lowercase())
+                            .put("endpointUrl", urlEt.text.toString().trim())
+                            .put("username", userEt.text.toString().trim())
+                            .put("secretToken", tokenEt.text.toString().trim())
+                            .toString()
+                        runCatching { catalog.upsertMediaShare(payload) }
+                        Toast.makeText(this, "Share saved!", Toast.LENGTH_SHORT).show()
+                    }
+                    .setNegativeButton("Cancel", null)
+                    .show()
+            }
+            .setNegativeButton("Close", null)
+            .show()
+    }
+
+    private fun showPluginsDialog() {
+        val list = runCatching { catalog.listPlugins() }.getOrNull() ?: org.json.JSONArray()
+        val labels = Array(list.length()) { i ->
+            val p = list.getJSONObject(i)
+            val state = if (p.optBoolean("enabled")) "ON" else "OFF"
+            "[$state] ${p.optString("name")} v${p.optString("version")}"
+        }
+        AlertDialog.Builder(this)
+            .setTitle("Plugins (IINA-Style Manifests)")
+            .setItems(labels) { _, which ->
+                val p = list.getJSONObject(which)
+                val id = p.optString("identifier")
+                val next = !p.optBoolean("enabled")
+                catalog.setPluginEnabled(id, next)
+                Toast.makeText(this, "${p.optString("name")}: ${if (next) "Enabled" else "Disabled"}", Toast.LENGTH_SHORT).show()
+            }
+            .setNegativeButton("Close", null)
+            .show()
+    }
+
+    private fun showSettingsDialog() {
+        val st = runCatching { catalog.getRawSettingsJson() }.getOrNull() ?: JSONObject()
+        val opts = arrayOf(
+            "Send to TV: Discover LAN Ferrite TVs",
+            "Backup: Export Local File (.ferritebackup.json)",
+            "Backup: Restore from Local File",
+            "Theme: ${st.optString("themeMode", "dark_cinema")} (tap to cycle)",
+            "Player Engine: ${st.optString("enginePreference", "auto")} (tap to cycle)",
+            "Background Play: ${if (player.backgroundPlayOffscreen) "ON" else "OFF"}",
+            "Picture-in-Picture: Enter PiP Now",
+            "Audio Output: ${st.optString("audioOutputMode", "auto")} (tap to cycle)",
+            "AI / Sharp Upscaling: ${st.optString("upscalingMode", "off")} (tap to cycle)",
+            "Preview On/Off: ${if (st.optBoolean("previewEnabled", true)) "ON" else "OFF"}",
+            "Skip Intros (IntroDB): ${st.optString("skipIntroMode", "button")} (tap to cycle)",
+            "Parental Controls: Set 4-Digit PIN",
+            "Cloud Sync (WebDAV): Push Now",
+            "Cloud Sync (WebDAV): Pull Now",
+            "Network, IPv4/IPv6 & Proxy Settings"
+        )
+        AlertDialog.Builder(this)
+            .setTitle("Ferrite Settings (v0.3 · Free & Open Source)")
+            .setItems(opts) { _, which ->
+                when (which) {
+                    0 -> uiScope.launch(Dispatchers.IO) {
+                        val peers = catalog.discoverSendToTvPeers()
+                        withContext(Dispatchers.Main) {
+                            Toast.makeText(this@MainActivity, "Found ${peers.length()} Ferrite TV receiver(s)", Toast.LENGTH_SHORT).show()
+                        }
+                    }
+                    1 -> exportBackupLauncher.launch("ferrite-backup.ferritebackup.json")
+                    2 -> restoreBackupLauncher.launch(arrayOf("application/json", "*/*"))
+                    3 -> {
+                        val modes = listOf("dark_cinema", "amoled_black", "light", "system")
+                        val cur = st.optString("themeMode", "dark_cinema")
+                        val next = modes[(modes.indexOf(cur) + 1) % modes.size]
+                        catalog.updateSettings("{\"themeMode\":\"$next\"}")
+                        Toast.makeText(this, "Theme: $next", Toast.LENGTH_SHORT).show()
+                    }
+                    4 -> {
+                        val engines = listOf("auto", "rust", "native_fallback", "mpv")
+                        val cur = st.optString("enginePreference", "auto")
+                        val next = engines[(engines.indexOf(cur) + 1) % engines.size]
+                        catalog.updateSettings("{\"enginePreference\":\"$next\"}")
+                        Toast.makeText(this, "Engine: $next", Toast.LENGTH_SHORT).show()
+                    }
+                    5 -> {
+                        val nv = !player.backgroundPlayOffscreen
+                        player.backgroundPlayOffscreen = nv
+                        catalog.updateSettings("{\"backgroundPlayOffscreen\":$nv}")
+                        Toast.makeText(this, "Background Play: ${if (nv) "ON" else "OFF"}", Toast.LENGTH_SHORT).show()
+                    }
+                    6 -> if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && !isTelevision) enterPip()
+                    7 -> {
+                        val modes = listOf("auto", "stereo", "surround", "passthrough", "spatial")
+                        val cur = st.optString("audioOutputMode", "auto")
+                        val next = modes[(modes.indexOf(cur) + 1) % modes.size]
+                        catalog.updateSettings("{\"audioOutputMode\":\"$next\"}")
+                        Toast.makeText(this, "Audio Output: $next", Toast.LENGTH_SHORT).show()
+                    }
+                    8 -> {
+                        val modes = listOf("off", "lanczos", "ai_cas")
+                        val cur = st.optString("upscalingMode", "off")
+                        val next = modes[(modes.indexOf(cur) + 1) % modes.size]
+                        catalog.updateSettings("{\"upscalingMode\":\"$next\"}")
+                        Toast.makeText(this, "Upscaling: $next", Toast.LENGTH_SHORT).show()
+                    }
+                    9 -> {
+                        val nv = !st.optBoolean("previewEnabled", true)
+                        catalog.updateSettings("{\"previewEnabled\":$nv,\"liveSnapshotsEnabled\":$nv}")
+                        Toast.makeText(this, "Preview: ${if (nv) "ON" else "OFF"}", Toast.LENGTH_SHORT).show()
+                    }
+                    10 -> {
+                        val modes = listOf("off", "button", "auto")
+                        val cur = st.optString("skipIntroMode", "button")
+                        val next = modes[(modes.indexOf(cur) + 1) % modes.size]
+                        catalog.updateSettings("{\"skipIntroMode\":\"$next\"}")
+                        Toast.makeText(this, "Skip Intros: $next", Toast.LENGTH_SHORT).show()
+                    }
+                    11 -> {
+                        val et = EditText(this).apply { hint = "Enter 4-digit PIN (blank clears)" }
+                        AlertDialog.Builder(this)
+                            .setTitle("Parental PIN")
+                            .setView(et)
+                            .setPositiveButton("Save") { _, _ ->
+                                val pin = et.text.toString().trim()
+                                catalog.setParentalPin(pin)
+                                catalog.updateSettings("{\"parentalControlsEnabled\":${pin.isNotEmpty()}}")
+                                Toast.makeText(this, "Parental PIN updated", Toast.LENGTH_SHORT).show()
+                            }
+                            .setNegativeButton("Cancel", null)
+                            .show()
+                    }
+                    12 -> uiScope.launch(Dispatchers.IO) {
+                        val msg = runCatching { catalog.pushCloudSync() }.getOrElse { it.message ?: "Sync failed" }
+                        withContext(Dispatchers.Main) { Toast.makeText(this@MainActivity, msg, Toast.LENGTH_LONG).show() }
+                    }
+                    13 -> uiScope.launch(Dispatchers.IO) {
+                        val msg = runCatching { catalog.pullCloudSync() }.getOrElse { it.message ?: "Sync failed" }
+                        withContext(Dispatchers.Main) {
+                            Toast.makeText(this@MainActivity, msg, Toast.LENGTH_LONG).show()
+                            reloadCatalogAndUi()
+                        }
+                    }
+                    14 -> showNetworkProxyDialog()
+                }
+            }
+            .setNegativeButton("Close", null)
+            .show()
+    }
 }

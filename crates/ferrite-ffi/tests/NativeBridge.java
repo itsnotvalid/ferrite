@@ -117,6 +117,47 @@ public final class NativeBridge {
         long storeHandle, String action, float volume
     );
 
+    // v0.3 Universal Media Player JNI
+    public static native String nativeStoreTvGuideGridJson(
+        long storeHandle, long playlistId, String groupName, long fromTs, long toTs, long nowTs, int maxChannels
+    );
+    public static native String nativeStoreExportBackupJson(long storeHandle);
+    public static native String nativeStoreImportBackupJson(long storeHandle, String rawJson, boolean merge);
+    public static native String nativeCloudSyncPushJson(long storeHandle);
+    public static native String nativeCloudSyncPullJson(long storeHandle);
+    public static native String nativeLibraryUpsertShareJson(long storeHandle, String shareJson);
+    public static native String nativeLibraryListSharesJson(long storeHandle);
+    public static native int nativeLibraryDeleteShare(long storeHandle, long shareId);
+    public static native String nativeLibraryScanShareJson(long storeHandle, long shareId);
+    public static native String nativeLibraryImportLocalPathJson(long storeHandle, String pathOrUrl, String titleHint);
+    public static native String nativeLibraryListItemsJson(
+        long storeHandle, String mediaKind, long shareId, boolean continueWatching, boolean favoritesOnly, int limit
+    );
+    public static native int nativeLibraryUpdateProgress(
+        long storeHandle, long itemId, long positionMs, long durationMs, int markWatched
+    );
+    public static native String nativeLibraryEnrichItemJson(long storeHandle, long itemId);
+    public static native String nativeSubtitlesSearchOpenSubtitlesJson(
+        long storeHandle, String query, String imdbId, String language
+    );
+    public static native String nativeSubtitlesDownloadOpenSubtitlesText(long storeHandle, String idOrUrl);
+    public static native String nativeLibraryResolveSkipSegmentsJson(long storeHandle, long itemId);
+    public static native String nativeTraktScrobbleJson(
+        long storeHandle, long itemId, String action, float progressPct
+    );
+    public static native String nativeCollectionsListJson(long storeHandle);
+    public static native String nativeCollectionsUpsertJson(long storeHandle, String collectionJson);
+    public static native int nativeParentalSetPin(long storeHandle, String pin);
+    public static native boolean nativeParentalVerifyPin(long storeHandle, String pin);
+    public static native String nativeSendToTvDiscoverPeersJson(int timeoutMs);
+    public static native String nativeSendToTvPushJson(long storeHandle, String targetEndpoint, String payloadJson);
+    public static native String nativePluginsListJson(long storeHandle);
+    public static native String nativePluginsInstallJson(long storeHandle, String manifestJson);
+    public static native int nativePluginsSetEnabled(long storeHandle, String identifier, boolean enabled);
+    public static native String nativePluginsTriggerJson(
+        long storeHandle, String identifier, String actionId, String payloadJson
+    );
+
     public static void main(String[] args) throws Exception {
         // 1. Probe routing verification + HLS HDR variant & Subtitle Rendition selection
         assert nativeProbeStream("http://x.test/live.ts", null, null) == 1;
@@ -217,6 +258,32 @@ public final class NativeBridge {
         String queuedCmds = nativeMcpPollCommandsJson(mcp);
         assert queuedCmds.contains("\"play_channel\"") : "Expected queued play_channel command, got " + queuedCmds;
         nativeMcpStop(mcp);
+
+        String grid = nativeStoreTvGuideGridJson(store, 0L, null, 0L, 2_000_000_000L, nowTs, 20);
+        assert grid.contains("\"programmes\":") : "Bad TV guide grid: " + grid;
+        String share = nativeLibraryUpsertShareJson(
+            store, "{\"name\":\"NAS\",\"protocol\":\"webdav\",\"endpointUrl\":\"http://nas.local/dav\"}"
+        );
+        assert share.contains("\"protocol\":\"webdav\"") : "Bad share: " + share;
+        String mitem = nativeLibraryImportLocalPathJson(
+            store, "/nas/Blade.Runner.2049.2017.2160p.HDR10.TrueHD.mkv", null
+        );
+        assert mitem.contains("Blade Runner 2049") : "Bad media item: " + mitem;
+        String mlist = nativeLibraryListItemsJson(store, null, 0L, false, false, 50);
+        assert mlist.contains("HDR10") : "Bad media list: " + mlist;
+        String col = nativeCollectionsUpsertJson(
+            store, "{\"name\":\"HDR Demos\",\"kind\":\"playlist\",\"shuffleEnabled\":true,\"loopMode\":\"all\"}"
+        );
+        assert col.contains("\"shuffleEnabled\":true") : "Bad collection: " + col;
+        assert nativeParentalSetPin(store, "2580") == 0;
+        assert nativeParentalVerifyPin(store, "2580");
+        assert !nativeParentalVerifyPin(store, "0000");
+        String plugins = nativePluginsListJson(store);
+        assert plugins.contains("io.ferrite.plugin.opensubtitles") : "Bad plugins: " + plugins;
+        String backup = nativeStoreExportBackupJson(store);
+        assert backup.contains("\"formatVersion\":3") : "Bad backup: " + backup;
+        String restored = nativeStoreImportBackupJson(store, backup, true);
+        assert restored.contains("\"settingsRestored\":true") : "Bad restore: " + restored;
 
         nativeStoreClose(store);
 

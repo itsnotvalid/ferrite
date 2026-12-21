@@ -14,10 +14,13 @@ use std::path::PathBuf;
 use std::ptr;
 use std::sync::{Arc, Mutex};
 
-use ferrite_core::{build_xtream_api_urls, CastProtocol, IpStackMode};
+use ferrite_core::{
+    build_xtream_api_urls, scan_local_directory, scan_share_into_store, CastProtocol, IpStackMode,
+};
 
 use crate::state::{
-    compute_workspace_layout, RectI32, SidebarFilter, WinAppState, WinMcpEffect, WinPlaybackHud,
+    compute_workspace_layout, theme_palette, RectI32, SidebarFilter, WinAppState, WinMcpEffect,
+    WinPlaybackHud, WorkspaceMode,
 };
 use crate::win32_media::WinHybridMediaController;
 use crate::win32_net::http_get_bytes_with_policy;
@@ -44,6 +47,10 @@ const WS_CLIPCHILDREN: DWORD = 0x0200_0000;
 const WS_VISIBLE: DWORD = 0x1000_0000;
 const CW_USEDEFAULT: i32 = -2147483648i32;
 
+const HWND_TOPMOST: HWND = -1isize as HWND;
+const HWND_NOTOPMOST: HWND = -2isize as HWND;
+const SWP_SHOWWINDOW: UINT = 0x0040;
+
 const WM_CREATE: UINT = 0x0001;
 const WM_DESTROY: UINT = 0x0002;
 const WM_SIZE: UINT = 0x0005;
@@ -64,6 +71,9 @@ const MF_POPUP: UINT = 0x0010;
 const MF_BYCOMMAND: UINT = 0x0000;
 
 const IDM_IMPORT_CLIPBOARD: usize = 1001;
+const IDM_BACKUP_EXPORT: usize = 1002;
+const IDM_BACKUP_RESTORE: usize = 1003;
+
 const IDM_PLAY_PAUSE: usize = 2001;
 const IDM_TOGGLE_EPG: usize = 2002;
 const IDM_TOGGLE_HUD: usize = 2003;
@@ -76,6 +86,9 @@ const IDM_TOGGLE_OFFSCREEN: usize = 2009;
 const IDM_CYCLE_SUBTITLES: usize = 2010;
 const IDM_CYCLE_SUB_DELAY: usize = 2011;
 const IDM_CYCLE_SUB_SCALE: usize = 2012;
+const IDM_TOGGLE_PIP: usize = 2013;
+const IDM_CYCLE_ENGINE: usize = 2014;
+const IDM_CYCLE_THEME: usize = 2015;
 
 const IDM_MCP_TOGGLE: usize = 3001;
 const IDM_MCP_ALLOW_LAN: usize = 3002;
@@ -88,6 +101,13 @@ const IDM_NET_CYCLE_IP_STACK: usize = 5001;
 const IDM_NET_TOGGLE_SMART_ROUTE: usize = 5002;
 const IDM_NET_CYCLE_PROXY_MODE: usize = 5003;
 const IDM_NET_IMPORT_PROXY_CLIPBOARD: usize = 5004;
+
+const IDM_MODE_LIBRARY: usize = 6001;
+const IDM_MODE_LIVETV: usize = 6002;
+const IDM_MODE_GUIDE: usize = 6003;
+const IDM_MODE_SHARES: usize = 6004;
+const IDM_MODE_PLUGINS: usize = 6005;
+const IDM_MODE_SETTINGS: usize = 6006;
 
 const VK_BACK: WPARAM = 0x08;
 const VK_RETURN: WPARAM = 0x0D;
@@ -224,6 +244,15 @@ extern "system" {
     fn SetMenu(h_wnd: HWND, h_menu: HMENU) -> BOOL;
     fn CheckMenuItem(h_menu: HMENU, u_id_check_item: UINT, u_check: UINT) -> DWORD;
     fn DrawMenuBar(h_wnd: HWND) -> BOOL;
+    fn SetWindowPos(
+        h_wnd: HWND,
+        h_wnd_insert_after: HWND,
+        x: i32,
+        y: i32,
+        cx: i32,
+        cy: i32,
+        u_flags: UINT,
+    ) -> BOOL;
 }
 
 #[link(name = "gdi32")]
@@ -383,13 +412,77 @@ impl WinRuntime {
 
 static mut GLOBAL_RUNTIME: *mut WinRuntime = ptr::null_mut();
 
-fn default_windows_db_path() -> Option<PathBuf> {
+fn default_windows_data_dir() -> PathBuf {
     let base = std::env::var_os("LOCALAPPDATA")
         .or_else(|| std::env::var_os("APPDATA"))
-        .map(PathBuf::from)?;
+        .map(PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir);
     let dir = base.join("Ferrite");
     let _ = std::fs::create_dir_all(&dir);
-    Some(dir.join("catalog.db"))
+    dir
+}
+
+fn default_windows_db_path() -> Option<PathBuf> {
+    Some(default_windows_data_dir().join("catalog.db"))
+}
+
+fn default_windows_backup_path() -> PathBuf {
+    if let Some(profile) = std::env::var_os("USERPROFILE") {
+        let docs = PathBuf::from(profile).join("Documents");
+        if docs.is_dir() {
+            return docs.join("ferrite-backup.ferritebackup.json");
+        }
+    }
+    default_windows_data_dir().join("ferrite-backup.ferritebackup.json")
+}
+
+fn default_windows_inbox_dir() -> PathBuf {
+    let dir = default_windows_data_dir().join("inbox");
+    let _ = std::fs::create_dir_all(&dir);
+    dir
+}
+
+fn sync_media_preferences(rt: &WinRuntime) {
+    rt.media.set_engine_preference(&rt.app.engine_preference);
+    rt.media.set_decode_mode(&rt.app.decode_mode);
+    rt.media.set_hdr_preference(&rt.app.hdr_preference);
+    rt.media.set_audio_output_mode(&rt.app.audio_output_mode);
+    rt.media.set_upscaling_mode(&rt.app.upscaling_mode);
+    rt.media.set_subtitle_delay_ms(rt.app.subtitle_delay_ms);
+    rt.media
+        .select_subtitle_track(if rt.app.subtitles_enabled { Some(0) } else { None });
+    rt.media.set_network_policy(rt.app.network_policy());
+}
+
+unsafe fn sync_dwm_theme(hwnd: HWND, theme_mode: &str) {
+    let dark_on: BOOL = if theme_palette(theme_mode).is_light { 0 } else { 1 };
+    let _ = DwmSetWindowAttribute(
+        hwnd,
+        DWMWA_USE_IMMERSIVE_DARK_MODE,
+        &dark_on as *const _ as *const c_void,
+        std::mem::size_of::<BOOL>() as DWORD,
+    );
+}
+
+unsafe fn toggle_pip_mini(hwnd: HWND, rt: &mut WinRuntime) {
+    if !rt.app.pip_enabled {
+        rt.show_toast("PiP is disabled in Settings".to_string());
+        return;
+    }
+    rt.app.is_pip_mini = !rt.app.is_pip_mini;
+    rt.app.is_fullscreen = rt.app.is_pip_mini;
+    if rt.app.is_pip_mini {
+        SetWindowPos(hwnd, HWND_TOPMOST, 40, 40, 480, 270, SWP_SHOWWINDOW);
+        rt.show_toast("PiP Mini-Window ON (Topmost 480×270)".to_string());
+    } else {
+        SetWindowPos(hwnd, HWND_NOTOPMOST, 60, 60, 1380, 840, SWP_SHOWWINDOW);
+        rt.show_toast("PiP Mini-Window OFF".to_string());
+    }
+}
+
+fn format_hhmm(ts: i64) -> String {
+    let secs = ts.rem_euclid(86_400);
+    format!("{:02}:{:02}", secs / 3600, (secs % 3600) / 60)
 }
 
 unsafe fn build_main_menu_bar() -> HMENU {
@@ -400,7 +493,19 @@ unsafe fn build_main_menu_bar() -> HMENU {
         sources_menu,
         MF_STRING,
         IDM_IMPORT_CLIPBOARD,
-        wide_nul("Import Source / EPG / Proxy / Cast from Clipboard\tCtrl+O").as_ptr(),
+        wide_nul("Import Source / Share / Path / Proxy from Clipboard\tCtrl+O").as_ptr(),
+    );
+    AppendMenuW(
+        sources_menu,
+        MF_STRING,
+        IDM_BACKUP_EXPORT,
+        wide_nul("Export Backup (.ferritebackup.json)").as_ptr(),
+    );
+    AppendMenuW(
+        sources_menu,
+        MF_STRING,
+        IDM_BACKUP_RESTORE,
+        wide_nul("Restore Backup (.ferritebackup.json)").as_ptr(),
     );
     AppendMenuW(
         bar,
@@ -409,12 +514,38 @@ unsafe fn build_main_menu_bar() -> HMENU {
         wide_nul("&Sources").as_ptr(),
     );
 
+    let view_menu = CreatePopupMenu();
+    AppendMenuW(view_menu, MF_STRING, IDM_MODE_LIBRARY, wide_nul("Media Library").as_ptr());
+    AppendMenuW(view_menu, MF_STRING, IDM_MODE_LIVETV, wide_nul("Live TV").as_ptr());
+    AppendMenuW(view_menu, MF_STRING, IDM_MODE_GUIDE, wide_nul("2D TV Guide").as_ptr());
+    AppendMenuW(view_menu, MF_STRING, IDM_MODE_SHARES, wide_nul("Files & Shares").as_ptr());
+    AppendMenuW(view_menu, MF_STRING, IDM_MODE_PLUGINS, wide_nul("Plugins (IINA-style)").as_ptr());
+    AppendMenuW(view_menu, MF_STRING, IDM_MODE_SETTINGS, wide_nul("Settings").as_ptr());
+    AppendMenuW(
+        view_menu,
+        MF_STRING,
+        IDM_CYCLE_THEME,
+        wide_nul("Cycle Theme (Dark Cinema / AMOLED / Light)").as_ptr(),
+    );
+    AppendMenuW(
+        bar,
+        MF_POPUP,
+        view_menu as usize,
+        wide_nul("&Workspace").as_ptr(),
+    );
+
     let playback_menu = CreatePopupMenu();
     AppendMenuW(
         playback_menu,
         MF_STRING,
         IDM_PLAY_PAUSE,
         wide_nul("Play / Pause\tSpace").as_ptr(),
+    );
+    AppendMenuW(
+        playback_menu,
+        MF_STRING,
+        IDM_TOGGLE_PIP,
+        wide_nul("Toggle Picture-in-Picture (PiP)\tCtrl+P").as_ptr(),
     );
     AppendMenuW(
         playback_menu,
@@ -439,6 +570,12 @@ unsafe fn build_main_menu_bar() -> HMENU {
         MF_STRING,
         IDM_TOGGLE_FULLSCREEN,
         wide_nul("Toggle Fullscreen\tF11").as_ptr(),
+    );
+    AppendMenuW(
+        playback_menu,
+        MF_STRING,
+        IDM_CYCLE_ENGINE,
+        wide_nul("Cycle Player Engine (Auto / Rust / MF / libmpv)").as_ptr(),
     );
     AppendMenuW(
         playback_menu,
@@ -613,8 +750,11 @@ pub fn run_windows_app() -> Result<(), String> {
     let app = WinAppState::open(db_path.as_deref())?;
     let shared_hud = Arc::new(Mutex::new(app.hud.clone()));
     let media = WinHybridMediaController::new(Arc::clone(&shared_hud), app.smart_router.clone());
+    media.set_engine_preference(&app.engine_preference);
     media.set_hdr_preference(&app.hdr_preference);
     media.set_decode_mode(&app.decode_mode);
+    media.set_audio_output_mode(&app.audio_output_mode);
+    media.set_upscaling_mode(&app.upscaling_mode);
     media.select_subtitle_track(if app.subtitles_enabled { Some(0) } else { None });
     media.set_subtitle_delay_ms(app.subtitle_delay_ms);
     media.set_network_policy(app.network_policy());
@@ -717,13 +857,13 @@ pub fn run_windows_app() -> Result<(), String> {
             font_mono,
             add_btn_rect: RectI32 {
                 x: 12,
-                y: 50,
+                y: 86,
                 w: 186,
                 h: 30,
             },
             mcp_btn_rect: RectI32 {
                 x: 12,
-                y: 86,
+                y: 122,
                 w: 186,
                 h: 28,
             },
@@ -733,7 +873,7 @@ pub fn run_windows_app() -> Result<(), String> {
 
         let h_inst = GetModuleHandleW(ptr::null());
         let class_name = wide_nul("FerriteWin32MainWindow");
-        let window_title = wide_nul("Ferrite — IPTV Player");
+        let window_title = wide_nul("Ferrite — Universal Media & IPTV Player");
 
         let app_icon = LoadIconW(h_inst, 1 as *const u16);
         let wc = WNDCLASSEXW {
@@ -769,16 +909,10 @@ pub fn run_windows_app() -> Result<(), String> {
         if hwnd.is_null() {
             return Err("CreateWindowExW failed".to_string());
         }
+        (*GLOBAL_RUNTIME).media.set_target_hwnd(hwnd as u64);
         let _ = SetMenu(hwnd, menu_bar);
         sync_menu_checks(hwnd, &*GLOBAL_RUNTIME);
-
-        let dark_on: BOOL = 1;
-        let _ = DwmSetWindowAttribute(
-            hwnd,
-            DWMWA_USE_IMMERSIVE_DARK_MODE,
-            &dark_on as *const _ as *const c_void,
-            std::mem::size_of::<BOOL>() as DWORD,
-        );
+        sync_dwm_theme(hwnd, &(*GLOBAL_RUNTIME).app.theme_mode);
 
         ShowWindow(hwnd, 5);
         UpdateWindow(hwnd);
@@ -1017,6 +1151,52 @@ unsafe fn import_from_clipboard(hwnd: HWND, rt: &mut WinRuntime) {
         }
     } else if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
         import_m3u_url_blocking(rt, "Imported URL", trimmed, None);
+    } else if trimmed.contains('|') && !trimmed.contains('\n') {
+        let parts: Vec<&str> = trimmed.split('|').map(str::trim).collect();
+        let proto = parts.first().copied().unwrap_or("webdav");
+        let name = parts.get(1).copied().unwrap_or("Share");
+        let url = parts.get(2).copied().unwrap_or("");
+        let token = parts.get(3).copied().filter(|s| !s.is_empty());
+        if !url.is_empty() {
+            let share_opt = rt.app.store.lock().ok().and_then(|g| {
+                g.upsert_media_share(None, name, proto, url, None, token, Some("/"), false)
+                    .ok()
+            });
+            if let Some(share) = share_opt {
+                if let Ok(g) = rt.app.store.lock() {
+                    let _ = scan_share_into_store(&g, share.id);
+                }
+                rt.app.workspace_mode = WorkspaceMode::Shares;
+                rt.app.reload_universal_lists();
+                rt.show_toast(format!("Added & scanned share '{}'", share.name));
+            }
+        }
+    } else if trimmed.starts_with("file://")
+        || trimmed.as_bytes().get(1) == Some(&b':')
+        || trimmed.starts_with("\\\\")
+    {
+        let p_str = trimmed.strip_prefix("file:///").unwrap_or(trimmed);
+        let p = PathBuf::from(p_str);
+        if p.is_dir() {
+            let toast = rt.app.store.lock().ok().map(|g| {
+                let count = scan_local_directory(&g, None, &p, 0).unwrap_or(0);
+                format!("Scanned {} media item(s)", count)
+            });
+            if let Some(msg) = toast {
+                rt.show_toast(msg);
+            }
+        } else {
+            let toast = rt.app.store.lock().ok().and_then(|g| {
+                g.import_local_media_path(p_str, None)
+                    .ok()
+                    .map(|item| format!("Added '{}' to Library", item.title))
+            });
+            if let Some(msg) = toast {
+                rt.show_toast(msg);
+            }
+        }
+        rt.app.workspace_mode = WorkspaceMode::Library;
+        rt.app.reload_universal_lists();
     }
 }
 
@@ -1097,6 +1277,69 @@ unsafe extern "system" fn wnd_proc(
             let cmd_id = w_param & 0xFFFF;
             match cmd_id {
                 IDM_IMPORT_CLIPBOARD => import_from_clipboard(hwnd, rt),
+                IDM_BACKUP_EXPORT => {
+                    let bp = default_windows_backup_path();
+                    let inbox = default_windows_inbox_dir();
+                    if let Some(m) = rt.app.activate_settings_row(2, &bp, &inbox) {
+                        rt.show_toast(m);
+                    }
+                }
+                IDM_BACKUP_RESTORE => {
+                    let bp = default_windows_backup_path();
+                    let inbox = default_windows_inbox_dir();
+                    if let Some(m) = rt.app.activate_settings_row(3, &bp, &inbox) {
+                        rt.show_toast(m);
+                    }
+                    sync_media_preferences(rt);
+                    sync_dwm_theme(hwnd, &rt.app.theme_mode);
+                }
+                IDM_MODE_LIBRARY => {
+                    rt.app.workspace_mode = WorkspaceMode::Library;
+                    rt.app.channel_scroll = 0;
+                    rt.app.reload_universal_lists();
+                }
+                IDM_MODE_LIVETV => {
+                    rt.app.workspace_mode = WorkspaceMode::LiveTv;
+                    rt.app.channel_scroll = 0;
+                    rt.app.reload_channels();
+                }
+                IDM_MODE_GUIDE => {
+                    rt.app.workspace_mode = WorkspaceMode::TvGuide;
+                    rt.app.channel_scroll = 0;
+                    rt.app.reload_universal_lists();
+                }
+                IDM_MODE_SHARES => {
+                    rt.app.workspace_mode = WorkspaceMode::Shares;
+                    rt.app.channel_scroll = 0;
+                    rt.app.reload_universal_lists();
+                }
+                IDM_MODE_PLUGINS => {
+                    rt.app.workspace_mode = WorkspaceMode::Plugins;
+                    rt.app.channel_scroll = 0;
+                    rt.app.reload_universal_lists();
+                }
+                IDM_MODE_SETTINGS => {
+                    rt.app.workspace_mode = WorkspaceMode::Settings;
+                    rt.app.channel_scroll = 0;
+                }
+                IDM_TOGGLE_PIP => toggle_pip_mini(hwnd, rt),
+                IDM_CYCLE_ENGINE => {
+                    let bp = default_windows_backup_path();
+                    let inbox = default_windows_inbox_dir();
+                    if let Some(m) = rt.app.activate_settings_row(4, &bp, &inbox) {
+                        rt.show_toast(m);
+                    }
+                    rt.media.set_engine_preference(&rt.app.engine_preference);
+                    rt.restart_current_stream(false);
+                }
+                IDM_CYCLE_THEME => {
+                    let bp = default_windows_backup_path();
+                    let inbox = default_windows_inbox_dir();
+                    if let Some(m) = rt.app.activate_settings_row(10, &bp, &inbox) {
+                        rt.show_toast(m);
+                    }
+                    sync_dwm_theme(hwnd, &rt.app.theme_mode);
+                }
                 IDM_PLAY_PAUSE => {
                     rt.app.is_playing = !rt.app.is_playing;
                     rt.media.set_paused(!rt.app.is_playing);
@@ -1332,6 +1575,33 @@ unsafe extern "system" fn wnd_proc(
                     rt.ui_toast = None;
                 }
             }
+            for cmd in rt.app.poll_send_to_tv_commands() {
+                match cmd.kind.as_str() {
+                    "play_url" => {
+                        if let Some(url) = cmd.url {
+                            let title = cmd.title.unwrap_or_else(|| "Send to TV".to_string());
+                            rt.app.selected_channel_id = None;
+                            rt.app.active_media_title = Some(title.clone());
+                            rt.app.is_playing = true;
+                            rt.media.set_network_policy(rt.app.network_policy());
+                            rt.media.start(url, None, None);
+                            rt.show_toast(format!("Send to TV: {}", title));
+                        }
+                    }
+                    "reload_catalog" | "reload_library" | "restore_backup" => {
+                        rt.app.reload_all();
+                        if let Some(msg) = cmd.message {
+                            rt.show_toast(msg);
+                        }
+                    }
+                    "toast" => {
+                        if let Some(msg) = cmd.message {
+                            rt.show_toast(msg);
+                        }
+                    }
+                    _ => {}
+                }
+            }
             for eff in rt.app.poll_mcp_effects() {
                 match eff {
                     WinMcpEffect::StartRoutes {
@@ -1360,6 +1630,9 @@ unsafe extern "system" fn wnd_proc(
                     }
                     WinMcpEffect::SetSubtitleDelayMs(ms) => {
                         rt.media.set_subtitle_delay_ms(ms);
+                    }
+                    WinMcpEffect::SetEnginePreference(eng) => {
+                        rt.media.set_engine_preference(&eng);
                     }
                     WinMcpEffect::SetHdrPreference(code) => {
                         rt.media.set_hdr_preference(&code);
@@ -1392,9 +1665,17 @@ unsafe extern "system" fn wnd_proc(
         }
         WM_MOUSEWHEEL => {
             let delta = ((w_param >> 16) as i16) as i32;
-            if delta < 0 && rt.app.channel_scroll + 1 < rt.app.channels.len() {
+            let count = match rt.app.workspace_mode {
+                WorkspaceMode::LiveTv => rt.app.channels.len(),
+                WorkspaceMode::Library => rt.app.media_items.len(),
+                WorkspaceMode::TvGuide => rt.app.tv_guide_rows.len(),
+                WorkspaceMode::Shares => rt.app.shares.len(),
+                WorkspaceMode::Plugins => rt.app.plugins.len(),
+                WorkspaceMode::Settings => 22,
+            };
+            if delta < 0 && rt.app.channel_scroll + 1 < count {
                 rt.app.channel_scroll =
-                    (rt.app.channel_scroll + 3).min(rt.app.channels.len().saturating_sub(1));
+                    (rt.app.channel_scroll + 3).min(count.saturating_sub(1));
             } else if delta > 0 {
                 rt.app.channel_scroll = rt.app.channel_scroll.saturating_sub(3);
             }
@@ -1414,7 +1695,38 @@ unsafe extern "system" fn wnd_proc(
                 rt.app.show_epg,
             );
 
-            if !rt.app.is_fullscreen && rt.add_btn_rect.contains(mx, my) {
+            if !rt.app.is_fullscreen && layout.tab_bar.contains(mx, my) {
+                let pip_rect = RectI32 {
+                    x: layout.tab_bar.w - 86,
+                    y: 4,
+                    w: 76,
+                    h: 28,
+                };
+                if pip_rect.contains(mx, my) {
+                    toggle_pip_mini(hwnd, rt);
+                } else {
+                    let tab_idx = ((mx - 8) / 104).max(0);
+                    let mode_opt = match tab_idx {
+                        0 => Some(WorkspaceMode::Library),
+                        1 => Some(WorkspaceMode::LiveTv),
+                        2 => Some(WorkspaceMode::TvGuide),
+                        3 => Some(WorkspaceMode::Shares),
+                        4 => Some(WorkspaceMode::Plugins),
+                        5 => Some(WorkspaceMode::Settings),
+                        _ => None,
+                    };
+                    if let Some(m) = mode_opt {
+                        rt.app.workspace_mode = m;
+                        rt.app.channel_scroll = 0;
+                        rt.app.is_searching = false;
+                        if m == WorkspaceMode::LiveTv {
+                            rt.app.reload_channels();
+                        } else {
+                            rt.app.reload_universal_lists();
+                        }
+                    }
+                }
+            } else if !rt.app.is_fullscreen && rt.add_btn_rect.contains(mx, my) {
                 import_from_clipboard(hwnd, rt);
             } else if !rt.app.is_fullscreen && rt.mcp_btn_rect.contains(mx, my) {
                 rt.app.toggle_mcp_server();
@@ -1423,7 +1735,7 @@ unsafe extern "system" fn wnd_proc(
                 }
                 sync_menu_checks(hwnd, rt);
             } else if !rt.app.is_fullscreen && layout.sidebar.contains(mx, my) {
-                let rel_y = my - 126;
+                let rel_y = my - (layout.sidebar.y + 126);
                 if rel_y >= 0 {
                     let row = (rel_y / 30) as usize;
                     match row {
@@ -1435,23 +1747,111 @@ unsafe extern "system" fn wnd_proc(
                             }
                         }
                     }
+                    rt.app.workspace_mode = WorkspaceMode::LiveTv;
                     rt.app.reload_channels();
                 }
             } else if !rt.app.is_fullscreen && layout.channel_list.contains(mx, my) {
-                if my < 44 {
+                let local_y = my - layout.channel_list.y;
+                if local_y < 44 {
                     rt.app.is_searching = true;
                 } else {
                     rt.app.is_searching = false;
-                    let idx = rt.app.channel_scroll + ((my - 48) / 46).max(0) as usize;
-                    if rt.app.select_channel_index(idx).is_some() {
-                        rt.media.set_network_policy(rt.app.network_policy());
-                        rt.media.start_routes(
-                            rt.app.active_routes.clone(),
-                            rt.app.active_route_idx,
-                            true,
-                        );
+                    let idx = rt.app.channel_scroll + ((local_y - 48) / 46).max(0) as usize;
+                    match rt.app.workspace_mode {
+                        WorkspaceMode::LiveTv => {
+                            if rt.app.select_channel_index(idx).is_some() {
+                                rt.app.active_media_title = None;
+                                rt.media.set_network_policy(rt.app.network_policy());
+                                rt.media.start_routes(
+                                    rt.app.active_routes.clone(),
+                                    rt.app.active_route_idx,
+                                    true,
+                                );
+                            }
+                        }
+                        WorkspaceMode::Library => {
+                            if let Some(item) = rt.app.media_items.get(idx).cloned() {
+                                rt.app.selected_channel_id = None;
+                                rt.app.active_media_title = Some(item.title.clone());
+                                rt.app.is_playing = true;
+                                rt.media.set_network_policy(rt.app.network_policy());
+                                rt.media.start(item.stream_url, None, None);
+                                rt.show_toast(format!("Playing Media: {}", item.title));
+                            }
+                        }
+                        WorkspaceMode::TvGuide => {
+                            if let Some(row) = rt.app.tv_guide_rows.get(idx).cloned() {
+                                if rt.app.select_channel_by_id(row.channel.id, None).is_some() {
+                                    rt.app.active_media_title = None;
+                                    rt.media.set_network_policy(rt.app.network_policy());
+                                    rt.media.start_routes(
+                                        rt.app.active_routes.clone(),
+                                        rt.app.active_route_idx,
+                                        true,
+                                    );
+                                }
+                            }
+                        }
+                        WorkspaceMode::Shares => {
+                            if let Some(share) = rt.app.shares.get(idx).cloned() {
+                                let toast = rt.app.store.lock().ok().map(|g| {
+                                    match scan_share_into_store(&g, share.id) {
+                                        Ok(sum) => format!(
+                                            "Scanned '{}' -> {} items",
+                                            share.name, sum.items_indexed
+                                        ),
+                                        Err(e) => format!("Share scan error: {}", e),
+                                    }
+                                });
+                                if let Some(msg) = toast {
+                                    rt.show_toast(msg);
+                                }
+                                rt.app.reload_universal_lists();
+                            }
+                        }
+                        WorkspaceMode::Plugins => {
+                            if let Some(p) = rt.app.plugins.get(idx).cloned() {
+                                if let Ok(g) = rt.app.store.lock() {
+                                    let _ = g.set_plugin_enabled(&p.identifier, !p.enabled);
+                                }
+                                rt.app.reload_universal_lists();
+                                rt.show_toast(format!(
+                                    "Plugin '{}' -> {}",
+                                    p.name,
+                                    if !p.enabled { "ON" } else { "OFF" }
+                                ));
+                            }
+                        }
+                        WorkspaceMode::Settings => {
+                            let bp = default_windows_backup_path();
+                            let inbox = default_windows_inbox_dir();
+                            if let Some(msg) = rt.app.activate_settings_row(idx, &bp, &inbox) {
+                                rt.show_toast(msg);
+                            }
+                            sync_media_preferences(rt);
+                            sync_dwm_theme(hwnd, &rt.app.theme_mode);
+                            sync_menu_checks(hwnd, rt);
+                        }
                     }
                 }
+            } else if !rt.app.is_fullscreen {
+                if let Some(epg_r) = layout.epg_panel {
+                    if epg_r.contains(mx, my) {
+                        let ey = my - (epg_r.y + 48);
+                        if ey >= 0 {
+                            let idx = (ey / 28) as usize;
+                            if let Some(prog) = rt.app.schedule.get(idx).cloned() {
+                                if let Some(cu_url) = prog.catchup_url {
+                                    rt.app.is_playing = true;
+                                    rt.media.set_network_policy(rt.app.network_policy());
+                                    rt.media.start(cu_url, None, None);
+                                    rt.show_toast(format!("Catch-up: {}", prog.title));
+                                }
+                            }
+                        }
+                    }
+                }
+                rt.app.is_searching = false;
             } else {
                 rt.app.is_searching = false;
             }
@@ -1463,11 +1863,19 @@ unsafe extern "system" fn wnd_proc(
                 let ch = (w_param as u32) as u16;
                 if ch == (VK_BACK as u16) {
                     rt.app.search_query.pop();
-                    rt.app.reload_channels();
+                    if rt.app.workspace_mode == WorkspaceMode::Library {
+                        rt.app.reload_universal_lists();
+                    } else {
+                        rt.app.reload_channels();
+                    }
                 } else if ch >= 32 {
                     if let Some(c) = char::from_u32(ch as u32) {
                         rt.app.search_query.push(c);
-                        rt.app.reload_channels();
+                        if rt.app.workspace_mode == WorkspaceMode::Library {
+                            rt.app.reload_universal_lists();
+                        } else {
+                            rt.app.reload_channels();
+                        }
                     }
                 }
                 InvalidateRect(hwnd, ptr::null(), 0);
@@ -1482,6 +1890,7 @@ unsafe extern "system" fn wnd_proc(
                 rt.app.is_searching = false;
                 rt.app.search_query.clear();
                 rt.app.reload_channels();
+                rt.app.reload_universal_lists();
                 InvalidateRect(hwnd, ptr::null(), 0);
                 return 0;
             }
@@ -1490,6 +1899,7 @@ unsafe extern "system" fn wnd_proc(
                     'O' | 'V' => import_from_clipboard(hwnd, rt),
                     'G' => rt.app.show_epg = !rt.app.show_epg,
                     'I' => rt.app.show_hud = !rt.app.show_hud,
+                    'P' => toggle_pip_mini(hwnd, rt),
                     'M' if shift => {
                         rt.app.toggle_mcp_server();
                         sync_menu_checks(hwnd, rt);
@@ -1562,6 +1972,7 @@ unsafe extern "system" fn wnd_proc(
             0
         }
         WM_DESTROY => {
+            rt.app.set_send_to_tv_enabled(false, default_windows_inbox_dir());
             rt.app.set_mcp_enabled(false);
             rt.media.stop();
             PostQuitMessage(0);
@@ -1573,26 +1984,82 @@ unsafe extern "system" fn wnd_proc(
 
 unsafe fn paint_workspace(hdc: HDC, rt: &WinRuntime, w: i32, h: i32) {
     let layout = compute_workspace_layout(w, h, rt.app.is_fullscreen, rt.app.show_epg);
+    let pal = theme_palette(&rt.app.theme_mode);
 
-    fill_solid(hdc, RectI32 { x: 0, y: 0, w, h }, rgb(9, 11, 17));
+    fill_solid(hdc, RectI32 { x: 0, y: 0, w, h }, pal.window_bg);
 
     if !rt.app.is_fullscreen {
+        // 0. Top Workspace Tab Bar
+        fill_solid(hdc, layout.tab_bar, pal.tabbar_bg);
+        let tabs: [(WorkspaceMode, &str); 6] = [
+            (WorkspaceMode::Library, "Library"),
+            (WorkspaceMode::LiveTv, "Live TV"),
+            (WorkspaceMode::TvGuide, "TV Guide"),
+            (WorkspaceMode::Shares, "Shares"),
+            (WorkspaceMode::Plugins, "Plugins"),
+            (WorkspaceMode::Settings, "Settings"),
+        ];
+        for (i, (mode, label)) in tabs.iter().enumerate() {
+            let r = RectI32 {
+                x: 8 + (i as i32) * 104,
+                y: 4,
+                w: 98,
+                h: 28,
+            };
+            if rt.app.workspace_mode == *mode {
+                fill_solid(hdc, r, pal.accent);
+                draw_text_aligned(
+                    hdc,
+                    rt.font_bold,
+                    label,
+                    r,
+                    rgb(255, 255, 255),
+                    DT_SINGLELINE | DT_CENTER | DT_VCENTER | DT_NOPREFIX,
+                );
+            } else {
+                draw_text_aligned(
+                    hdc,
+                    rt.font_body,
+                    label,
+                    r,
+                    pal.text_secondary,
+                    DT_SINGLELINE | DT_CENTER | DT_VCENTER | DT_NOPREFIX,
+                );
+            }
+        }
+        let pip_r = RectI32 {
+            x: layout.tab_bar.w - 86,
+            y: 4,
+            w: 76,
+            h: 28,
+        };
+        fill_solid(hdc, pip_r, pal.card_sel_bg);
+        draw_text_aligned(
+            hdc,
+            rt.font_bold,
+            "PiP",
+            pip_r,
+            rgb(255, 255, 255),
+            DT_SINGLELINE | DT_CENTER | DT_VCENTER | DT_NOPREFIX,
+        );
+
         // 1. Sidebar
-        fill_solid(hdc, layout.sidebar, rgb(14, 18, 28));
+        fill_solid(hdc, layout.sidebar, pal.sidebar_bg);
+        let sy0 = layout.sidebar.y;
         draw_text_line(
             hdc,
             rt.font_title,
-            "Ferrite",
+            "Ferrite v0.3",
             RectI32 {
                 x: 16,
-                y: 12,
+                y: sy0 + 12,
                 w: 180,
                 h: 30,
             },
-            rgb(248, 250, 252),
+            pal.text_primary,
         );
 
-        fill_solid(hdc, rt.add_btn_rect, rgb(37, 99, 235));
+        fill_solid(hdc, rt.add_btn_rect, pal.accent);
         draw_text_line(
             hdc,
             rt.font_bold,
@@ -1619,7 +2086,7 @@ unsafe fn paint_workspace(hdc: HDC, rt: &WinRuntime, w: i32, h: i32) {
         fill_solid(hdc, rt.mcp_btn_rect, mcp_bg);
         draw_text_line(hdc, rt.font_mono, &mcp_lbl, rt.mcp_btn_rect, mcp_fg);
 
-        let mut sy = 126;
+        let mut sy = sy0 + 126;
         if rt.app.filter == SidebarFilter::All {
             fill_solid(
                 hdc,
@@ -1642,7 +2109,7 @@ unsafe fn paint_workspace(hdc: HDC, rt: &WinRuntime, w: i32, h: i32) {
                 w: 180,
                 h: 28,
             },
-            rgb(226, 232, 240),
+            pal.text_primary,
         );
         sy += 30;
 
@@ -1699,16 +2166,17 @@ unsafe fn paint_workspace(hdc: HDC, rt: &WinRuntime, w: i32, h: i32) {
                     w: 180,
                     h: 28,
                 },
-                rgb(148, 163, 184),
+                pal.text_secondary,
             );
             sy += 30;
         }
 
-        // 2. FTS5 Channel List Column
-        fill_solid(hdc, layout.channel_list, rgb(18, 23, 35));
+        // 2. Active Workspace Pane Column
+        fill_solid(hdc, layout.channel_list, pal.list_bg);
+        let ly0 = layout.channel_list.y;
         let search_rect = RectI32 {
             x: layout.channel_list.x + 10,
-            y: 8,
+            y: ly0 + 8,
             w: layout.channel_list.w - 20,
             h: 30,
         };
@@ -1721,8 +2189,16 @@ unsafe fn paint_workspace(hdc: HDC, rt: &WinRuntime, w: i32, h: i32) {
                 rgb(28, 35, 52)
             },
         );
+        let placeholder = match rt.app.workspace_mode {
+            WorkspaceMode::LiveTv => "  Search channels & groups (Ctrl+F)…",
+            WorkspaceMode::Library => "  Search Media Library (Ctrl+F)…",
+            WorkspaceMode::TvGuide => "  2D TV Guide (click row to tune)",
+            WorkspaceMode::Shares => "  Files & Shares (click to scan)",
+            WorkspaceMode::Plugins => "  IINA-style Plugins (click to toggle)",
+            WorkspaceMode::Settings => "  Settings (click row to toggle/run)",
+        };
         let search_text = if rt.app.search_query.is_empty() {
-            "  Search channels & groups (Ctrl+F)…"
+            placeholder
         } else {
             &rt.app.search_query
         };
@@ -1740,83 +2216,253 @@ unsafe fn paint_workspace(hdc: HDC, rt: &WinRuntime, w: i32, h: i32) {
         );
 
         let now_ts = WinAppState::unix_now();
-        let mut cy = 48;
-        for ch in rt.app.channels.iter().skip(rt.app.channel_scroll) {
-            if cy + 44 > h {
-                break;
+        let mut cy = ly0 + 48;
+        match rt.app.workspace_mode {
+            WorkspaceMode::LiveTv => {
+                for ch in rt.app.channels.iter().skip(rt.app.channel_scroll) {
+                    if cy + 44 > h {
+                        break;
+                    }
+                    let is_cur = rt.app.selected_channel_id == Some(ch.id);
+                    if is_cur {
+                        fill_solid(
+                            hdc,
+                            RectI32 {
+                                x: layout.channel_list.x + 6,
+                                y: cy,
+                                w: layout.channel_list.w - 12,
+                                h: 42,
+                            },
+                            pal.card_sel_bg,
+                        );
+                    }
+                    let title = format!(
+                        "{}{}{}",
+                        ch.name,
+                        if ch.is_favorite { " ★" } else { "" },
+                        if ch.has_catchup { " ↺" } else { "" }
+                    );
+                    draw_text_line(
+                        hdc,
+                        rt.font_bold,
+                        &title,
+                        RectI32 {
+                            x: layout.channel_list.x + 14,
+                            y: cy + 2,
+                            w: layout.channel_list.w - 28,
+                            h: 20,
+                        },
+                        if is_cur { rgb(255, 255, 255) } else { pal.text_primary },
+                    );
+                    let sub = if let Some(np) = rt.app.now_playing.get(&ch.id) {
+                        let pct = np.progress(now_ts);
+                        let bar_w = ((layout.channel_list.w - 28) as f64 * pct) as i32;
+                        fill_solid(
+                            hdc,
+                            RectI32 {
+                                x: layout.channel_list.x + 14,
+                                y: cy + 38,
+                                w: bar_w.max(2),
+                                h: 2,
+                            },
+                            rgb(56, 189, 248),
+                        );
+                        np.title.as_str()
+                    } else {
+                        ch.group_name.as_str()
+                    };
+                    draw_text_line(
+                        hdc,
+                        rt.font_body,
+                        sub,
+                        RectI32 {
+                            x: layout.channel_list.x + 14,
+                            y: cy + 20,
+                            w: layout.channel_list.w - 28,
+                            h: 17,
+                        },
+                        if is_cur { rgb(224, 242, 254) } else { pal.text_secondary },
+                    );
+                    cy += 46;
+                }
             }
-            let is_cur = rt.app.selected_channel_id == Some(ch.id);
-            if is_cur {
-                fill_solid(
-                    hdc,
-                    RectI32 {
-                        x: layout.channel_list.x + 6,
-                        y: cy,
-                        w: layout.channel_list.w - 12,
-                        h: 42,
-                    },
-                    rgb(29, 78, 216),
-                );
+            WorkspaceMode::Library => {
+                for item in rt.app.media_items.iter().skip(rt.app.channel_scroll) {
+                    if cy + 44 > h {
+                        break;
+                    }
+                    let yr = item.year.map(|y| format!(" ({})", y)).unwrap_or_default();
+                    let ext = item.container_ext.as_deref().unwrap_or("MEDIA").to_uppercase();
+                    let hdr = item.hdr_tag.as_deref().unwrap_or("");
+                    draw_text_line(
+                        hdc,
+                        rt.font_bold,
+                        &format!("{}{}", item.title, yr),
+                        RectI32 {
+                            x: layout.channel_list.x + 14,
+                            y: cy + 2,
+                            w: layout.channel_list.w - 28,
+                            h: 20,
+                        },
+                        pal.text_primary,
+                    );
+                    draw_text_line(
+                        hdc,
+                        rt.font_body,
+                        &format!("{}  {}", ext, hdr),
+                        RectI32 {
+                            x: layout.channel_list.x + 14,
+                            y: cy + 20,
+                            w: layout.channel_list.w - 28,
+                            h: 17,
+                        },
+                        pal.text_secondary,
+                    );
+                    cy += 46;
+                }
             }
-            let title = format!(
-                "{}{}{}",
-                ch.name,
-                if ch.is_favorite { " ★" } else { "" },
-                if ch.has_catchup { " ↺" } else { "" }
-            );
-            draw_text_line(
-                hdc,
-                rt.font_bold,
-                &title,
-                RectI32 {
-                    x: layout.channel_list.x + 14,
-                    y: cy + 2,
-                    w: layout.channel_list.w - 28,
-                    h: 20,
-                },
-                rgb(248, 250, 252),
-            );
-
-            let sub = if let Some(np) = rt.app.now_playing.get(&ch.id) {
-                let pct = np.progress(now_ts);
-                let bar_w = ((layout.channel_list.w - 28) as f64 * pct) as i32;
-                fill_solid(
-                    hdc,
-                    RectI32 {
-                        x: layout.channel_list.x + 14,
-                        y: cy + 38,
-                        w: bar_w.max(2),
-                        h: 2,
-                    },
-                    rgb(56, 189, 248),
-                );
-                np.title.as_str()
-            } else {
-                ch.group_name.as_str()
-            };
-            draw_text_line(
-                hdc,
-                rt.font_body,
-                sub,
-                RectI32 {
-                    x: layout.channel_list.x + 14,
-                    y: cy + 20,
-                    w: layout.channel_list.w - 28,
-                    h: 17,
-                },
-                rgb(148, 163, 184),
-            );
-            cy += 46;
+            WorkspaceMode::TvGuide => {
+                for row in rt.app.tv_guide_rows.iter().skip(rt.app.channel_scroll) {
+                    if cy + 44 > h {
+                        break;
+                    }
+                    draw_text_line(
+                        hdc,
+                        rt.font_bold,
+                        &row.channel.name,
+                        RectI32 {
+                            x: layout.channel_list.x + 14,
+                            y: cy + 2,
+                            w: layout.channel_list.w - 28,
+                            h: 20,
+                        },
+                        pal.text_primary,
+                    );
+                    let slots = if row.programmes.is_empty() {
+                        "No schedule".to_string()
+                    } else {
+                        row.programmes
+                            .iter()
+                            .take(2)
+                            .map(|p| format!("{} {}", format_hhmm(p.start_ts), p.title))
+                            .collect::<Vec<_>>()
+                            .join(" | ")
+                    };
+                    draw_text_line(
+                        hdc,
+                        rt.font_body,
+                        &slots,
+                        RectI32 {
+                            x: layout.channel_list.x + 14,
+                            y: cy + 20,
+                            w: layout.channel_list.w - 28,
+                            h: 17,
+                        },
+                        pal.text_secondary,
+                    );
+                    cy += 46;
+                }
+            }
+            WorkspaceMode::Shares => {
+                for s in rt.app.shares.iter().skip(rt.app.channel_scroll) {
+                    if cy + 44 > h {
+                        break;
+                    }
+                    draw_text_line(
+                        hdc,
+                        rt.font_bold,
+                        &format!("[{}] {}", s.protocol.to_uppercase(), s.name),
+                        RectI32 {
+                            x: layout.channel_list.x + 14,
+                            y: cy + 2,
+                            w: layout.channel_list.w - 28,
+                            h: 20,
+                        },
+                        pal.text_primary,
+                    );
+                    draw_text_line(
+                        hdc,
+                        rt.font_body,
+                        &format!("{} items · {}", s.item_count, s.endpoint_url),
+                        RectI32 {
+                            x: layout.channel_list.x + 14,
+                            y: cy + 20,
+                            w: layout.channel_list.w - 28,
+                            h: 17,
+                        },
+                        pal.text_secondary,
+                    );
+                    cy += 46;
+                }
+            }
+            WorkspaceMode::Plugins => {
+                for p in rt.app.plugins.iter().skip(rt.app.channel_scroll) {
+                    if cy + 44 > h {
+                        break;
+                    }
+                    let bullet = if p.enabled { "●" } else { "○" };
+                    draw_text_line(
+                        hdc,
+                        rt.font_bold,
+                        &format!("{} {} v{}", bullet, p.name, p.version),
+                        RectI32 {
+                            x: layout.channel_list.x + 14,
+                            y: cy + 2,
+                            w: layout.channel_list.w - 28,
+                            h: 20,
+                        },
+                        pal.text_primary,
+                    );
+                    draw_text_line(
+                        hdc,
+                        rt.font_body,
+                        &p.description,
+                        RectI32 {
+                            x: layout.channel_list.x + 14,
+                            y: cy + 20,
+                            w: layout.channel_list.w - 28,
+                            h: 17,
+                        },
+                        pal.text_secondary,
+                    );
+                    cy += 46;
+                }
+            }
+            WorkspaceMode::Settings => {
+                let bp = default_windows_backup_path();
+                let bp_disp = bp.to_string_lossy();
+                let rows = rt
+                    .app
+                    .settings_rows(WinHybridMediaController::mpv_available(), &bp_disp);
+                for line in rows.iter().skip(rt.app.channel_scroll) {
+                    if cy + 44 > h {
+                        break;
+                    }
+                    draw_text_line(
+                        hdc,
+                        rt.font_bold,
+                        line,
+                        RectI32 {
+                            x: layout.channel_list.x + 14,
+                            y: cy + 10,
+                            w: layout.channel_list.w - 28,
+                            h: 22,
+                        },
+                        pal.text_primary,
+                    );
+                    cy += 46;
+                }
+            }
         }
     }
 
     // 3. Video Stage
-    fill_solid(hdc, layout.video_stage, rgb(4, 6, 10));
-    if rt.app.selected_channel_id.is_none() {
+    fill_solid(hdc, layout.video_stage, pal.stage_bg);
+    if rt.app.selected_channel_id.is_none() && rt.app.active_media_title.is_none() {
         draw_text_line(
             hdc,
             rt.font_title,
-            "Copy an M3U URL or Xtream URI and press Ctrl+O to watch",
+            "Copy an M3U, Xtream, share spec, or local path and press Ctrl+O",
             RectI32 {
                 x: layout.video_stage.x + 32,
                 y: layout.video_stage.y + layout.video_stage.h / 2 - 16,
@@ -1909,15 +2555,20 @@ unsafe fn paint_workspace(hdc: HDC, rt: &WinRuntime, w: i32, h: i32) {
     }
 
     // 4. Control Bar
-    fill_solid(hdc, layout.control_bar, rgb(15, 23, 42));
+    fill_solid(hdc, layout.control_bar, pal.control_bg);
     let cur_name = rt
         .app
-        .selected_channel_id
-        .and_then(|cid| rt.app.channels.iter().find(|c| c.id == cid))
-        .map(|c| c.name.as_str())
+        .active_media_title
+        .as_deref()
+        .or_else(|| {
+            rt.app
+                .selected_channel_id
+                .and_then(|cid| rt.app.channels.iter().find(|c| c.id == cid))
+                .map(|c| c.name.as_str())
+        })
         .unwrap_or("No Channel Selected");
     let ctrl_line = format!(
-        "{}  {}   ·   ↑/↓ Zap   Space Play   C Subtitles   F Fav   Playback/Cast/Network Menus   F11 Fullscreen",
+        "{}  {}   ·   ↑/↓ Zap   Space Play   C Subtitles   F Fav   Ctrl+P PiP   F11 Fullscreen",
         if rt.app.is_playing { "❚❚" } else { "▶" },
         cur_name
     );
@@ -1931,25 +2582,25 @@ unsafe fn paint_workspace(hdc: HDC, rt: &WinRuntime, w: i32, h: i32) {
             w: layout.control_bar.w - 32,
             h: layout.control_bar.h,
         },
-        rgb(226, 232, 240),
+        pal.text_primary,
     );
 
     // 5. EPG & Catch-up Panel
     if let Some(epg_r) = layout.epg_panel {
-        fill_solid(hdc, epg_r, rgb(14, 18, 28));
+        fill_solid(hdc, epg_r, pal.sidebar_bg);
         draw_text_line(
             hdc,
             rt.font_bold,
             "Programme Guide & Catch-up",
             RectI32 {
                 x: epg_r.x + 14,
-                y: 12,
+                y: epg_r.y + 12,
                 w: epg_r.w - 28,
                 h: 24,
             },
-            rgb(248, 250, 252),
+            pal.text_primary,
         );
-        let mut ey = 48;
+        let mut ey = epg_r.y + 48;
         for p in &rt.app.schedule {
             if ey + 36 > h {
                 break;
@@ -1974,7 +2625,7 @@ unsafe fn paint_workspace(hdc: HDC, rt: &WinRuntime, w: i32, h: i32) {
                 if p.is_live {
                     rgb(56, 189, 248)
                 } else {
-                    rgb(203, 213, 225)
+                    pal.text_secondary
                 },
             );
             ey += 28;
@@ -1983,7 +2634,7 @@ unsafe fn paint_workspace(hdc: HDC, rt: &WinRuntime, w: i32, h: i32) {
 
     // 6. Diagnostics HUD
     if rt.app.show_hud && rt.app.hud.engine_label != "IDLE" {
-        fill_solid(hdc, layout.hud_box, rgb(17, 24, 39));
+        fill_solid(hdc, layout.hud_box, pal.hud_bg);
         let zap = rt
             .app
             .hud

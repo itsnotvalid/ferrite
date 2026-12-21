@@ -16,9 +16,11 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use ferrite_core::{
-    build_xtream_api_urls, CastDevice, CastManager, CastProtocol, CatalogStore,
-    ChannelProgrammeRecord, ChannelRecord, GroupSummary, IpStackMode, McpPlayerSnapshot, McpServer,
-    NetworkPolicy, NowPlayingItem, StreamRoute,
+    build_xtream_api_urls, discover_ferrite_peers, pull_cloud_sync, push_cloud_sync,
+    push_payload_to_tv, scan_local_directory, scan_share_into_store, CastDevice, CastManager,
+    CastProtocol, CatalogStore, ChannelProgrammeRecord, ChannelRecord, GroupSummary, IpStackMode,
+    McpPlayerSnapshot, McpServer, MediaItemRecord, MediaShareRecord, NetworkPolicy, NowPlayingItem,
+    PluginRecord, SendToTvServer, StreamRoute, TvGuideChannelRow,
 };
 
 use crate::curl_net::http_get_bytes_with_policy;
@@ -182,6 +184,7 @@ impl GtkApi {
 
 const DARK_CINEMA_CSS: &str = "
 window { background-color: #090b11; color: #f1f5f9; }
+.tabbar { background-color: #0c1220; padding: 6px 10px; border-bottom: 1px solid #1e293b; }
 .sidebar { background-color: #0f172a; padding: 12px; }
 .channellist { background-color: #111827; padding: 10px; }
 .epgpanel { background-color: #0f172a; padding: 12px; }
@@ -190,6 +193,48 @@ window { background-color: #090b11; color: #f1f5f9; }
 .subtitlelabel { background-color: rgba(8, 12, 20, 0.78); color: #ffffff; font-weight: bold; font-size: 17px; padding: 8px 16px; border-radius: 8px; }
 .controlbar { background-color: #0f172a; padding: 8px 12px; }
 ";
+
+const AMOLED_BLACK_CSS: &str = "
+window { background-color: #000000; color: #f8fafc; }
+.tabbar { background-color: #000000; padding: 6px 10px; border-bottom: 1px solid #18181b; }
+.sidebar { background-color: #050507; padding: 12px; }
+.channellist { background-color: #09090b; padding: 10px; }
+.epgpanel { background-color: #050507; padding: 12px; }
+.videostage { background-color: #000000; }
+.hudlabel { background-color: #09090b; color: #f59e0b; font-family: monospace; font-size: 11px; padding: 8px 12px; border-radius: 8px; }
+.subtitlelabel { background-color: rgba(0, 0, 0, 0.85); color: #ffffff; font-weight: bold; font-size: 17px; padding: 8px 16px; border-radius: 8px; }
+.controlbar { background-color: #050507; padding: 8px 12px; }
+";
+
+const LIGHT_THEME_CSS: &str = "
+window { background-color: #f8fafc; color: #0f172a; }
+.tabbar { background-color: #e2e8f0; padding: 6px 10px; border-bottom: 1px solid #cbd5e1; }
+.sidebar { background-color: #f1f5f9; padding: 12px; }
+.channellist { background-color: #ffffff; padding: 10px; }
+.epgpanel { background-color: #f1f5f9; padding: 12px; }
+.videostage { background-color: #000000; }
+.hudlabel { background-color: #1e293b; color: #86efac; font-family: monospace; font-size: 11px; padding: 8px 12px; border-radius: 8px; }
+.subtitlelabel { background-color: rgba(15, 23, 42, 0.82); color: #ffffff; font-weight: bold; font-size: 17px; padding: 8px 16px; border-radius: 8px; }
+.controlbar { background-color: #e2e8f0; padding: 8px 12px; }
+";
+
+fn css_for_theme(theme_mode: &str) -> &'static str {
+    match theme_mode {
+        "amoled_black" => AMOLED_BLACK_CSS,
+        "light" => LIGHT_THEME_CSS,
+        _ => DARK_CINEMA_CSS,
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WorkspaceMode {
+    Library,
+    LiveTv,
+    TvGuide,
+    Shares,
+    Plugins,
+    Settings,
+}
 
 #[derive(Clone, PartialEq, Eq)]
 enum GroupFilter {
@@ -207,31 +252,52 @@ struct LinuxGuiContext {
     mcp_enabled: bool,
     mcp_port: u16,
     mcp_allow_lan: bool,
+    send_to_tv_server: Option<SendToTvServer>,
+    send_to_tv_enabled: bool,
+    send_to_tv_port: u16,
     player: LinuxHybridPlayer,
     is_playing: bool,
     background_play_offscreen: bool,
     paused_for_offscreen: bool,
+    pip_enabled: bool,
+    pip_compact_active: bool,
+    preview_enabled: bool,
+    theme_mode: String,
+    skip_intro_mode: String,
+    parental_controls_enabled: bool,
+    parental_max_rating: String,
     ip_stack_mode: String,
     smart_routing_enabled: bool,
     proxy_mode: String,
     proxy_url: String,
     no_proxy: String,
+    workspace_mode: WorkspaceMode,
     groups: Vec<GroupSummary>,
     filter: GroupFilter,
     search_query: String,
     channels: Vec<ChannelRecord>,
+    media_items: Vec<MediaItemRecord>,
+    tv_guide_rows: Vec<TvGuideChannelRow>,
+    shares: Vec<MediaShareRecord>,
+    plugins: Vec<PluginRecord>,
     now_playing: HashMap<i64, NowPlayingItem>,
     schedule: Vec<ChannelProgrammeRecord>,
     selected_channel_id: Option<i64>,
+    active_media_url: Option<String>,
+    active_media_title: Option<String>,
     active_route_idx: usize,
     show_hud: bool,
 
     // GTK widgets
     main_window: *mut GtkWidget,
+    css_provider: *mut c_void,
+    sidebar_box: *mut GtkWidget,
+    epg_box: *mut GtkWidget,
     import_entry: *mut GtkWidget,
     proxy_entry: *mut GtkWidget,
     mcp_button: *mut GtkWidget,
     search_entry: *mut GtkWidget,
+    pane_title_label: *mut GtkWidget,
     groups_listbox: *mut GtkWidget,
     channels_listbox: *mut GtkWidget,
     epg_listbox: *mut GtkWidget,
@@ -265,14 +331,76 @@ fn unix_now() -> i64 {
         .unwrap_or(0)
 }
 
-fn default_linux_db_path() -> PathBuf {
+fn default_linux_data_dir() -> PathBuf {
     let base = std::env::var_os("XDG_DATA_HOME")
         .map(PathBuf::from)
         .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".local/share")))
         .unwrap_or_else(|| PathBuf::from("/tmp"));
     let dir = base.join("ferrite");
     let _ = std::fs::create_dir_all(&dir);
-    dir.join("catalog.db")
+    dir
+}
+
+fn default_linux_db_path() -> PathBuf {
+    default_linux_data_dir().join("catalog.db")
+}
+
+fn default_linux_backup_path() -> PathBuf {
+    default_linux_data_dir().join("ferrite-backup.ferritebackup.json")
+}
+
+fn default_linux_inbox_dir() -> PathBuf {
+    let dir = default_linux_data_dir().join("inbox");
+    let _ = std::fs::create_dir_all(&dir);
+    dir
+}
+
+unsafe fn apply_linux_theme(gtk: &GtkApi, ctx: &LinuxGuiContext) {
+    if ctx.css_provider.is_null() {
+        return;
+    }
+    if let Ok(cs) = CString::new(css_for_theme(&ctx.theme_mode)) {
+        (gtk.gtk_css_provider_load_from_string)(ctx.css_provider, cs.as_ptr());
+    }
+}
+
+fn set_linux_send_to_tv_enabled(ctx: &mut LinuxGuiContext, enabled: bool) {
+    if !enabled {
+        if let Some(mut srv) = ctx.send_to_tv_server.take() {
+            srv.stop();
+        }
+        ctx.send_to_tv_enabled = false;
+        if let Ok(guard) = ctx.store.lock() {
+            let _ = guard.set_setting("send_to_tv_enabled", "false");
+        }
+        return;
+    }
+
+    if let Some(mut prev) = ctx.send_to_tv_server.take() {
+        prev.stop();
+    }
+    let host_label = std::env::var("HOSTNAME")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "Ferrite Linux".to_string());
+    match SendToTvServer::start(
+        Arc::clone(&ctx.store),
+        ctx.send_to_tv_port,
+        default_linux_inbox_dir(),
+        host_label,
+    ) {
+        Ok(srv) => {
+            ctx.send_to_tv_port = srv.port();
+            ctx.send_to_tv_enabled = true;
+            ctx.send_to_tv_server = Some(srv);
+            if let Ok(guard) = ctx.store.lock() {
+                let _ = guard.set_setting("send_to_tv_enabled", "true");
+            }
+        }
+        Err(_) => {
+            ctx.send_to_tv_enabled = false;
+        }
+    }
 }
 
 fn mcp_button_text(ctx: &LinuxGuiContext) -> String {
@@ -335,29 +463,50 @@ pub fn run_linux_desktop_app() -> Result<(), String> {
         mcp_enabled: false,
         mcp_port: settings.mcp_port,
         mcp_allow_lan: settings.mcp_allow_lan,
+        send_to_tv_server: None,
+        send_to_tv_enabled: false,
+        send_to_tv_port: settings.send_to_tv_port,
         player: LinuxHybridPlayer::new(),
         is_playing: false,
         background_play_offscreen: settings.background_play_offscreen,
         paused_for_offscreen: false,
+        pip_enabled: settings.pip_enabled,
+        pip_compact_active: false,
+        preview_enabled: settings.preview_enabled,
+        theme_mode: settings.theme_mode.clone(),
+        skip_intro_mode: settings.skip_intro_mode.clone(),
+        parental_controls_enabled: settings.parental_controls_enabled,
+        parental_max_rating: settings.parental_max_rating.clone(),
         ip_stack_mode: settings.ip_stack_mode.clone(),
         smart_routing_enabled: settings.smart_routing_enabled,
         proxy_mode: settings.proxy_mode.clone(),
         proxy_url: settings.proxy_url.clone().unwrap_or_default(),
         no_proxy: settings.no_proxy.clone(),
+        workspace_mode: WorkspaceMode::LiveTv,
         groups: Vec::new(),
         filter: GroupFilter::All,
         search_query: String::new(),
         channels: Vec::new(),
+        media_items: Vec::new(),
+        tv_guide_rows: Vec::new(),
+        shares: Vec::new(),
+        plugins: Vec::new(),
         now_playing: HashMap::new(),
         schedule: Vec::new(),
         selected_channel_id: None,
+        active_media_url: None,
+        active_media_title: None,
         active_route_idx: 0,
         show_hud: settings.show_diagnostics_hud,
         main_window: ptr::null_mut(),
+        css_provider: ptr::null_mut(),
+        sidebar_box: ptr::null_mut(),
+        epg_box: ptr::null_mut(),
         import_entry: ptr::null_mut(),
         proxy_entry: ptr::null_mut(),
         mcp_button: ptr::null_mut(),
         search_entry: ptr::null_mut(),
+        pane_title_label: ptr::null_mut(),
         groups_listbox: ptr::null_mut(),
         channels_listbox: ptr::null_mut(),
         epg_listbox: ptr::null_mut(),
@@ -368,6 +517,9 @@ pub fn run_linux_desktop_app() -> Result<(), String> {
     });
     ctx.player.set_hdr_preference(&settings.hdr_preference);
     ctx.player.set_decode_mode(&settings.decode_mode);
+    ctx.player.set_engine_preference(&settings.engine_preference);
+    ctx.player.set_audio_output_mode(&settings.audio_output_mode);
+    ctx.player.set_upscaling_mode(&settings.upscaling_mode);
     ctx.player.set_subtitles_enabled(settings.subtitles_enabled);
     ctx.player
         .set_subtitle_delay_ms(settings.subtitle_delay_ms as i32);
@@ -375,6 +527,9 @@ pub fn run_linux_desktop_app() -> Result<(), String> {
 
     if settings.mcp_enabled {
         set_linux_mcp_enabled(&mut ctx, true);
+    }
+    if settings.send_to_tv_enabled {
+        set_linux_send_to_tv_enabled(&mut ctx, true);
     }
 
     unsafe {
@@ -395,6 +550,7 @@ pub fn run_linux_desktop_app() -> Result<(), String> {
         );
 
         let status = (gtk.g_application_run)(app, 0, ptr::null_mut());
+        set_linux_send_to_tv_enabled(&mut ctx, false);
         set_linux_mcp_enabled(&mut ctx, false);
         (gtk.g_object_unref)(app as *mut c_void);
         if status != 0 {
@@ -437,8 +593,8 @@ unsafe extern "C" fn on_app_activate(app: *mut GtkApplication, user_data: *mut c
     let display = (gtk.gdk_display_get_default)();
     if !display.is_null() {
         let provider = (gtk.gtk_css_provider_new)();
-        let css_c = CString::new(DARK_CINEMA_CSS).unwrap();
-        (gtk.gtk_css_provider_load_from_string)(provider, css_c.as_ptr());
+        ctx.css_provider = provider;
+        apply_linux_theme(gtk, ctx);
         (gtk.gtk_style_context_add_provider_for_display)(
             display,
             provider,
@@ -448,28 +604,48 @@ unsafe extern "C" fn on_app_activate(app: *mut GtkApplication, user_data: *mut c
 
     let win = (gtk.gtk_application_window_new)(app);
     ctx.main_window = win;
-    let title = CString::new("Ferrite — IPTV Player").unwrap();
+    let title = CString::new("Ferrite — Universal Media & IPTV Player").unwrap();
     (gtk.gtk_window_set_title)(win, title.as_ptr());
     (gtk.gtk_window_set_default_size)(win, 1440, 840);
 
-    let root_hbox = (gtk.gtk_box_new)(GTK_ORIENTATION_HORIZONTAL, 1);
+    let root_vbox = (gtk.gtk_box_new)(GTK_ORIENTATION_VERTICAL, 0);
 
-    // 1. Left Sidebar (Import URL/Xtream + Proxy/Cast Endpoint + MCP Toggle + Groups)
+    // 0. Top Workspace Mode Bar (Infuse + IINA-style cross-platform navigation)
+    let tab_bar = (gtk.gtk_box_new)(GTK_ORIENTATION_HORIZONTAL, 6);
+    add_class(gtk, tab_bar, "tabbar");
+    (gtk.gtk_box_append)(tab_bar, make_btn(gtk, "Library", on_tab_library_clicked, user_data));
+    (gtk.gtk_box_append)(tab_bar, make_btn(gtk, "Live TV", on_tab_livetv_clicked, user_data));
+    (gtk.gtk_box_append)(tab_bar, make_btn(gtk, "TV Guide", on_tab_guide_clicked, user_data));
+    (gtk.gtk_box_append)(tab_bar, make_btn(gtk, "Shares", on_tab_shares_clicked, user_data));
+    (gtk.gtk_box_append)(tab_bar, make_btn(gtk, "Plugins", on_tab_plugins_clicked, user_data));
+    (gtk.gtk_box_append)(tab_bar, make_btn(gtk, "Settings", on_tab_settings_clicked, user_data));
+    let spacer = (gtk.gtk_label_new)(CString::new("").unwrap().as_ptr());
+    (gtk.gtk_widget_set_hexpand)(spacer, 1);
+    (gtk.gtk_box_append)(tab_bar, spacer);
+    (gtk.gtk_box_append)(tab_bar, make_btn(gtk, "PiP", on_pip_toggle_clicked, user_data));
+    (gtk.gtk_box_append)(root_vbox, tab_bar);
+
+    let root_hbox = (gtk.gtk_box_new)(GTK_ORIENTATION_HORIZONTAL, 1);
+    (gtk.gtk_widget_set_hexpand)(root_hbox, 1);
+    (gtk.gtk_widget_set_vexpand)(root_hbox, 1);
+
+    // 1. Left Sidebar (Import URL/Xtream/Path/Share + Proxy/Cast Endpoint + MCP Toggle + Groups)
     let sidebar = (gtk.gtk_box_new)(GTK_ORIENTATION_VERTICAL, 8);
     (gtk.gtk_widget_set_size_request)(sidebar, 240, -1);
     add_class(gtk, sidebar, "sidebar");
+    ctx.sidebar_box = sidebar;
 
-    let brand = (gtk.gtk_label_new)(CString::new("Ferrite").unwrap().as_ptr());
+    let brand = (gtk.gtk_label_new)(CString::new("Ferrite v0.3").unwrap().as_ptr());
     (gtk.gtk_label_set_xalign)(brand, 0.0);
     (gtk.gtk_box_append)(sidebar, brand);
 
     let import_entry = (gtk.gtk_entry_new)();
-    let ph = CString::new("M3U URL or xtream://user:pass@host:port").unwrap();
+    let ph = CString::new("M3U, xtream://, /path, or proto|name|url").unwrap();
     (gtk.gtk_entry_set_placeholder_text)(import_entry, ph.as_ptr());
     ctx.import_entry = import_entry;
     (gtk.gtk_box_append)(sidebar, import_entry);
 
-    let import_btn = make_btn(gtk, "+ Add Source / EPG", on_import_clicked, user_data);
+    let import_btn = make_btn(gtk, "+ Add Source / Share / Path", on_import_clicked, user_data);
     (gtk.gtk_box_append)(sidebar, import_btn);
 
     let proxy_entry = (gtk.gtk_entry_new)();
@@ -514,15 +690,20 @@ unsafe extern "C" fn on_app_activate(app: *mut GtkApplication, user_data: *mut c
     (gtk.gtk_scrolled_window_set_child)(groups_scroll, groups_lb);
     (gtk.gtk_box_append)(sidebar, groups_scroll);
 
-    // 2. Middle Column: FTS5 Search + Channel List
+    // 2. Middle Column: Active Workspace Pane (Channels / Library / 2D TV Guide / Shares / Plugins / Settings)
     let chan_col = (gtk.gtk_box_new)(GTK_ORIENTATION_VERTICAL, 8);
-    (gtk.gtk_widget_set_size_request)(chan_col, 300, -1);
+    (gtk.gtk_widget_set_size_request)(chan_col, 340, -1);
     add_class(gtk, chan_col, "channellist");
+
+    let pane_hdr = (gtk.gtk_label_new)(CString::new("Live TV Channels").unwrap().as_ptr());
+    (gtk.gtk_label_set_xalign)(pane_hdr, 0.0);
+    ctx.pane_title_label = pane_hdr;
+    (gtk.gtk_box_append)(chan_col, pane_hdr);
 
     let search_entry = (gtk.gtk_entry_new)();
     (gtk.gtk_entry_set_placeholder_text)(
         search_entry,
-        CString::new("Search channels & groups (FTS5)…").unwrap().as_ptr(),
+        CString::new("Search channels & library (FTS5)…").unwrap().as_ptr(),
     );
     ctx.search_entry = search_entry;
     (gtk.g_signal_connect_data)(
@@ -557,7 +738,7 @@ unsafe extern "C" fn on_app_activate(app: *mut GtkApplication, user_data: *mut c
     add_class(gtk, stage_col, "videostage");
 
     let hud_lbl = (gtk.gtk_label_new)(
-        CString::new("Ferrite Linux · VA-API/NVDEC Hardware & Software GStreamer Hybrid Engine")
+        CString::new("Ferrite Linux · VA-API/NVDEC + GStreamer + optional libmpv Hybrid Engine")
             .unwrap()
             .as_ptr(),
     );
@@ -605,7 +786,7 @@ unsafe extern "C" fn on_app_activate(app: *mut GtkApplication, user_data: *mut c
     (gtk.gtk_box_append)(ctrl_bar, make_btn(gtk, "Cast", on_cast_clicked, user_data));
 
     let now_lbl = (gtk.gtk_label_new)(
-        CString::new("Select a channel to start watching")
+        CString::new("Select a channel or media item to play")
             .unwrap()
             .as_ptr(),
     );
@@ -620,6 +801,7 @@ unsafe extern "C" fn on_app_activate(app: *mut GtkApplication, user_data: *mut c
     let epg_col = (gtk.gtk_box_new)(GTK_ORIENTATION_VERTICAL, 8);
     (gtk.gtk_widget_set_size_request)(epg_col, 280, -1);
     add_class(gtk, epg_col, "epgpanel");
+    ctx.epg_box = epg_col;
 
     let epg_hdr = (gtk.gtk_label_new)(CString::new("Programme Guide & Catch-up").unwrap().as_ptr());
     (gtk.gtk_label_set_xalign)(epg_hdr, 0.0);
@@ -645,7 +827,8 @@ unsafe extern "C" fn on_app_activate(app: *mut GtkApplication, user_data: *mut c
     (gtk.gtk_box_append)(root_hbox, stage_col);
     (gtk.gtk_box_append)(root_hbox, epg_col);
 
-    (gtk.gtk_window_set_child)(win, root_hbox);
+    (gtk.gtk_box_append)(root_vbox, root_hbox);
+    (gtk.gtk_window_set_child)(win, root_vbox);
     refresh_all_lists(gtk, ctx);
     (gtk.gtk_window_present)(win);
 
@@ -658,6 +841,96 @@ unsafe fn set_status_label(gtk: &GtkApi, ctx: &LinuxGuiContext, msg: &str) {
             (gtk.gtk_label_set_text)(ctx.now_label, cs.as_ptr());
         }
     }
+}
+
+unsafe fn set_pane_title(gtk: &GtkApi, ctx: &LinuxGuiContext, title: &str) {
+    if !ctx.pane_title_label.is_null() {
+        if let Ok(cs) = CString::new(title) {
+            (gtk.gtk_label_set_text)(ctx.pane_title_label, cs.as_ptr());
+        }
+    }
+}
+
+unsafe fn append_pane_row(gtk: &GtkApi, ctx: &LinuxGuiContext, text: &str) {
+    if let Ok(cs) = CString::new(text) {
+        let lbl = (gtk.gtk_label_new)(cs.as_ptr());
+        (gtk.gtk_label_set_xalign)(lbl, 0.0);
+        (gtk.gtk_list_box_append)(ctx.channels_listbox, lbl);
+    }
+}
+
+unsafe fn switch_workspace_mode(gtk: &GtkApi, ctx: &mut LinuxGuiContext, mode: WorkspaceMode) {
+    ctx.workspace_mode = mode;
+    refresh_channels_list(gtk, ctx);
+}
+
+unsafe extern "C" fn on_tab_library_clicked(_btn: *mut GtkWidget, user_data: *mut c_void) {
+    if let Ok(gtk) = GtkApi::get() {
+        switch_workspace_mode(gtk, &mut *(user_data as *mut LinuxGuiContext), WorkspaceMode::Library);
+    }
+}
+
+unsafe extern "C" fn on_tab_livetv_clicked(_btn: *mut GtkWidget, user_data: *mut c_void) {
+    if let Ok(gtk) = GtkApi::get() {
+        switch_workspace_mode(gtk, &mut *(user_data as *mut LinuxGuiContext), WorkspaceMode::LiveTv);
+    }
+}
+
+unsafe extern "C" fn on_tab_guide_clicked(_btn: *mut GtkWidget, user_data: *mut c_void) {
+    if let Ok(gtk) = GtkApi::get() {
+        switch_workspace_mode(gtk, &mut *(user_data as *mut LinuxGuiContext), WorkspaceMode::TvGuide);
+    }
+}
+
+unsafe extern "C" fn on_tab_shares_clicked(_btn: *mut GtkWidget, user_data: *mut c_void) {
+    if let Ok(gtk) = GtkApi::get() {
+        switch_workspace_mode(gtk, &mut *(user_data as *mut LinuxGuiContext), WorkspaceMode::Shares);
+    }
+}
+
+unsafe extern "C" fn on_tab_plugins_clicked(_btn: *mut GtkWidget, user_data: *mut c_void) {
+    if let Ok(gtk) = GtkApi::get() {
+        switch_workspace_mode(gtk, &mut *(user_data as *mut LinuxGuiContext), WorkspaceMode::Plugins);
+    }
+}
+
+unsafe extern "C" fn on_tab_settings_clicked(_btn: *mut GtkWidget, user_data: *mut c_void) {
+    if let Ok(gtk) = GtkApi::get() {
+        switch_workspace_mode(gtk, &mut *(user_data as *mut LinuxGuiContext), WorkspaceMode::Settings);
+    }
+}
+
+unsafe extern "C" fn on_pip_toggle_clicked(_btn: *mut GtkWidget, user_data: *mut c_void) {
+    let Ok(gtk) = GtkApi::get() else { return };
+    let ctx = &mut *(user_data as *mut LinuxGuiContext);
+    if !ctx.pip_enabled {
+        set_status_label(gtk, ctx, "PiP is disabled in Settings");
+        return;
+    }
+    ctx.pip_compact_active = !ctx.pip_compact_active;
+    let vis = if ctx.pip_compact_active { 0 } else { 1 };
+    if !ctx.sidebar_box.is_null() {
+        (gtk.gtk_widget_set_visible)(ctx.sidebar_box, vis);
+    }
+    if !ctx.epg_box.is_null() {
+        (gtk.gtk_widget_set_visible)(ctx.epg_box, vis);
+    }
+    if !ctx.main_window.is_null() {
+        if ctx.pip_compact_active {
+            (gtk.gtk_window_set_default_size)(ctx.main_window, 480, 270);
+        } else {
+            (gtk.gtk_window_set_default_size)(ctx.main_window, 1440, 840);
+        }
+    }
+    set_status_label(
+        gtk,
+        ctx,
+        if ctx.pip_compact_active {
+            "PiP Mini-Player ON"
+        } else {
+            "PiP Mini-Player OFF"
+        },
+    );
 }
 
 unsafe fn refresh_all_lists(gtk: &GtkApi, ctx: &mut LinuxGuiContext) {
@@ -685,36 +958,233 @@ unsafe fn refresh_all_lists(gtk: &GtkApi, ctx: &mut LinuxGuiContext) {
     refresh_channels_list(gtk, ctx);
 }
 
-unsafe fn refresh_channels_list(gtk: &GtkApi, ctx: &mut LinuxGuiContext) {
-    let q = ctx.search_query.trim();
-    if let Ok(guard) = ctx.store.lock() {
-        ctx.channels = if !q.is_empty() {
-            guard.search_channels(q, 250).unwrap_or_default()
-        } else {
-            match &ctx.filter {
-                GroupFilter::All => guard.list_channels(None, None, false).unwrap_or_default(),
-                GroupFilter::Favorites => guard.list_channels(None, None, true).unwrap_or_default(),
-                GroupFilter::Named(g) => guard
-                    .list_channels(None, Some(g.as_str()), false)
-                    .unwrap_or_default(),
-            }
-        };
-    }
+fn format_hhmm(ts: i64) -> String {
+    let secs = ts.rem_euclid(86_400);
+    format!("{:02}:{:02}", secs / 3600, (secs % 3600) / 60)
+}
 
+unsafe fn refresh_channels_list(gtk: &GtkApi, ctx: &mut LinuxGuiContext) {
     (gtk.gtk_list_box_remove_all)(ctx.channels_listbox);
-    for ch in &ctx.channels {
-        let fav = if ch.is_favorite { " ★" } else { "" };
-        let cu = if ch.has_catchup { " ↺" } else { "" };
-        let sub = ctx
-            .now_playing
-            .get(&ch.id)
-            .map(|n| n.title.as_str())
-            .unwrap_or(ch.group_name.as_str());
-        let line = format!("{}{}{} · {}", ch.name, fav, cu, sub);
-        if let Ok(cs) = CString::new(line) {
-            let lbl = (gtk.gtk_label_new)(cs.as_ptr());
-            (gtk.gtk_label_set_xalign)(lbl, 0.0);
-            (gtk.gtk_list_box_append)(ctx.channels_listbox, lbl);
+    let q = ctx.search_query.trim().to_string();
+
+    match ctx.workspace_mode {
+        WorkspaceMode::LiveTv => {
+            set_pane_title(gtk, ctx, "Live TV Channels");
+            if let Ok(guard) = ctx.store.lock() {
+                ctx.channels = if !q.is_empty() {
+                    guard.search_channels(&q, 250).unwrap_or_default()
+                } else {
+                    match &ctx.filter {
+                        GroupFilter::All => guard.list_channels(None, None, false).unwrap_or_default(),
+                        GroupFilter::Favorites => guard.list_channels(None, None, true).unwrap_or_default(),
+                        GroupFilter::Named(g) => guard
+                            .list_channels(None, Some(g.as_str()), false)
+                            .unwrap_or_default(),
+                    }
+                };
+            }
+            for ch in &ctx.channels {
+                let fav = if ch.is_favorite { " ★" } else { "" };
+                let cu = if ch.has_catchup { " ↺" } else { "" };
+                let sub = ctx
+                    .now_playing
+                    .get(&ch.id)
+                    .map(|n| n.title.as_str())
+                    .unwrap_or(ch.group_name.as_str());
+                append_pane_row(gtk, ctx, &format!("{}{}{} · {}", ch.name, fav, cu, sub));
+            }
+        }
+        WorkspaceMode::Library => {
+            set_pane_title(gtk, ctx, "Media Library (Local · NAS · Cloud)");
+            if let Ok(guard) = ctx.store.lock() {
+                ctx.media_items = if !q.is_empty() {
+                    guard.search_media_items(&q, 250).unwrap_or_default()
+                } else {
+                    guard
+                        .list_media_items(None, None, false, false, 250)
+                        .unwrap_or_default()
+                };
+            }
+            if ctx.media_items.is_empty() {
+                append_pane_row(gtk, ctx, "No items yet — enter /path/to/video or scan a Share");
+            } else {
+                for item in &ctx.media_items {
+                    let yr = item.year.map(|y| format!(" ({})", y)).unwrap_or_default();
+                    let ext = item.container_ext.as_deref().unwrap_or("media");
+                    let hdr = item
+                        .hdr_tag
+                        .as_deref()
+                        .map(|h| format!(" [{}]", h))
+                        .unwrap_or_default();
+                    append_pane_row(
+                        gtk,
+                        ctx,
+                        &format!("{}{}{} · {}", item.title, yr, hdr, ext.to_uppercase()),
+                    );
+                }
+            }
+        }
+        WorkspaceMode::TvGuide => {
+            let now = unix_now();
+            set_pane_title(gtk, ctx, "2D TV Guide (Now → +12h · click to tune)");
+            if let Ok(guard) = ctx.store.lock() {
+                ctx.tv_guide_rows = guard
+                    .list_tv_guide_grid(None, None, now - 3600, now + 12 * 3600, now, 100)
+                    .unwrap_or_default();
+            }
+            if ctx.tv_guide_rows.is_empty() {
+                append_pane_row(gtk, ctx, "No TV guide entries — import an M3U + XMLTV EPG");
+            } else {
+                for row in &ctx.tv_guide_rows {
+                    let slots = if row.programmes.is_empty() {
+                        "No schedule".to_string()
+                    } else {
+                        row.programmes
+                            .iter()
+                            .take(3)
+                            .map(|p| {
+                                let mark = if p.is_live {
+                                    "●"
+                                } else if p.catchup_url.is_some() {
+                                    "↺"
+                                } else {
+                                    ""
+                                };
+                                format!("{}{} {}", mark, format_hhmm(p.start_ts), p.title)
+                            })
+                            .collect::<Vec<_>>()
+                            .join("  |  ")
+                    };
+                    append_pane_row(gtk, ctx, &format!("{}  —  {}", row.channel.name, slots));
+                }
+            }
+        }
+        WorkspaceMode::Shares => {
+            set_pane_title(gtk, ctx, "Files & Shares (click row to scan)");
+            if let Ok(guard) = ctx.store.lock() {
+                ctx.shares = guard.list_media_shares().unwrap_or_default();
+            }
+            if ctx.shares.is_empty() {
+                append_pane_row(gtk, ctx, "No shares — enter proto|name|url|token above");
+            } else {
+                for s in &ctx.shares {
+                    append_pane_row(
+                        gtk,
+                        ctx,
+                        &format!(
+                            "[{}] {} · {} items ({})",
+                            s.protocol.to_uppercase(),
+                            s.name,
+                            s.item_count,
+                            s.endpoint_url
+                        ),
+                    );
+                }
+            }
+        }
+        WorkspaceMode::Plugins => {
+            set_pane_title(gtk, ctx, "IINA-Style Plugins (click row to toggle)");
+            if let Ok(guard) = ctx.store.lock() {
+                ctx.plugins = guard.list_plugins().unwrap_or_default();
+            }
+            for p in &ctx.plugins {
+                let bullet = if p.enabled { "●" } else { "○" };
+                append_pane_row(
+                    gtk,
+                    ctx,
+                    &format!("{} {} v{} — {}", bullet, p.name, p.version, p.description),
+                );
+            }
+        }
+        WorkspaceMode::Settings => {
+            set_pane_title(gtk, ctx, "Settings (click any row to toggle/run)");
+            let mpv_tag = if LinuxHybridPlayer::mpv_available() {
+                "libmpv ready"
+            } else {
+                "fallback"
+            };
+            let rows = vec![
+                format!(
+                    "01. Send to TV Server (:{}) : {}",
+                    ctx.send_to_tv_port,
+                    if ctx.send_to_tv_enabled { "ON" } else { "OFF" }
+                ),
+                "02. Send to TV — Discover LAN Peers & Push Active".to_string(),
+                format!(
+                    "03. Backup Export -> {}",
+                    default_linux_backup_path().display()
+                ),
+                format!(
+                    "04. Backup Restore <- {}",
+                    default_linux_backup_path().display()
+                ),
+                format!(
+                    "05. Player Engine : {} ({})",
+                    ctx.player.engine_preference().to_uppercase(),
+                    mpv_tag
+                ),
+                format!(
+                    "06. Video Decode Mode : {}",
+                    ctx.player.decode_mode().to_uppercase()
+                ),
+                format!(
+                    "07. Background / Off-Screen Play : {}",
+                    if ctx.background_play_offscreen { "ON" } else { "OFF" }
+                ),
+                format!(
+                    "08. Picture-in-Picture (PiP) : {}",
+                    if ctx.pip_enabled { "ON" } else { "OFF" }
+                ),
+                format!(
+                    "09. Audio Output : {}",
+                    ctx.player.audio_output_mode().to_uppercase()
+                ),
+                format!(
+                    "10. Preview Thumbnails : {}",
+                    if ctx.preview_enabled { "ON" } else { "OFF" }
+                ),
+                format!("11. Theme : {}", ctx.theme_mode.to_uppercase()),
+                format!(
+                    "12. Video Upscaling : {}",
+                    ctx.player.upscaling_mode().to_uppercase()
+                ),
+                format!(
+                    "13. Skip Intros & Credits (IntroDB) : {}",
+                    ctx.skip_intro_mode.to_uppercase()
+                ),
+                format!(
+                    "14. HDR Preference : {}",
+                    ctx.player.hdr_preference().to_uppercase()
+                ),
+                format!(
+                    "15. Subtitles : {}",
+                    if ctx.player.subtitles_enabled() { "ON" } else { "OFF" }
+                ),
+                format!(
+                    "16. Parental Controls : {} (max: {})",
+                    if ctx.parental_controls_enabled { "ON" } else { "OFF" },
+                    ctx.parental_max_rating.to_uppercase()
+                ),
+                "17. Cloud Sync (WebDAV) : Push Library Now".to_string(),
+                "18. Cloud Sync (WebDAV) : Pull Library Now".to_string(),
+                format!(
+                    "19. Network IP Stack : {}",
+                    ctx.ip_stack_mode.to_uppercase()
+                ),
+                format!(
+                    "20. Proxy Routing : {}",
+                    ctx.proxy_mode.to_uppercase()
+                ),
+                format!(
+                    "21. MCP Server (:{}) : {}",
+                    ctx.mcp_port,
+                    if ctx.mcp_enabled { "ON" } else { "OFF" }
+                ),
+                "22. Privacy : 100% Free & Open Source · Zero Telemetry".to_string(),
+            ];
+            for r in rows {
+                append_pane_row(gtk, ctx, &r);
+            }
         }
     }
 }
@@ -879,7 +1349,46 @@ unsafe extern "C" fn on_import_clicked(_btn: *mut GtkWidget, user_data: *mut c_v
     if input.is_empty() {
         return;
     }
-    import_source_string(ctx, "Linux Playlist", &input);
+    if input.contains('|') && !input.starts_with("http://") && !input.starts_with("https://") {
+        let parts: Vec<&str> = input.split('|').map(str::trim).collect();
+        let proto = parts.first().copied().unwrap_or("webdav");
+        let name = parts.get(1).copied().unwrap_or("Share");
+        let url = parts.get(2).copied().unwrap_or("");
+        let token = parts.get(3).copied().filter(|s| !s.is_empty());
+        if !url.is_empty() {
+            let share_opt = ctx
+                .store
+                .lock()
+                .ok()
+                .and_then(|g| {
+                    g.upsert_media_share(None, name, proto, url, None, token, Some("/"), false)
+                        .ok()
+                });
+            if let Some(share) = share_opt {
+                if let Ok(g) = ctx.store.lock() {
+                    let _ = scan_share_into_store(&g, share.id);
+                }
+                set_status_label(gtk, ctx, &format!("Added & scanned share '{}'", share.name));
+                ctx.workspace_mode = WorkspaceMode::Shares;
+            }
+        }
+    } else if input.starts_with('/') || input.starts_with("file://") {
+        let path_str = input.strip_prefix("file://").unwrap_or(&input);
+        let p = PathBuf::from(path_str);
+        if p.is_dir() {
+            if let Ok(g) = ctx.store.lock() {
+                let count = scan_local_directory(&g, None, &p, 0).unwrap_or(0);
+                set_status_label(gtk, ctx, &format!("Scanned {} items from {}", count, path_str));
+            }
+        } else if let Ok(g) = ctx.store.lock() {
+            if let Ok(item) = g.import_local_media_path(path_str, None) {
+                set_status_label(gtk, ctx, &format!("Added '{}' to Library", item.title));
+            }
+        }
+        ctx.workspace_mode = WorkspaceMode::Library;
+    } else {
+        import_source_string(ctx, "Linux Playlist", &input);
+    }
     (gtk.gtk_editable_set_text)(ctx.import_entry, CString::new("").unwrap().as_ptr());
     refresh_all_lists(gtk, ctx);
 }
@@ -987,6 +1496,209 @@ unsafe extern "C" fn on_group_row_activated(
     refresh_channels_list(gtk, ctx);
 }
 
+unsafe fn cycle_setting<'a>(opts: &'a [&'a str], current: &str) -> &'a str {
+    let pos = opts.iter().position(|o| *o == current).unwrap_or(0);
+    opts[(pos + 1) % opts.len()]
+}
+
+unsafe fn handle_settings_row_click(gtk: &GtkApi, ctx: &mut LinuxGuiContext, idx: usize) {
+    match idx {
+        0 => {
+            set_linux_send_to_tv_enabled(ctx, !ctx.send_to_tv_enabled);
+            set_status_label(
+                gtk,
+                ctx,
+                if ctx.send_to_tv_enabled {
+                    "Send to TV Server ON"
+                } else {
+                    "Send to TV Server OFF"
+                },
+            );
+        }
+        1 => {
+            let peers = discover_ferrite_peers(600);
+            if let Some(peer) = peers.first() {
+                let url = ctx
+                    .active_media_url
+                    .clone()
+                    .or_else(|| {
+                        ctx.selected_channel_id
+                            .and_then(|cid| ctx.channels.iter().find(|c| c.id == cid))
+                            .map(|c| c.active_url.clone())
+                    })
+                    .unwrap_or_default();
+                let title = ctx
+                    .active_media_title
+                    .clone()
+                    .or_else(|| {
+                        ctx.selected_channel_id
+                            .and_then(|cid| ctx.channels.iter().find(|c| c.id == cid))
+                            .map(|c| c.name.clone())
+                    })
+                    .unwrap_or_else(|| "Ferrite Stream".to_string());
+                if url.is_empty() {
+                    set_status_label(
+                        gtk,
+                        ctx,
+                        &format!("Found {} Ferrite TV peer(s) — play media first", peers.len()),
+                    );
+                } else {
+                    let mut payload = String::from("{\"url\":");
+                    ferrite_core::json::push_json_str(&mut payload, &url);
+                    payload.push_str(",\"title\":");
+                    ferrite_core::json::push_json_str(&mut payload, &title);
+                    payload.push_str(",\"positionMs\":0}");
+                    let res = ctx
+                        .store
+                        .lock()
+                        .map_err(|e| e.to_string())
+                        .and_then(|g| push_payload_to_tv(&g, &peer.endpoint_url, &payload));
+                    match res {
+                        Ok(_) => set_status_label(gtk, ctx, &format!("Sent '{}' to {}", title, peer.name)),
+                        Err(e) => set_status_label(gtk, ctx, &format!("Send to TV error: {}", e)),
+                    }
+                }
+            } else {
+                set_status_label(gtk, ctx, "No LAN Ferrite TV peers discovered");
+            }
+        }
+        2 => {
+            let path = default_linux_backup_path();
+            if let Ok(g) = ctx.store.lock() {
+                match g.export_backup_to_file(&path) {
+                    Ok(n) => set_status_label(gtk, ctx, &format!("Backup exported ({} bytes)", n)),
+                    Err(e) => set_status_label(gtk, ctx, &format!("Backup export error: {}", e)),
+                }
+            }
+        }
+        3 => {
+            let path = default_linux_backup_path();
+            if let Ok(mut g) = ctx.store.lock() {
+                match g.import_backup_from_file(&path, true) {
+                    Ok(sum) => set_status_label(
+                        gtk,
+                        ctx,
+                        &format!(
+                            "Restored: {} playlists, {} shares, {} items",
+                            sum.playlists_restored, sum.shares_restored, sum.media_items_restored
+                        ),
+                    ),
+                    Err(e) => set_status_label(gtk, ctx, &format!("Backup restore error: {}", e)),
+                }
+            }
+            refresh_all_lists(gtk, ctx);
+        }
+        4 => {
+            let cur = ctx.player.engine_preference();
+            let next = cycle_setting(&["auto", "rust", "native", "mpv"], &cur);
+            ctx.player.set_engine_preference(next);
+            if let Ok(g) = ctx.store.lock() {
+                let _ = g.set_setting("engine_preference", next);
+            }
+            set_status_label(gtk, ctx, &format!("Player Engine: {}", next.to_uppercase()));
+        }
+        5 => on_decode_mode_clicked(ptr::null_mut(), ctx as *mut LinuxGuiContext as *mut c_void),
+        6 => on_offscreen_toggle_clicked(ptr::null_mut(), ctx as *mut LinuxGuiContext as *mut c_void),
+        7 => {
+            ctx.pip_enabled = !ctx.pip_enabled;
+            if let Ok(g) = ctx.store.lock() {
+                let _ = g.set_setting("pip_enabled", if ctx.pip_enabled { "true" } else { "false" });
+            }
+        }
+        8 => {
+            let cur = ctx.player.audio_output_mode();
+            let next = cycle_setting(&["auto", "stereo", "surround", "passthrough", "spatial"], &cur);
+            ctx.player.set_audio_output_mode(next);
+            if let Ok(g) = ctx.store.lock() {
+                let _ = g.set_setting("audio_output_mode", next);
+            }
+        }
+        9 => {
+            ctx.preview_enabled = !ctx.preview_enabled;
+            if let Ok(g) = ctx.store.lock() {
+                let _ = g.set_setting(
+                    "preview_enabled",
+                    if ctx.preview_enabled { "true" } else { "false" },
+                );
+            }
+        }
+        10 => {
+            let next = cycle_setting(&["dark_cinema", "amoled_black", "light"], &ctx.theme_mode);
+            ctx.theme_mode = next.to_string();
+            if let Ok(g) = ctx.store.lock() {
+                let _ = g.set_setting("theme_mode", next);
+            }
+            apply_linux_theme(gtk, ctx);
+        }
+        11 => {
+            let cur = ctx.player.upscaling_mode();
+            let next = cycle_setting(&["off", "lanczos", "ai_cas"], &cur);
+            ctx.player.set_upscaling_mode(next);
+            if let Ok(g) = ctx.store.lock() {
+                let _ = g.set_setting("upscaling_mode", next);
+            }
+        }
+        12 => {
+            let next = cycle_setting(&["button", "auto", "off"], &ctx.skip_intro_mode);
+            ctx.skip_intro_mode = next.to_string();
+            if let Ok(g) = ctx.store.lock() {
+                let _ = g.set_setting("skip_intro_mode", next);
+            }
+        }
+        13 => on_hdr_mode_clicked(ptr::null_mut(), ctx as *mut LinuxGuiContext as *mut c_void),
+        14 => {
+            let next = !ctx.player.subtitles_enabled();
+            ctx.player.set_subtitles_enabled(next);
+            if let Ok(g) = ctx.store.lock() {
+                let _ = g.set_setting("subtitles_enabled", if next { "true" } else { "false" });
+            }
+        }
+        15 => {
+            if !ctx.parental_controls_enabled {
+                ctx.parental_controls_enabled = true;
+            } else {
+                let next = cycle_setting(&["unrestricted", "R", "PG-13", "PG", "G"], &ctx.parental_max_rating);
+                ctx.parental_max_rating = next.to_string();
+                if next == "unrestricted" {
+                    ctx.parental_controls_enabled = false;
+                }
+            }
+            if let Ok(g) = ctx.store.lock() {
+                let _ = g.set_setting(
+                    "parental_controls_enabled",
+                    if ctx.parental_controls_enabled { "true" } else { "false" },
+                );
+                let _ = g.set_setting("parental_max_rating", &ctx.parental_max_rating);
+            }
+        }
+        16 => {
+            if let Ok(g) = ctx.store.lock() {
+                match push_cloud_sync(&g) {
+                    Ok(msg) => set_status_label(gtk, ctx, &format!("Cloud Sync Push: {}", msg)),
+                    Err(e) => set_status_label(gtk, ctx, &format!("Cloud Sync Push error: {}", e)),
+                }
+            }
+        }
+        17 => {
+            if let Ok(mut g) = ctx.store.lock() {
+                match pull_cloud_sync(&mut g) {
+                    Ok(sum) => set_status_label(
+                        gtk,
+                        ctx,
+                        &format!("Cloud Sync Pull: {} items", sum.media_items_restored),
+                    ),
+                    Err(e) => set_status_label(gtk, ctx, &format!("Cloud Sync Pull error: {}", e)),
+                }
+            }
+        }
+        18 => on_ip_stack_clicked(ptr::null_mut(), ctx as *mut LinuxGuiContext as *mut c_void),
+        19 => on_proxy_mode_clicked(ptr::null_mut(), ctx as *mut LinuxGuiContext as *mut c_void),
+        20 => on_mcp_toggle_clicked(ptr::null_mut(), ctx as *mut LinuxGuiContext as *mut c_void),
+        _ => {}
+    }
+    refresh_channels_list(gtk, ctx);
+}
+
 unsafe extern "C" fn on_channel_row_activated(
     _lb: *mut GtkWidget,
     row: *mut GtkWidget,
@@ -995,8 +1707,63 @@ unsafe extern "C" fn on_channel_row_activated(
     let Ok(gtk) = GtkApi::get() else { return };
     let ctx = &mut *(user_data as *mut LinuxGuiContext);
     let idx = (gtk.gtk_list_box_row_get_index)(row);
-    if idx >= 0 {
-        play_channel_at(gtk, ctx, idx as usize);
+    if idx < 0 {
+        return;
+    }
+    let idx = idx as usize;
+    match ctx.workspace_mode {
+        WorkspaceMode::LiveTv => play_channel_at(gtk, ctx, idx),
+        WorkspaceMode::Library => {
+            if let Some(item) = ctx.media_items.get(idx).cloned() {
+                ctx.selected_channel_id = None;
+                ctx.active_media_url = Some(item.stream_url.clone());
+                ctx.active_media_title = Some(item.title.clone());
+                set_status_label(gtk, ctx, &format!("Playing Media: {}", item.title));
+                ctx.is_playing = true;
+                ctx.sync_player_network_policy();
+                ctx.player.play(item.stream_url, None, None);
+            }
+        }
+        WorkspaceMode::TvGuide => {
+            if let Some(row) = ctx.tv_guide_rows.get(idx).cloned() {
+                play_channel_record(gtk, ctx, row.channel, None);
+            }
+        }
+        WorkspaceMode::Shares => {
+            if let Some(share) = ctx.shares.get(idx).cloned() {
+                if let Ok(g) = ctx.store.lock() {
+                    match scan_share_into_store(&g, share.id) {
+                        Ok(sum) => set_status_label(
+                            gtk,
+                            ctx,
+                            &format!("Scanned '{}' -> {} items", share.name, sum.items_indexed),
+                        ),
+                        Err(e) => set_status_label(gtk, ctx, &format!("Share scan error: {}", e)),
+                    }
+                }
+                refresh_channels_list(gtk, ctx);
+            }
+        }
+        WorkspaceMode::Plugins => {
+            if let Some(plugin) = ctx.plugins.get(idx).cloned() {
+                if let Ok(g) = ctx.store.lock() {
+                    let _ = g.set_plugin_enabled(&plugin.identifier, !plugin.enabled);
+                }
+                set_status_label(
+                    gtk,
+                    ctx,
+                    &format!(
+                        "Plugin '{}' -> {}",
+                        plugin.name,
+                        if !plugin.enabled { "ENABLED" } else { "DISABLED" }
+                    ),
+                );
+                refresh_channels_list(gtk, ctx);
+            }
+        }
+        WorkspaceMode::Settings => {
+            handle_settings_row_click(gtk, ctx, idx);
+        }
     }
 }
 
@@ -1604,7 +2371,7 @@ unsafe fn drain_linux_mcp_commands(gtk: &GtkApi, ctx: &mut LinuxGuiContext) {
             is_playing: ctx.is_playing,
             is_muted: false,
             volume: 1.0,
-            engine_preference: "auto".to_string(),
+            engine_preference: ctx.player.engine_preference(),
             hdr_preference: ctx.player.hdr_preference(),
             active_engine: eng,
             is_multiview: false,
@@ -1626,6 +2393,41 @@ unsafe fn drain_linux_mcp_commands(gtk: &GtkApi, ctx: &mut LinuxGuiContext) {
         let mut status_json = String::new();
         snap.to_json(&mut status_json);
         srv.update_player_status_json(&status_json);
+    }
+}
+
+unsafe fn drain_linux_send_to_tv_commands(gtk: &GtkApi, ctx: &mut LinuxGuiContext) {
+    let cmds = match &ctx.send_to_tv_server {
+        Some(srv) => srv.poll_commands(),
+        None => return,
+    };
+    for cmd in cmds {
+        match cmd.kind.as_str() {
+            "play_url" => {
+                if let Some(url) = cmd.url {
+                    let title = cmd.title.unwrap_or_else(|| "Send to TV Stream".to_string());
+                    ctx.selected_channel_id = None;
+                    ctx.active_media_url = Some(url.clone());
+                    ctx.active_media_title = Some(title.clone());
+                    ctx.is_playing = true;
+                    ctx.sync_player_network_policy();
+                    ctx.player.play(url, None, None);
+                    set_status_label(gtk, ctx, &format!("Send to TV: {}", title));
+                }
+            }
+            "reload_catalog" | "reload_library" | "restore_backup" => {
+                refresh_all_lists(gtk, ctx);
+                if let Some(msg) = cmd.message {
+                    set_status_label(gtk, ctx, &msg);
+                }
+            }
+            "toast" => {
+                if let Some(msg) = cmd.message {
+                    set_status_label(gtk, ctx, &msg);
+                }
+            }
+            _ => {}
+        }
     }
 }
 
@@ -1653,6 +2455,7 @@ unsafe extern "C" fn on_ui_tick(user_data: *mut c_void) -> c_int {
     }
 
     drain_linux_mcp_commands(gtk, ctx);
+    drain_linux_send_to_tv_commands(gtk, ctx);
 
     if let Ok(mut slot) = ctx.player.pending_paintable.lock() {
         if let Some(raw_ptr) = slot.take() {

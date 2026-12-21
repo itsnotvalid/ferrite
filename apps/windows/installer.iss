@@ -4,7 +4,7 @@
 ; Standard Inno Setup 6 installer definition for Ferrite on Windows 10/11 (x86_64 and ARM64).
 
 #ifndef AppVersion
-  #define AppVersion "0.2.0"
+  #define AppVersion "0.3.0"
 #endif
 #ifndef AppArch
   #define AppArch "x86_64"

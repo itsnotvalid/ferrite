@@ -411,6 +411,137 @@ char *ferrite_cast_control_json(
     float volume
 );
 
+// ============================================================================
+// Ferrite v0.3 Universal Media Player, TV Guide Grid, Backup, Cloud, Plugins
+// ============================================================================
+typedef struct FerriteSendToTvHandle FerriteSendToTvHandle;
+
+// 2D Multi-Channel TV Guide Grid
+char *ferrite_store_tv_guide_grid_json(
+    FerriteStoreHandle *store,
+    int64_t playlist_id,
+    const char *group_name,
+    int64_t from_ts,
+    int64_t to_ts,
+    int64_t now_ts,
+    size_t max_channels
+);
+
+// Backup & Restore + Cloud Sync
+char *ferrite_store_export_backup_json(FerriteStoreHandle *store);
+char *ferrite_store_import_backup_json(
+    FerriteStoreHandle *store,
+    const char *raw_json,
+    bool merge
+);
+char *ferrite_cloud_sync_push_json(FerriteStoreHandle *store);
+char *ferrite_cloud_sync_pull_json(FerriteStoreHandle *store);
+
+// Media Shares, VFS Scanning (Local/SMB/NFS/WebDAV/Plex/Jellyfin/Emby/Cloud) & Library
+char *ferrite_library_upsert_share_json(
+    FerriteStoreHandle *store,
+    const char *share_json
+);
+char *ferrite_library_list_shares_json(FerriteStoreHandle *store);
+int32_t ferrite_library_delete_share(FerriteStoreHandle *store, int64_t share_id);
+char *ferrite_library_scan_share_json(FerriteStoreHandle *store, int64_t share_id);
+char *ferrite_library_import_local_path_json(
+    FerriteStoreHandle *store,
+    const char *path_or_url,
+    const char *title_hint
+);
+char *ferrite_library_list_items_json(
+    FerriteStoreHandle *store,
+    const char *media_kind,
+    int64_t share_id,
+    bool continue_watching,
+    bool favorites_only,
+    size_t limit
+);
+char *ferrite_library_search_items_json(
+    FerriteStoreHandle *store,
+    const char *query,
+    size_t limit
+);
+int32_t ferrite_library_update_progress(
+    FerriteStoreHandle *store,
+    int64_t item_id,
+    int64_t position_ms,
+    int64_t duration_ms,
+    int32_t mark_watched
+);
+int32_t ferrite_library_set_favorite(FerriteStoreHandle *store, int64_t item_id, bool is_favorite);
+int32_t ferrite_library_set_rating(FerriteStoreHandle *store, int64_t item_id, int32_t rating);
+
+// Collections & Playlists (Shuffle / Loop)
+char *ferrite_collections_list_json(FerriteStoreHandle *store);
+char *ferrite_collections_upsert_json(FerriteStoreHandle *store, const char *collection_json);
+int32_t ferrite_collections_add_item(
+    FerriteStoreHandle *store,
+    int64_t collection_id,
+    const char *item_kind,
+    int64_t target_id
+);
+char *ferrite_collections_list_items_json(FerriteStoreHandle *store, int64_t collection_id);
+int32_t ferrite_collections_delete(FerriteStoreHandle *store, int64_t collection_id);
+
+// Metadata & Trailers, OpenSubtitles, IntroDB Skip & Trakt
+char *ferrite_library_enrich_item_json(FerriteStoreHandle *store, int64_t item_id);
+char *ferrite_subtitles_search_opensubtitles_json(
+    FerriteStoreHandle *store,
+    const char *query,
+    const char *imdb_id,
+    const char *language
+);
+char *ferrite_subtitles_download_opensubtitles_text(
+    FerriteStoreHandle *store,
+    const char *id_or_url
+);
+char *ferrite_library_resolve_skip_segments_json(FerriteStoreHandle *store, int64_t item_id);
+char *ferrite_trakt_scrobble_json(
+    FerriteStoreHandle *store,
+    int64_t item_id,
+    const char *action,
+    float progress_pct
+);
+
+// Parental Controls PIN
+int32_t ferrite_parental_set_pin(FerriteStoreHandle *store, const char *pin);
+bool ferrite_parental_verify_pin(FerriteStoreHandle *store, const char *pin);
+
+// Send to TV & Drag-and-Drop Web Transfer Server
+FerriteSendToTvHandle *ferrite_send_to_tv_start(
+    FerriteStoreHandle *store,
+    uint16_t port,
+    const char *inbox_dir,
+    const char *device_name
+);
+void ferrite_send_to_tv_stop(FerriteSendToTvHandle *handle);
+uint16_t ferrite_send_to_tv_port(const FerriteSendToTvHandle *handle);
+char *ferrite_send_to_tv_poll_commands_json(FerriteSendToTvHandle *handle);
+char *ferrite_send_to_tv_discover_peers_json(uint32_t timeout_ms);
+char *ferrite_send_to_tv_push_json(
+    FerriteStoreHandle *store,
+    const char *target_endpoint,
+    const char *payload_json
+);
+
+// IINA-Style Plugins & Runtime libmpv Detection
+char *ferrite_plugins_list_json(FerriteStoreHandle *store);
+char *ferrite_plugins_install_json(FerriteStoreHandle *store, const char *manifest_json);
+int32_t ferrite_plugins_set_enabled(
+    FerriteStoreHandle *store,
+    const char *identifier,
+    bool enabled
+);
+char *ferrite_plugins_trigger_json(
+    FerriteStoreHandle *store,
+    const char *identifier,
+    const char *action_id,
+    const char *payload_json
+);
+bool ferrite_mpv_is_available(void);
+
 #ifdef __cplusplus
 }
 #endif

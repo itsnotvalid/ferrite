@@ -2,6 +2,9 @@
 // Copyright (c) 2026 James Ng
 
 pub mod jni_bridge;
+pub mod universal_ffi;
+pub mod universal_jni;
+pub use universal_ffi::*;
 
 use std::ffi::{c_char, c_void, CStr, CString};
 use std::io::ErrorKind;
@@ -60,7 +63,7 @@ pub const FERRITE_ROUTE_RUST_FLV: i32 = 3;
 pub const FERRITE_ROUTE_RUST_UDP_RTP: i32 = 4;
 
 pub struct FerriteStoreHandle {
-    store: Arc<Mutex<CatalogStore>>,
+    pub(crate) store: Arc<Mutex<CatalogStore>>,
     router: SmartRouter,
     cast: CastManager,
 }

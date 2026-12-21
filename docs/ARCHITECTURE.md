@@ -118,7 +118,7 @@ flowchart LR
 
 ---
 
-## 4. SQLite WAL + Dual FTS5 Catalog & 21-Tool Embedded MCP Bus
+## 4. SQLite WAL + Dual FTS5 Catalog & 30-Tool Embedded MCP Bus
 
 ```mermaid
 sequenceDiagram
@@ -128,16 +128,39 @@ sequenceDiagram
     participant DB as SQLite WAL + FTS5 (CatalogStore)
     participant UI as Native OS UI & Hybrid Player (250ms Tick / Main RunLoop)
 
-    Agent->>MCP: tools/call (playback_set_options / cast_control / settings_update)
+    Agent->>MCP: tools/call (playback_set_options / library_scan_share / epg_tv_guide_grid / plugins_toggle)
     MCP->>DB: Transactional SQL / FTS5 query & settings persistence
     MCP->>Cast: Optional LAN SSDP/mDNS discovery or SOAP/AirPlay/DIAL cast action
-    MCP-->>UI: Enqueue McpUiCommand (DecodeMode, Subtitles, NetworkPolicy, PlayChannel)
+    MCP-->>UI: Enqueue McpUiCommand (Engine, DecodeMode, Subtitles, NetworkPolicy, PlayChannel)
     MCP-->>Agent: JSON-RPC 2.0 CallToolResult
 
     loop Continuous Sync
-        UI->>MCP: poll_commands_json() -> Apply decode, HDR, subtitle, route, or catalog update
+        UI->>MCP: poll_commands_json() -> Apply engine, decode, HDR, subtitle, route, or catalog update
         UI->>MCP: update_player_status_json(McpPlayerSnapshot)
     end
 ```
 
-- **Shared GUI & MCP State**: `CatalogStore` (`WAL` mode + `FTS5`) and `CastManager` are shared directly between the native GUI and `McpServer`, allowing AI agents and CLI scripts to inspect/control live playback, switch hardware/software decoding, toggle subtitles, configure IPv6/SOCKS5 proxies, or cast channels to LAN TVs in real time.
+- **Shared GUI & MCP State**: `CatalogStore` (`WAL` mode + `FTS5`) and `CastManager` are shared directly between the native GUI and `McpServer`, allowing AI agents and CLI scripts to inspect/control live playback, switch engines (`auto`/`rust`/`native`/`mpv`) and hardware/software decoding, manage media shares/collections/plugins, query the 2D TV Guide grid, export backups, discover Send-to-TV peers, configure IPv6/SOCKS5 proxies, or cast channels to LAN TVs in real time.
+
+---
+
+## 5. Ferrite v0.3 Universal Media Player Extensions (Infuse + IINA Architecture)
+
+All v0.3 capabilities stay **100% zero-external-crate Rust** (`std` + OS system APIs only) and **100% free & open source** (`MITNC-1.0`, zero telemetry):
+
+- **`crates/ferrite-media/`**:
+  - `containers.rs`: 34 video / 18 audio / 15 subtitle extension registry, `.strm`/`.strmlnk` resolver (with Kodi pipe headers), `BDMV`/`VIDEO_TS` folder resolver, ISO/UDF detector, zero-dependency `EBML/MKV` & `ISO-BMFF/MP4` track/metadata/chapter parsers with Intro/Credits chapter matching.
+  - `mpv_backend.rs`: IINA-style optional runtime `dlopen` / `LoadLibraryA` loader for `libmpv` (`MpvConfig`, `MpvRuntimeEngine`) — zero build-time linker dependencies.
+  - `subtitles.rs` & `probe.rs`: Extended to all 15 subtitle formats (`ASS/SSA`, `MicroDVD`, `MPL2`, `SAMI`, `TMP`, `TTML`, `VobSub`, `PGS/SUP`, `DVDSub`, `XSUB`), OpenSubtitles 64-bit hash helper, and `.m2ts`/`.mkv`/`.webm`/`.mov`/`.avi`/`.wmv`/`.mxf`/`.ogv`/`.rmvb`/`.vob`/`.iso`/`.wtv` detection.
+- **`crates/ferrite-core/`**:
+  - `http_client.rs`: Pure-Rust HTTP/1.1 client over `connect_stream_with_policy` (`GET`/`POST`/`PUT`/`PROPFIND`, redirects, chunked, gzip) + `curl` HTTPS fallback respecting `NetworkPolicy`.
+  - `sha256.rs`: Compact RFC 6234 SHA-256 implementation for salted parental PIN hashing.
+  - `plugins.rs`: IINA-style `Info.json` cross-platform plugin manifest parser, 4 built-in free plugins (`opensubtitles`, `introdb`, `trakt`, `metadata-trailers`), `install_plugin_from_dir`, and `trigger_plugin_action`.
+  - `enrichment.rs`: Filename parser, TMDB & zero-key Apple iTunes (with HD trailers) / TVMaze metadata lookup, OpenSubtitles search/download, `TheIntroDB.org` / `IntroDB.app` skip segments, and Trakt.tv scrobbling.
+  - `media_servers.rs`: `Plex`, `Jellyfin`, and `Emby` scanners and 2-way watched/progress sync.
+  - `vfs.rs`: Universal share scanner covering Local, SMB, NFS, SFTP, WebDAV, OpenList, DLNA `ContentDirectory:1`, FTP `PASV`, FTPS/FTPES, HTTP autoindex, Wi-Fi drives, Plex/Jellyfin/Emby, and 12 cloud services (`Dropbox`, `Google Drive`, `OneDrive`, `Box`, `pCloud`, `Yandex.Disk`, `MEGA`, `Aliyun Drive`, `123 Drive`, `115 Drive`, `Baidu NetDisk`, `GuangYaPan`), plus WebDAV `push_cloud_sync` / `pull_cloud_sync`.
+  - `send_to_tv.rs`: Unified `:8765` HTML5 Drag-and-Drop Web Transfer Portal (`/api/upload`, `/api/import-m3u`, `/api/restore-backup`, `/api/play-now`, HTTP 206 Range local file streamer `/stream/<token>`) and UDP `:8766` `FERRITE_DISCOVER_V1` LAN peer discovery/handoff.
+  - `library.rs`: Universal SQLite schema (`media_shares`, `media_items`, `media_items_fts`, `collections`, `collection_items`, `installed_plugins`), `list_tv_guide_grid`, shares/items/collections/plugins CRUD, salted SHA-256 parental PIN & `is_rating_allowed`, and `.ferritebackup.json` export/import.
+- **`crates/ferrite-ffi/`**:
+  - `universal_ffi.rs`, `universal_jni.rs`, and extended `ferrite.h` exposing `FerriteSendToTvHandle`, TV guide grid, backup/restore, cloud sync, library/shares/collections/enrichment/OpenSubtitles/skip segments/Trakt/parental PIN/plugins, and `ferrite_mpv_is_available`.
+- **30-Tool MCP Catalog**: Preserves all 21 v0.2 tools and adds `library_list_shares`, `library_scan_share`, `library_list_items`, `collections_list`, `epg_tv_guide_grid`, `backup_export`, `send_to_tv_discover`, `plugins_list`, and `plugins_toggle`.

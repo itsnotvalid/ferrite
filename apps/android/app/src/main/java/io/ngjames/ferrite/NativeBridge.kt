@@ -224,4 +224,45 @@ object NativeBridge {
         action: String,
         volume: Float
     ): String
+
+    // v0.3 Universal Media Player JNI
+    @JvmStatic external fun nativeStoreTvGuideGridJson(
+        storeHandle: Long, playlistId: Long, groupName: String?, fromTs: Long, toTs: Long, nowTs: Long, maxChannels: Int
+    ): String
+    @JvmStatic external fun nativeStoreExportBackupJson(storeHandle: Long): String
+    @JvmStatic external fun nativeStoreImportBackupJson(storeHandle: Long, rawJson: String, merge: Boolean): String
+    @JvmStatic external fun nativeCloudSyncPushJson(storeHandle: Long): String
+    @JvmStatic external fun nativeCloudSyncPullJson(storeHandle: Long): String
+    @JvmStatic external fun nativeLibraryUpsertShareJson(storeHandle: Long, shareJson: String): String
+    @JvmStatic external fun nativeLibraryListSharesJson(storeHandle: Long): String
+    @JvmStatic external fun nativeLibraryDeleteShare(storeHandle: Long, shareId: Long): Int
+    @JvmStatic external fun nativeLibraryScanShareJson(storeHandle: Long, shareId: Long): String
+    @JvmStatic external fun nativeLibraryImportLocalPathJson(storeHandle: Long, pathOrUrl: String, titleHint: String?): String
+    @JvmStatic external fun nativeLibraryListItemsJson(
+        storeHandle: Long, mediaKind: String?, shareId: Long, continueWatching: Boolean, favoritesOnly: Boolean, limit: Int
+    ): String
+    @JvmStatic external fun nativeLibraryUpdateProgress(
+        storeHandle: Long, itemId: Long, positionMs: Long, durationMs: Long, markWatched: Int
+    ): Int
+    @JvmStatic external fun nativeLibraryEnrichItemJson(storeHandle: Long, itemId: Long): String
+    @JvmStatic external fun nativeSubtitlesSearchOpenSubtitlesJson(
+        storeHandle: Long, query: String, imdbId: String?, language: String
+    ): String
+    @JvmStatic external fun nativeSubtitlesDownloadOpenSubtitlesText(storeHandle: Long, idOrUrl: String): String?
+    @JvmStatic external fun nativeLibraryResolveSkipSegmentsJson(storeHandle: Long, itemId: Long): String
+    @JvmStatic external fun nativeTraktScrobbleJson(
+        storeHandle: Long, itemId: Long, action: String, progressPct: Float
+    ): String
+    @JvmStatic external fun nativeCollectionsListJson(storeHandle: Long): String
+    @JvmStatic external fun nativeCollectionsUpsertJson(storeHandle: Long, collectionJson: String): String
+    @JvmStatic external fun nativeParentalSetPin(storeHandle: Long, pin: String): Int
+    @JvmStatic external fun nativeParentalVerifyPin(storeHandle: Long, pin: String): Boolean
+    @JvmStatic external fun nativeSendToTvDiscoverPeersJson(timeoutMs: Int): String
+    @JvmStatic external fun nativeSendToTvPushJson(storeHandle: Long, targetEndpoint: String, payloadJson: String): String
+    @JvmStatic external fun nativePluginsListJson(storeHandle: Long): String
+    @JvmStatic external fun nativePluginsInstallJson(storeHandle: Long, manifestJson: String): String
+    @JvmStatic external fun nativePluginsSetEnabled(storeHandle: Long, identifier: String, enabled: Boolean): Int
+    @JvmStatic external fun nativePluginsTriggerJson(
+        storeHandle: Long, identifier: String, actionId: String, payloadJson: String
+    ): String
 }

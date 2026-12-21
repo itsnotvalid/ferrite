@@ -4,11 +4,11 @@ version = 4
 
 [[package]]
 name = "ferrite-core"
-version = "0.1.0"
+version = "0.3.0"
 
 [[package]]
 name = "ferrite-ffi"
-version = "0.1.0"
+version = "0.3.0"
 dependencies = [
  "ferrite-core",
  "ferrite-media",
@@ -16,7 +16,7 @@ dependencies = [
 
 [[package]]
 name = "ferrite-linux"
-version = "0.1.0"
+version = "0.3.0"
 dependencies = [
  "ferrite-core",
  "ferrite-media",
@@ -24,11 +24,11 @@ dependencies = [
 
 [[package]]
 name = "ferrite-media"
-version = "0.1.0"
+version = "0.3.0"
 
 [[package]]
 name = "ferrite-windows"
-version = "0.1.0"
+version = "0.3.0"
 dependencies = [
  "ferrite-core",
  "ferrite-media",
