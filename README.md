@@ -3,7 +3,7 @@
 [![License: MITNC-1.0](https://img.shields.io/badge/License-MITNC--1.0-red.svg)](LICENSE)
 [![Repository: ngjames/ferrite](https://img.shields.io/badge/GitHub-ngjames%2Fferrite-181717?logo=github)](https://github.com/ngjames/ferrite)
 
-**Ferrite v0.3** (`io.ngjames.ferrite`) is a fast, lightweight, 100% free & open-source **Universal Media & IPTV Player** (inspired by **Infuse** and **IINA** — zero Pro paywall, zero tracking, zero telemetry) powered by a **high-efficiency SIMD & pure-Rust crate-accelerated engine** (`memchr`, `bytes`, `crc32fast`, `rustc-hash`, `symphonia`, `serde_json`, `flate2`, `quick-xml`, `sha2`, `base64`) paired with native hardware- and software-accelerated UI clients across **macOS, iOS, iPadOS, Apple TV (tvOS), Android, Android TV, Windows, and Linux**.
+**Ferrite** is a fast, lightweight, 100% free & open-source **Universal Media & IPTV Player** (inspired by **Infuse** and **IINA** — zero Pro paywall, zero tracking, zero telemetry) powered by a **high-efficiency SIMD & pure-Rust crate-accelerated engine** (`memchr`, `bytes`, `crc32fast`, `rustc-hash`, `symphonia`, `serde_json`, `flate2`, `quick-xml`, `sha2`, `base64`) paired with native hardware- and software-accelerated UI clients across **macOS, iOS, iPadOS, Apple TV (tvOS), Android, Android TV, Windows, and Linux**.
 
 For deep-dive system diagrams, crate boundaries, container/bitstream normalizers, subtitle & cast protocols, dual-stack Happy Eyeballs & SOCKS5 routing, SQLite FTS5 schema, IINA-style plugin architecture, and FFI/JNI memory layout, see **[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)**.
 
