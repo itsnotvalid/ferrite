@@ -219,17 +219,14 @@ mod win_metrics {
     #[link(name = "kernel32")]
     extern "system" {
         pub fn GetCurrentProcess() -> *mut c_void;
+        pub fn GetModuleHandleA(lp_module_name: *const u8) -> *mut c_void;
+        pub fn GetProcAddress(h_module: *mut c_void, lp_proc_name: *const u8) -> *mut c_void;
         pub fn GetProcessTimes(
             process: *mut c_void,
             creation: *mut FileTime,
             exit: *mut FileTime,
             kernel: *mut FileTime,
             user: *mut FileTime,
-        ) -> i32;
-        pub fn K32GetProcessMemoryInfo(
-            process: *mut c_void,
-            ppsmem_counters: *mut ProcessMemoryCounters,
-            cb: u32,
         ) -> i32;
     }
 
@@ -259,11 +256,26 @@ fn read_process_cpu_secs() -> Option<f64> {
 
 #[cfg(target_os = "windows")]
 fn read_process_memory_mb() -> f64 {
+    type K32MemFn = unsafe extern "system" fn(
+        *mut std::ffi::c_void,
+        *mut win_metrics::ProcessMemoryCounters,
+        u32,
+    ) -> i32;
     let mut pmc = win_metrics::ProcessMemoryCounters::default();
     pmc.cb = std::mem::size_of::<win_metrics::ProcessMemoryCounters>() as u32;
     let ok = unsafe {
-        let h = win_metrics::GetCurrentProcess();
-        win_metrics::K32GetProcessMemoryInfo(h, &mut pmc, pmc.cb)
+        let k32 = win_metrics::GetModuleHandleA(b"kernel32.dll\0".as_ptr());
+        if k32.is_null() {
+            0
+        } else {
+            let proc_addr = win_metrics::GetProcAddress(k32, b"K32GetProcessMemoryInfo\0".as_ptr());
+            if proc_addr.is_null() {
+                0
+            } else {
+                let func: K32MemFn = std::mem::transmute(proc_addr);
+                func(win_metrics::GetCurrentProcess(), &mut pmc, pmc.cb)
+            }
+        }
     };
     if ok != 0 {
         pmc.working_set_size as f64 / (1024.0 * 1024.0)

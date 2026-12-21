@@ -108,7 +108,13 @@ jobs:
         shell: pwsh
         run: |
           cargo test -p ferrite-media
-          cargo test -p ferrite-windows
+          $out = cargo test -p ferrite-windows 2>&1 | Tee-Object -Variable testOut
+          if ($LASTEXITCODE -ne 0) {
+            $testOut | Select-String -Pattern "error(\[|:)|FAILED|panicked" | Select-Object -Last 25 | ForEach-Object {
+              Write-Host "::error::$($_.Line)"
+            }
+            exit $LASTEXITCODE
+          }
       - name: Build Windows x86_64 & ARM64 Installers and Portable ZIPs
         shell: pwsh
         run: |

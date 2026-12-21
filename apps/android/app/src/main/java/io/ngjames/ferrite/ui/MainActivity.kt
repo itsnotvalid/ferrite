@@ -866,8 +866,9 @@ class MainActivity : AppCompatActivity() {
         }
         val sysSummary = buildString {
             append(String.format(Locale.US, "CPU %.1f%% · RAM %.0f MB", t.cpuPercent, t.memoryMb))
-            if (t.vramMb > 0.5) {
-                append(String.format(Locale.US, " · VRAM %.0f MB", t.vramMb))
+            val vram = t.vramMb
+            if (vram != null && vram > 0.5) {
+                append(String.format(Locale.US, " · VRAM %.0f MB", vram))
             } else {
                 append(" · VRAM N/A")
             }

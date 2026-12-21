@@ -155,17 +155,15 @@ public final class AVPlayerFallbackEngine {
             }
         }()
 
-        var attrs: [String: Any] = [
+        let effectiveBgAlpha = style.lowercased() == "cinema" ? max(bgAlpha, 0.85) : bgAlpha
+        let attrs: [String: Any] = [
             kCMTextMarkupAttribute_ForegroundColorARGB as String: [1.0, r, g, b],
-            kCMTextMarkupAttribute_BackgroundColorARGB as String: [bgAlpha, 0.0, 0.0, 0.0],
+            kCMTextMarkupAttribute_BackgroundColorARGB as String: [effectiveBgAlpha, 0.0, 0.0, 0.0],
             kCMTextMarkupAttribute_RelativeFontSize as String: Int(max(50, min(250, round(scale * 100.0)))),
             kCMTextMarkupAttribute_FontFamilyName as String: fontName,
             kCMTextMarkupAttribute_BoldStyle as String: bold,
             kCMTextMarkupAttribute_CharacterEdgeStyle as String: edgeStyle,
         ]
-        if style.lowercased() == "cinema" {
-            attrs[kCMTextMarkupAttribute_WindowBackgroundColorARGB as String] = [bgAlpha, 0.0, 0.0, 0.0]
-        }
 
         if let rule = AVTextStyleRule(textMarkupAttributes: attrs) {
             item.textStyleRules = [rule]
@@ -334,13 +332,15 @@ public final class AVPlayerFallbackEngine {
                 let selectedOpt = item.currentMediaSelection.selectedMediaOption(in: audioGroup)
                 for (idx, opt) in audioGroup.options.enumerated() {
                     if opt == selectedOpt { selectedAudioIdx = idx }
-                    let lang = opt.locale?.identifier ?? opt.extendedLanguageTag ?? ""
+                    let lang = opt.locale?.identifier ?? opt.extendedLanguageTag ?? opt.displayName
+                    let codecLabel = self.cachedSnapshot.audioCodec.isEmpty ? "Audio" : self.cachedSnapshot.audioCodec
                     audioItems.append(AudioTrackItem(
                         index: idx,
                         pid: UInt16(idx),
-                        codec: self.cachedSnapshot.audioCodec.isEmpty ? "Audio" : self.cachedSnapshot.audioCodec,
-                        language: lang,
-                        label: opt.displayName
+                        codecId: 0,
+                        codec: codecLabel,
+                        language: lang.isEmpty ? nil : lang,
+                        isAtmos: false
                     ))
                 }
             }

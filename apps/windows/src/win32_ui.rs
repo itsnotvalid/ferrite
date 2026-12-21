@@ -2930,7 +2930,7 @@ unsafe fn paint_workspace(hdc: HDC, rt: &mut WinRuntime, w: i32, h: i32) {
     // 4. Interactive Control Bar (Play/Pause, Prev, Next, Title, CC, HUD, PiP, Full Screen / Exit Full)
     fill_solid(hdc, layout.control_bar, pal.control_bg);
     let btns = compute_control_bar_buttons(layout.control_bar);
-    let draw_btn = |r: RectI32, label: &str, active: bool| {
+    let draw_btn = |r: RectI32, label: &str, active: bool| unsafe {
         fill_solid(hdc, r, if active { pal.accent } else { pal.card_sel_bg });
         draw_text_aligned(
             hdc,
