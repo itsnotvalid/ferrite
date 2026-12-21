@@ -25,9 +25,38 @@ public final class AVPlayerFallbackEngine {
     public init() {
         player.automaticallyWaitsToMinimizeStalling = true
         player.allowsExternalPlayback = true
+        player.audiovisualBackgroundPlaybackPolicy = .continuesIfPossible
     }
 
-    public func start(url: URL, userAgent: String?, referer: String?) {
+    public func setBackgroundPlayAllowed(_ allowed: Bool) {
+        player.audiovisualBackgroundPlaybackPolicy = allowed ? .continuesIfPossible : .pauses
+    }
+
+    public func setSubtitlesEnabled(_ enabled: Bool, preferredLanguage: String? = nil) {
+        guard let item = player.currentItem else { return }
+        Task { @MainActor in
+            guard let group = try? await item.asset.loadMediaSelectionGroup(for: .legible) else { return }
+            if !enabled {
+                item.select(nil, in: group)
+                return
+            }
+            if let lang = preferredLanguage, !lang.isEmpty {
+                let filtered = AVMediaSelectionGroup.mediaSelectionOptions(
+                    from: group.options,
+                    with: Locale(identifier: lang)
+                )
+                if let match = filtered.first {
+                    item.select(match, in: group)
+                    return
+                }
+            }
+            if let first = group.defaultOption ?? group.options.first {
+                item.select(first, in: group)
+            }
+        }
+    }
+
+    public func start(url: URL, userAgent: String?, referer: String?, subtitlesEnabled: Bool = true, preferredSubtitleLanguage: String? = nil) {
         stop()
         startTimestamp = CACurrentMediaTime()
 
@@ -43,6 +72,7 @@ public final class AVPlayerFallbackEngine {
         let asset = AVURLAsset(url: url, options: options)
         let item = AVPlayerItem(asset: asset)
         item.preferredForwardBufferDuration = 2.0
+        item.appliesPerFrameHDRDisplayMetadata = true
 
         item.publisher(for: \.status)
             .receive(on: DispatchQueue.main)
@@ -54,6 +84,7 @@ public final class AVPlayerFallbackEngine {
                     let size = item.presentationSize
                     let w = size.width.isFinite && size.width > 0 ? UInt32(size.width) : 0
                     let h = size.height.isFinite && size.height > 0 ? UInt32(size.height) : 0
+                    self.setSubtitlesEnabled(subtitlesEnabled, preferredLanguage: preferredSubtitleLanguage)
                     self.delegate?.avPlayerDidBecomeReady(startupMs: elapsedMs, width: w, height: h)
                 case .failed:
                     let msg = item.error?.localizedDescription ?? "AVPlayer failed to open stream"

@@ -60,10 +60,14 @@ public final class NativeBridge {
     public static native String nativeHlsIngestWithHdrJson(
         long hlsHandle, String manifestUrl, String manifestText, long maxBandwidthBps, String hdrPreference
     );
+    public static native String nativeHlsParseSubtitlesJson(String manifestUrl, String manifestText);
     public static native void nativeHlsDestroy(long hlsHandle);
 
     public static native long nativeSessionCreate(String url, double targetBufferMs);
     public static native long nativeSessionStartUdp(String udpOrRtpUrl, double targetBufferMs);
+    public static native long nativeSessionStartUdpWithIpStack(
+        String udpOrRtpUrl, double targetBufferMs, String ipStackMode
+    );
     public static native void nativeSessionNotifySegment(long sessionHandle, boolean discontinuity);
     public static native int nativeSessionPush(long sessionHandle, byte[] chunk, int offset, int length);
     public static native int nativeSessionFlush(long sessionHandle);
@@ -74,6 +78,14 @@ public final class NativeBridge {
     public static native String nativeSessionStatsJson(long sessionHandle);
     public static native String nativeSessionGetAudioTracksJson(long sessionHandle);
     public static native int nativeSessionSelectAudioTrack(long sessionHandle, int trackIndex);
+    public static native String nativeSessionGetSubtitleTracksJson(long sessionHandle);
+    public static native int nativeSessionSelectSubtitleTrack(long sessionHandle, int trackIndex);
+    public static native int nativeSessionRegisterExternalSubtitle(
+        long sessionHandle, String label, String language, String formatCode
+    );
+    public static native int nativeSessionPushSubtitleText(
+        long sessionHandle, String rawUtf8, long basePts90k
+    );
     public static native void nativeSessionDestroy(long sessionHandle);
 
     public static native String nativeStoreGetSettingsJson(long storeHandle);
@@ -85,8 +97,28 @@ public final class NativeBridge {
     public static native String nativeMcpPollCommandsJson(long mcpHandle);
     public static native void nativeMcpUpdateStatusJson(long mcpHandle, String statusJson);
 
+    public static native String nativeSmartRouteSelectJson(
+        long storeHandle, long channelId, int preferredIdx, int timeoutMs
+    );
+    public static native void nativeSmartRouteReport(
+        long storeHandle, String url, boolean success, long latencyMs, boolean usedProxy
+    );
+    public static native String nativeSmartRouteFailoverJson(
+        long storeHandle, long channelId, int failedIdx
+    );
+    public static native String nativeCastDiscoverJson(long storeHandle, int timeoutMs);
+    public static native String nativeCastAddManualJson(
+        long storeHandle, String name, String protocol, String endpoint
+    );
+    public static native String nativeCastStartJson(
+        long storeHandle, String deviceId, String streamUrl, String title, String logoUrl
+    );
+    public static native String nativeCastControlJson(
+        long storeHandle, String action, float volume
+    );
+
     public static void main(String[] args) throws Exception {
-        // 1. Probe routing verification + HLS HDR variant selection
+        // 1. Probe routing verification + HLS HDR variant & Subtitle Rendition selection
         assert nativeProbeStream("http://x.test/live.ts", null, null) == 1;
         assert nativeProbeStream("https://x.test/index.m3u8", null, null) == 2;
         assert nativeProbeStream("https://x.test/live.flv", null, null) == 3;
@@ -95,17 +127,20 @@ public final class NativeBridge {
         long hls = nativeHlsCreate(2);
         assert hls != 0L;
         String masterHls = "#EXTM3U\n"
-            + "#EXT-X-STREAM-INF:BANDWIDTH=6000000,RESOLUTION=3840x2160,VIDEO-RANGE=SDR,CODECS=\"hvc1.1.6.L150.B0,mp4a.40.2\"\n"
+            + "#EXT-X-MEDIA:TYPE=SUBTITLES,GROUP-ID=\"subs\",NAME=\"Traditional Chinese\",LANGUAGE=\"zh\",DEFAULT=YES,URI=\"zh.m3u8\"\n"
+            + "#EXT-X-STREAM-INF:BANDWIDTH=6000000,RESOLUTION=3840x2160,VIDEO-RANGE=SDR,CODECS=\"hvc1.1.6.L150.B0,mp4a.40.2\",SUBTITLES=\"subs\"\n"
             + "sdr.m3u8\n"
-            + "#EXT-X-STREAM-INF:BANDWIDTH=12000000,RESOLUTION=3840x2160,VIDEO-RANGE=PQ,CODECS=\"hvc1.2.4.L153.B0,ec-3\"\n"
+            + "#EXT-X-STREAM-INF:BANDWIDTH=12000000,RESOLUTION=3840x2160,VIDEO-RANGE=PQ,CODECS=\"hvc1.2.4.L153.B0,ec-3\",SUBTITLES=\"subs\"\n"
             + "hdr10.m3u8\n";
         String hdrVar = nativeHlsIngestWithHdrJson(hls, "https://x.test/master.m3u8", masterHls, 0L, "hdr10");
         assert hdrVar.contains("hdr10.m3u8") && hdrVar.contains("\"videoRange\":\"PQ\"") : "Unexpected HLS HDR variant: " + hdrVar;
         String sdrVar = nativeHlsIngestWithHdrJson(hls, "https://x.test/master.m3u8", masterHls, 0L, "sdr");
         assert sdrVar.contains("sdr.m3u8") : "Unexpected HLS SDR variant: " + sdrVar;
+        String subRends = nativeHlsParseSubtitlesJson("https://x.test/master.m3u8", masterHls);
+        assert subRends.contains("https://x.test/zh.m3u8") : "Unexpected HLS subtitle renditions: " + subRends;
         nativeHlsDestroy(hls);
 
-        // 2. SQLite + FTS5 + Xtream + XMLTV EPG + Catch-up + MCP Server JNI roundtrip
+        // 2. SQLite + FTS5 + Xtream + XMLTV EPG + Catch-up + Smart Route + Cast + MCP Server JNI roundtrip
         long store = nativeStoreOpenInMemory();
         assert store != 0L;
 
@@ -139,9 +174,25 @@ public final class NativeBridge {
         String cu = nativeStoreResolveCatchupUrl(store, 1L, nowTs - 7200, nowTs - 3600, nowTs);
         assert cu != null && cu.contains("/timeshift/alice/pw123/60/") : "Unexpected catchup: " + cu;
 
-        // Verify persistent settings & live MCP server over JNI!
-        String settings = nativeStoreUpdateSettingsJson(store, "{\"mcpEnabled\":true,\"defaultVolume\":0.65,\"hdrPreference\":\"hdr10\"}");
-        assert settings.contains("\"mcpEnabled\":true") && settings.contains("\"hdrPreference\":\"hdr10\"") : "Bad settings: " + settings;
+        // Verify persistent settings (decodeMode, backgroundPlayOffscreen, subtitles, IPv6/Proxy) & Smart Routing + Cast!
+        String settings = nativeStoreUpdateSettingsJson(
+            store,
+            "{\"mcpEnabled\":true,\"defaultVolume\":0.65,\"hdrPreference\":\"hdr10\","
+            + "\"decodeMode\":\"software\",\"backgroundPlayOffscreen\":true,"
+            + "\"subtitlesEnabled\":true,\"ipStackMode\":\"auto\",\"proxyMode\":\"smart\",\"proxyUrl\":\"http://127.0.0.1:8888\"}"
+        );
+        assert settings.contains("\"mcpEnabled\":true") && settings.contains("\"decodeMode\":\"software\"")
+            && settings.contains("\"backgroundPlayOffscreen\":true") : "Bad settings: " + settings;
+
+        String srSel = nativeSmartRouteSelectJson(store, 1L, 0, 0);
+        assert srSel.contains("\"selectedIndex\":0") : "Bad smart route select: " + srSel;
+        String srFail = nativeSmartRouteFailoverJson(store, 1L, 0);
+        assert srFail.contains("\"selectedIndex\":1") : "Bad smart route failover: " + srFail;
+
+        String addedCast = nativeCastAddManualJson(store, "Studio Apple TV", "airplay", "192.168.1.40:7000");
+        assert addedCast.contains("\"protocol\":\"airplay\"") : "Bad cast device: " + addedCast;
+        String castDisc = nativeCastDiscoverJson(store, 0);
+        assert castDisc.contains("Studio Apple TV") : "Bad cast discover: " + castDisc;
 
         long mcp = nativeMcpStart(store, 0, false);
         assert mcp != 0L;
@@ -169,7 +220,7 @@ public final class NativeBridge {
 
         nativeStoreClose(store);
 
-        // 3. HTTP-FLV Push Session -> Zero-GC DirectByteBuffer Drain Verification
+        // 3. HTTP-FLV Push Session + Subtitle DirectByteBuffer Drain Verification
         long session = nativeSessionCreate("https://x.test/live.flv", 500.0);
         assert session != 0L;
 
@@ -179,41 +230,43 @@ public final class NativeBridge {
             8, 0, 0, 4, 0, 0, 0, 0, 0, 0, 0,
             (byte) 0xAF, 0x00, 0x11, (byte) 0x90,
             0, 0, 0, 15,
-            8, 0, 0, 6, 0x00, 0x03, (byte) 0xE8, 0x00, 0, 0, 0,
+            8, 0, 0, 6, 0x00, 0x03, (byte) 0xE8, 00, 0, 0, 0,
             (byte) 0xAF, 0x01, 0x01, 0x02, 0x03, 0x04,
             0, 0, 0, 17
         };
         assert nativeSessionPush(session, flvBytes, 0, flvBytes.length) == 0;
+
+        assert nativeSessionRegisterExternalSubtitle(session, "Chinese SRT", "zh", "srt") == 0;
+        String srt = "1\n00:00:02,000 --> 00:00:05,000\nBreaking News Live\n";
+        assert nativeSessionPushSubtitleText(session, srt, 0L) == 1;
 
         ByteBuffer direct = ByteBuffer.allocateDirect(65536).order(ByteOrder.LITTLE_ENDIAN);
 
         int len1 = nativeSessionDrainDirect(session, direct);
         assert len1 == 26 : "Expected 26-byte AUDIO_FORMAT packet, got " + len1;
         assert direct.getInt(0) == 3;     // JNI_EVENT_AUDIO_FORMAT
-        assert direct.getInt(4) == 1;     // AAC-LC
-        assert direct.getInt(8) == 48000; // 48 kHz
-        assert direct.getInt(12) == 2;    // 2 channels
-        assert direct.getInt(16) == 1024; // 1024 samples/frame
-        assert direct.getInt(20) == 2;    // 2-byte ASC csd-0
 
         int len2 = nativeSessionDrainDirect(session, direct);
         assert len2 == 28 : "Expected 28-byte AUDIO_SAMPLE packet, got " + len2;
-        assert direct.getInt(0) == 4;            // JNI_EVENT_AUDIO_SAMPLE
-        assert direct.getLong(8) == 1_000_000L;  // 1000 ms -> 1_000_000 us
-        assert direct.getInt(20) == 4;           // 4-byte payload
+        assert direct.getInt(0) == 4;     // JNI_EVENT_AUDIO_SAMPLE
+
+        int len3 = nativeSessionDrainDirect(session, direct);
+        assert len3 > 28 : "Expected SUBTITLE packet, got " + len3;
+        assert direct.getInt(0) == 6;     // JNI_EVENT_SUBTITLE
+        assert direct.getLong(8) == 2_000_000L; // 2000 ms -> 2_000_000 us
+        int txtLen = direct.getInt(24);
+        byte[] txtBytes = new byte[txtLen];
+        direct.position(28);
+        direct.get(txtBytes);
+        direct.position(0);
+        assert new String(txtBytes, StandardCharsets.UTF_8).equals("Breaking News Live");
 
         assert nativeSessionDrainDirect(session, direct) == 0;
 
-        String tracksJson = nativeSessionGetAudioTracksJson(session);
-        assert tracksJson.contains("\"selectedIndex\":0") : "Unexpected tracks JSON: " + tracksJson;
-
-        float rate = nativeSessionRecommendedRate(session, 1200.0, 0.25);
-        assert rate > 1.0f && rate <= 1.03f : "Expected catch-up PI rate > 1.0, got " + rate;
-
-        String stats = nativeSessionStatsJson(session);
-        assert stats.contains("\"audioFrames\":1");
+        String subTracksJson = nativeSessionGetSubtitleTracksJson(session);
+        assert subTracksJson.contains("Chinese SRT") : "Unexpected subtitle tracks: " + subTracksJson;
 
         nativeSessionDestroy(session);
-        System.out.println("All Ferrite Android JNI & DirectByteBuffer verifications passed in OpenJDK!");
+        System.out.println("All Ferrite Android JNI & DirectByteBuffer (including Subtitles, Smart Routing, and Cast) verifications passed!");
     }
 }

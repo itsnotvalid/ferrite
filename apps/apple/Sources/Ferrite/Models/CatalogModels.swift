@@ -191,6 +191,92 @@ public enum HdrModePreference: String, CaseIterable, Identifiable, Sendable {
     }
 }
 
+public enum DecodeModePreference: String, CaseIterable, Identifiable, Sendable {
+    case auto = "Auto (HW → SW)"
+    case hardware = "Hardware (VideoToolbox)"
+    case software = "Software (CPU)"
+
+    public var id: String { rawValue }
+
+    public var code: String {
+        switch self {
+        case .auto: return "auto"
+        case .hardware: return "hardware"
+        case .software: return "software"
+        }
+    }
+
+    public var shortBadge: String {
+        switch self {
+        case .auto: return "HW Auto"
+        case .hardware: return "HW"
+        case .software: return "SW"
+        }
+    }
+
+    public static func fromCode(_ raw: String) -> DecodeModePreference {
+        switch raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+        case "hardware", "hw": return .hardware
+        case "software", "sw", "cpu": return .software
+        default: return .auto
+        }
+    }
+}
+
+public enum IpStackPreference: String, CaseIterable, Identifiable, Sendable {
+    case auto = "Auto (Happy Eyeballs v6/v4)"
+    case preferIpv6 = "Prefer IPv6"
+    case preferIpv4 = "Prefer IPv4"
+    case ipv4Only = "IPv4 Only"
+    case ipv6Only = "IPv6 Only"
+
+    public var id: String { rawValue }
+
+    public var code: String {
+        switch self {
+        case .auto: return "auto"
+        case .preferIpv6: return "prefer_ipv6"
+        case .preferIpv4: return "prefer_ipv4"
+        case .ipv4Only: return "ipv4_only"
+        case .ipv6Only: return "ipv6_only"
+        }
+    }
+
+    public static func fromCode(_ raw: String) -> IpStackPreference {
+        switch raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+        case "prefer_ipv6": return .preferIpv6
+        case "prefer_ipv4": return .preferIpv4
+        case "ipv4_only", "ipv4", "v4": return .ipv4Only
+        case "ipv6_only", "ipv6", "v6": return .ipv6Only
+        default: return .auto
+        }
+    }
+}
+
+public enum ProxyModePreference: String, CaseIterable, Identifiable, Sendable {
+    case off = "Direct (Proxy Off)"
+    case smart = "Smart Split-Proxy"
+    case all = "Global Proxy (All Traffic)"
+
+    public var id: String { rawValue }
+
+    public var code: String {
+        switch self {
+        case .off: return "off"
+        case .smart: return "smart"
+        case .all: return "all"
+        }
+    }
+
+    public static func fromCode(_ raw: String) -> ProxyModePreference {
+        switch raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+        case "smart", "auto", "split": return .smart
+        case "all", "global", "on": return .all
+        default: return .off
+        }
+    }
+}
+
 public struct AudioTrackItem: Codable, Identifiable, Equatable, Hashable, Sendable {
     public var id: Int { index }
     public let index: Int
@@ -211,6 +297,110 @@ public struct AudioTrackListResponse: Decodable, Sendable {
     public let tracks: [AudioTrackItem]
 }
 
+public struct SubtitleTrackItem: Codable, Identifiable, Equatable, Hashable, Sendable {
+    public var id: Int { index }
+    public let index: Int
+    public let pid: UInt16
+    public let formatId: UInt32
+    public let format: String
+    public let language: String?
+    public let label: String
+    public let hearingImpaired: Bool
+    public let teletextPage: UInt16?
+
+    public var displayTitle: String {
+        if let lang = language, !lang.isEmpty, !label.lowercased().contains(lang.lowercased()) {
+            return "\(lang.uppercased()) · \(label)"
+        }
+        return label
+    }
+}
+
+public struct SubtitleTrackListResponse: Decodable, Sendable {
+    public let selectedIndex: Int
+    public let tracks: [SubtitleTrackItem]
+}
+
+public struct SubtitleCueItem: Decodable, Sendable {
+    public let startMs: Int64
+    public let endMs: Int64
+    public let startPts90k: Int64
+    public let endPts90k: Int64
+    public let text: String
+    public let format: String
+}
+
+public struct HlsSubtitleRenditionItem: Decodable, Sendable {
+    public let groupId: String
+    public let name: String
+    public let language: String?
+    public let isDefault: Bool
+    public let isForced: Bool
+    public let uri: String
+}
+
+public struct SmartRouteSelectionResponse: Decodable, Sendable {
+    public let selectedIndex: Int
+    public let url: String
+    public let label: String?
+    public let userAgent: String?
+    public let referer: String?
+    public let viaProxy: Bool
+    public let proxyUrl: String?
+    public let ipFamily: String
+    public let ipStackMode: String
+    public let proxyMode: String
+    public let latencyMs: UInt64
+}
+
+public struct SmartRouteFailoverResponse: Decodable, Sendable {
+    public let selectedIndex: Int
+    public let url: String?
+    public let label: String?
+    public let userAgent: String?
+    public let referer: String?
+}
+
+public struct CastDeviceItem: Codable, Identifiable, Equatable, Hashable, Sendable {
+    public let id: String
+    public let name: String
+    public let protocolCode: String
+    public let protocolName: String
+    public let model: String?
+    public let host: String
+    public let port: UInt16
+    public let controlUrl: String?
+
+    enum CodingKeys: String, CodingKey {
+        case id, name, protocolName, model, host, port, controlUrl
+        case protocolCode = "protocol"
+    }
+}
+
+public struct CastSessionRecord: Codable, Equatable, Sendable {
+    public var active: Bool = false
+    public var deviceId: String?
+    public var deviceName: String?
+    public var protocolCode: String?
+    public var streamUrl: String?
+    public var title: String?
+    public var isPlaying: Bool = false
+    public var volume: Float = 1.0
+    public var isMuted: Bool = false
+
+    public init() {}
+
+    enum CodingKeys: String, CodingKey {
+        case active, deviceId, deviceName, streamUrl, title, isPlaying, volume, isMuted
+        case protocolCode = "protocol"
+    }
+}
+
+public struct CastDiscoverResponse: Decodable, Sendable {
+    public let devices: [CastDeviceItem]
+    public let session: CastSessionRecord
+}
+
 public enum ActiveEngineKind: String, Sendable {
     case idle = "IDLE"
     case rustSampleBuffer = "RUST CORE"
@@ -221,6 +411,7 @@ public struct PlaybackDiagnostics: Sendable {
     public var activeEngine: ActiveEngineKind = .idle
     public var fallbackReason: String?
     public var videoCodec: String = "—"
+    public var decodeBackendBadge: String = "HW"
     public var width: UInt32 = 0
     public var height: UInt32 = 0
     public var bitDepth: UInt8 = 0
@@ -228,6 +419,7 @@ public struct PlaybackDiagnostics: Sendable {
     public var usingMetalDeinterlacer: Bool = false
     public var hdrBadge: String = ""
     public var audioSummary: String = "—"
+    public var networkBadge: String = ""
     public var playbackRate: Float = 1.0
     public var bufferedMs: Double = 0
     public var bitrateMbps: Double = 0
@@ -258,6 +450,18 @@ public struct AppSettingsRecord: Codable, Equatable, Sendable {
     public var showDiagnosticsHud: Bool
     public var targetBufferMs: Int
     public var customUserAgent: String?
+    public var decodeMode: String?
+    public var backgroundPlayOffscreen: Bool?
+    public var subtitlesEnabled: Bool?
+    public var preferredSubtitleLanguage: String?
+    public var subtitleDelayMs: Int?
+    public var subtitleScale: Float?
+    public var subtitleBgOpacity: Float?
+    public var ipStackMode: String?
+    public var smartRoutingEnabled: Bool?
+    public var proxyMode: String?
+    public var proxyUrl: String?
+    public var noProxy: String?
 }
 
 public struct McpCommandRecord: Decodable, Sendable {
@@ -270,6 +474,11 @@ public struct McpCommandRecord: Decodable, Sendable {
     public let muted: Bool?
     public let enginePreference: String?
     public let hdrPreference: String?
+    public let decodeMode: String?
+    public let backgroundPlayOffscreen: Bool?
+    public let subtitlesEnabled: Bool?
+    public let subtitleTrackIndex: Int?
+    public let subtitleDelayMs: Int?
     public let audioTrackIndex: Int?
     public let multiViewEnabled: Bool?
     public let focusedSlot: Int?

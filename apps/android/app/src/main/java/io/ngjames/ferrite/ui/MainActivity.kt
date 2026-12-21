@@ -9,11 +9,11 @@ import android.app.UiModeManager
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
-import android.content.Intent
 import android.content.res.Configuration
 import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
+import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
@@ -41,6 +41,7 @@ import android.widget.TextView
 import android.widget.Toast
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
+import io.ngjames.ferrite.CastDeviceRecord
 import io.ngjames.ferrite.CatalogRepository
 import io.ngjames.ferrite.ChannelProgrammeRecord
 import io.ngjames.ferrite.ChannelRecord
@@ -53,6 +54,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import org.json.JSONObject
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -61,10 +63,11 @@ import kotlin.math.abs
 
 /**
  * Unified adaptive Android TV (10-foot D-pad remote) and Phone/Tablet (touch + PiP) UI:
- * - Android TV mode (`UI_MODE_TYPE_TELEVISION`): Fullscreen hardware `SurfaceView`, D-pad Up/Down & CH+/CH-
+ * - Android TV mode (`UI_MODE_TYPE_TELEVISION`): Fullscreen `SurfaceView`, D-pad Up/Down & CH+/CH-
  *   instant zapping, 0–9 numeric channel entry OSD, translucent focusable Live Guide drawer, and LAN Drop portal.
  * - Phone / Tablet mode: Touch swipe-to-zap on `SurfaceView`, Picture-in-Picture (`enterPictureInPictureMode`),
- *   FTS5 instant search, EPG & Catch-up schedule dialog, and local `.m3u` SAF file importer.
+ *   off-screen background audio playback, live subtitle caption overlay, DLNA / Google Cast / AirPlay casting,
+ *   Hardware/Software `MediaCodec` switch, and IPv4/IPv6 + HTTP/SOCKS5 Smart Routing & Proxy settings.
  */
 class MainActivity : AppCompatActivity() {
 
@@ -76,6 +79,9 @@ class MainActivity : AppCompatActivity() {
     private var isTelevision: Boolean = false
     private var isGuideVisible: Boolean = true
     private var showHud: Boolean = true
+    private var subtitleScale: Float = 1.0f
+    private var subtitleBgOpacity: Float = 0.68f
+    private var pausedForBackground: Boolean = false
     private var mcpAllowLan: Boolean = false
     private var mcpConfiguredPort: Int = 9876
 
@@ -90,6 +96,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var surfaceView: SurfaceView
     private lateinit var guideOverlay: LinearLayout
     private lateinit var hudTextView: TextView
+    private lateinit var subtitleTextView: TextView
     private lateinit var numericZapBadge: TextView
     private lateinit var groupListView: ListView
     private lateinit var channelListView: ListView
@@ -135,6 +142,7 @@ class MainActivity : AppCompatActivity() {
 
         catalog = CatalogRepository(this)
         player = HybridAndroidPlayer(this).apply {
+            catalogRef = catalog
             onStateChanged = { telemetry, errMsg ->
                 renderHud(telemetry, errMsg)
             }
@@ -143,8 +151,18 @@ class MainActivity : AppCompatActivity() {
         val settings = runCatching { catalog.getSettings() }.getOrNull()
         if (settings != null) {
             showHud = settings.showDiagnosticsHud
+            subtitleScale = settings.subtitleScale.coerceIn(0.6f, 2.2f)
+            subtitleBgOpacity = settings.subtitleBgOpacity.coerceIn(0.15f, 0.95f)
             player.volumeLevel = settings.defaultVolume
             player.hdrPreference = settings.hdrPreference
+            player.decodeMode = settings.decodeMode
+            player.backgroundPlayOffscreen = settings.backgroundPlayOffscreen
+            player.subtitlesEnabled = settings.subtitlesEnabled
+            player.subtitleDelayMs = settings.subtitleDelayMs
+            player.ipStackMode = settings.ipStackMode
+            player.smartRoutingEnabled = settings.smartRoutingEnabled
+            player.proxyMode = settings.proxyMode
+            player.proxyUrl = settings.proxyUrl
             mcpConfiguredPort = settings.mcpPort
             mcpAllowLan = if (isTelevision) true else settings.mcpAllowLan
         } else if (isTelevision) {
@@ -159,6 +177,23 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    override fun onStop() {
+        super.onStop()
+        val inPip = Build.VERSION.SDK_INT >= Build.VERSION_CODES.N && isInPictureInPictureMode
+        if (!isChangingConfigurations && !inPip && !player.backgroundPlayOffscreen && player.isPlaying) {
+            pausedForBackground = true
+            player.setPlaying(false)
+        }
+    }
+
+    override fun onStart() {
+        super.onStart()
+        if (pausedForBackground) {
+            pausedForBackground = false
+            player.setPlaying(true)
+        }
+    }
+
     override fun onDestroy() {
         mainHandler.removeCallbacks(mcpPollRunnable)
         lanServer?.stop()
@@ -170,7 +205,7 @@ class MainActivity : AppCompatActivity() {
 
     override fun onUserLeaveHint() {
         super.onUserLeaveHint()
-        if (!isTelevision && player.isPlaying && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+        if (!isTelevision && !player.backgroundPlayOffscreen && player.isPlaying && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             enterPip()
         }
     }
@@ -187,8 +222,7 @@ class MainActivity : AppCompatActivity() {
     // MARK: - 10-Foot Android TV Remote Control Key Dispatch
 
     override fun onKeyDown(keyCode: Int, event: KeyEvent?): Boolean {
-        // Numeric 0..9 direct channel jump on TV remotes
-        if (keyCode in KeyEvent.KEYCODE_0..KeyEvent.KEYCODE_9 && (!isGuideVisible || !channelListView.hasFocus() && ! isEditingText())) {
+        if (keyCode in KeyEvent.KEYCODE_0..KeyEvent.KEYCODE_9 && (!isGuideVisible || (!channelListView.hasFocus() && !isEditingText()))) {
             val digit = keyCode - KeyEvent.KEYCODE_0
             numericBuffer.append(digit)
             numericZapBadge.text = "CH $numericBuffer"
@@ -209,6 +243,15 @@ class MainActivity : AppCompatActivity() {
             }
             KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE, KeyEvent.KEYCODE_MEDIA_PLAY, KeyEvent.KEYCODE_MEDIA_PAUSE -> {
                 player.togglePlayPause()
+                return true
+            }
+            KeyEvent.KEYCODE_CAPTIONS -> {
+                player.setSubtitlesActive(!player.subtitlesEnabled)
+                Toast.makeText(
+                    this,
+                    if (player.subtitlesEnabled) "Subtitles Enabled" else "Subtitles Off",
+                    Toast.LENGTH_SHORT
+                ).show()
                 return true
             }
             KeyEvent.KEYCODE_MENU, KeyEvent.KEYCODE_GUIDE, KeyEvent.KEYCODE_INFO -> {
@@ -260,7 +303,7 @@ class MainActivity : AppCompatActivity() {
             setBackgroundColor(Color.BLACK)
         }
 
-        // 1. Hardware Video SurfaceView
+        // 1. Video SurfaceView
         surfaceView = SurfaceView(this).apply {
             holder.addCallback(object : SurfaceHolder.Callback {
                 override fun surfaceCreated(holder: SurfaceHolder) {
@@ -277,7 +320,6 @@ class MainActivity : AppCompatActivity() {
             })
         }
 
-        // Touch gestures on Phone/Tablet: tap toggles guide, double-tap pauses, vertical fling zaps channel!
         val detector = GestureDetector(this, object : GestureDetector.SimpleOnGestureListener() {
             override fun onSingleTapConfirmed(e: MotionEvent): Boolean {
                 toggleGuideOverlay()
@@ -303,7 +345,24 @@ class MainActivity : AppCompatActivity() {
         }
         root.addView(surfaceView, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
 
-        // 2. Top-Right Diagnostics HUD
+        // 2. Live Broadcast / WebVTT / CEA-608 / Teletext Subtitle Overlay
+        subtitleTextView = TextView(this).apply {
+            setTextColor(Color.WHITE)
+            gravity = Gravity.CENTER
+            typeface = Typeface.DEFAULT_BOLD
+            setShadowLayer(4f, 0f, 2f, Color.BLACK)
+            setPadding(dp(16), dp(8), dp(16), dp(8))
+            visibility = View.GONE
+        }
+        applySubtitleOverlayStyle()
+        root.addView(
+            subtitleTextView,
+            FrameLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT, Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL).apply {
+                setMargins(dp(32), dp(16), dp(32), dp(36))
+            }
+        )
+
+        // 3. Top-Right Diagnostics HUD
         hudTextView = TextView(this).apply {
             setTextColor(Color.parseColor("#E5E7EB"))
             textSize = 11f
@@ -319,7 +378,7 @@ class MainActivity : AppCompatActivity() {
             }
         )
 
-        // 3. Numeric Remote Channel Entry Badge ("CH 12")
+        // 4. Numeric Remote Channel Entry Badge ("CH 12")
         numericZapBadge = TextView(this).apply {
             setTextColor(Color.WHITE)
             textSize = 24f
@@ -335,7 +394,7 @@ class MainActivity : AppCompatActivity() {
             }
         )
 
-        // 4. Translucent Live Guide & Controls Drawer
+        // 5. Translucent Live Guide & Controls Drawer
         guideOverlay = LinearLayout(this).apply {
             orientation = if (isTelevision || resources.configuration.orientation == Configuration.ORIENTATION_LANDSCAPE) {
                 LinearLayout.HORIZONTAL
@@ -359,26 +418,34 @@ class MainActivity : AppCompatActivity() {
         }
         leftRail.addView(brandTitle)
 
-        val actionRow = LinearLayout(this).apply {
+        val actionRow1 = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
-            setPadding(0, dp(8), 0, dp(8))
+            setPadding(0, dp(8), 0, dp(2))
         }
-        actionRow.addView(makeActionButton("+ Source") { showImportDialog() })
-        actionRow.addView(makeActionButton("EPG") { showEpgScheduleDialog() })
-        actionRow.addView(makeActionButton("AV/HDR") { showAudioAndHdrDialog() })
-        actionRow.addView(makeActionButton("HUD") {
+        actionRow1.addView(makeActionButton("+ Source") { showImportDialog() })
+        actionRow1.addView(makeActionButton("EPG") { showEpgScheduleDialog() })
+        actionRow1.addView(makeActionButton("AV/Sub") { showAudioHdrSubtitleDialog() })
+        actionRow1.addView(makeActionButton("HUD") {
             showHud = !showHud
             renderHud(player.telemetry, null)
         })
+        leftRail.addView(actionRow1)
+
+        val actionRow2 = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setPadding(0, dp(2), 0, dp(8))
+        }
+        actionRow2.addView(makeActionButton("Cast") { showCastDialog() })
+        actionRow2.addView(makeActionButton("Net") { showNetworkProxyDialog() })
         val mcpBtn = makeActionButton(if (catalog.isMcpRunning) "MCP ●" else "MCP") {
             showMcpServerDialog()
         }
         mcpActionButton = mcpBtn
-        actionRow.addView(mcpBtn)
+        actionRow2.addView(mcpBtn)
         if (!isTelevision && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            actionRow.addView(makeActionButton("PiP") { enterPip() })
+            actionRow2.addView(makeActionButton("PiP") { enterPip() })
         }
-        leftRail.addView(actionRow)
+        leftRail.addView(actionRow2)
 
         groupListView = ListView(this).apply {
             dividerHeight = 0
@@ -433,15 +500,26 @@ class MainActivity : AppCompatActivity() {
         rightPane.addView(channelListView, LinearLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
 
         if (guideOverlay.orientation == LinearLayout.HORIZONTAL) {
-            guideOverlay.addView(leftRail, LinearLayout.LayoutParams(dp(250), MATCH_PARENT).apply { rightMargin = dp(12) })
+            guideOverlay.addView(leftRail, LinearLayout.LayoutParams(dp(275), MATCH_PARENT).apply { rightMargin = dp(12) })
             guideOverlay.addView(rightPane, LinearLayout.LayoutParams(dp(420), MATCH_PARENT))
         } else {
-            guideOverlay.addView(leftRail, LinearLayout.LayoutParams(MATCH_PARENT, dp(190)).apply { bottomMargin = dp(10) })
+            guideOverlay.addView(leftRail, LinearLayout.LayoutParams(MATCH_PARENT, dp(220)).apply { bottomMargin = dp(10) })
             guideOverlay.addView(rightPane, LinearLayout.LayoutParams(MATCH_PARENT, 0, 1f))
         }
 
         root.addView(guideOverlay, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
         return root
+    }
+
+    private fun applySubtitleOverlayStyle() {
+        if (!::subtitleTextView.isInitialized) return
+        subtitleTextView.textSize = (if (isTelevision) 19f else 16f) * subtitleScale.coerceIn(0.6f, 2.2f)
+        val alpha = (subtitleBgOpacity.coerceIn(0.15f, 0.95f) * 255f).toInt()
+        subtitleTextView.background = GradientDrawable().apply {
+            shape = GradientDrawable.RECTANGLE
+            cornerRadius = dp(8).toFloat()
+            setColor(Color.argb(alpha, 8, 12, 20))
+        }
     }
 
     private fun reloadCatalogAndUi() {
@@ -509,6 +587,15 @@ class MainActivity : AppCompatActivity() {
         if (errMsg != null) {
             Toast.makeText(this, errMsg, Toast.LENGTH_SHORT).show()
         }
+
+        // Update live subtitle caption overlay independently of HUD visibility
+        if (player.subtitlesEnabled && t.activeSubtitle.isNotBlank() && t.engineName != "IDLE") {
+            subtitleTextView.text = t.activeSubtitle
+            subtitleTextView.visibility = View.VISIBLE
+        } else {
+            subtitleTextView.visibility = View.GONE
+        }
+
         if (!showHud || t.engineName == "IDLE") {
             hudTextView.visibility = View.GONE
             return
@@ -525,13 +612,17 @@ class MainActivity : AppCompatActivity() {
         } else "—"
         val zap = t.startupMs?.let { " · Zap ${it}ms" } ?: ""
         val fb = t.fallbackReason?.let { " ($it)" } ?: ""
+        val dec = if (t.decodeBadge.isNotEmpty()) " [${t.decodeBadge}]" else ""
         hudTextView.text = buildString {
-            append("${t.engineName}$zap$fb\n")
+            append("${t.engineName}$dec$zap$fb\n")
             append("VIDEO : ${t.videoCodec} · $res\n")
             if (t.engineName.startsWith("RUST")) {
                 append("AUDIO : ${t.audioSummary}\n")
                 append(String.format(Locale.US, "CLOCK : %.2fx PI · Buf %.0f ms\n", t.playbackRate, t.bufferedMs))
                 append(String.format(Locale.US, "STREAM: %.2f Mbps · %d TS · %d CC", t.bitrateMbps, t.tsPackets, t.ccDiscontinuities))
+                if (t.networkBadge.isNotEmpty()) {
+                    append("\nNET   : ${t.networkBadge} · Route #${player.activeRouteIdx + 1}")
+                }
             }
         }
     }
@@ -704,25 +795,67 @@ class MainActivity : AppCompatActivity() {
             .show()
     }
 
-    // MARK: - HDR Format Preference & Multi-Track PMT Audio Selector
+    // MARK: - Decode Switch, HDR, Audio Track, Subtitles & Off-Screen Playback Dialogs
 
-    private fun showAudioAndHdrDialog() {
+    private fun showAudioHdrSubtitleDialog() {
         val t = player.telemetry
-        val curHdrPref = player.hdrPreference
         val activeHdr = t.hdrBadge.ifEmpty { "SDR" }
+        val subStatus = if (player.subtitlesEnabled) "ON" else "OFF"
+        val offscreenStatus = if (player.backgroundPlayOffscreen) "Enabled (Audio Continues)" else "Disabled (Pause Off-Screen)"
+
         val options = arrayOf(
-            "HDR Preference: $curHdrPref (Active: $activeHdr)",
-            "Switch Audio Track (${t.audioSummary})"
+            "Video Decode: ${player.decodeMode.uppercase(Locale.US)} (Active: ${t.decodeBadge})",
+            "HDR Preference: ${player.hdrPreference} (Active: $activeHdr)",
+            "Audio Track (${t.audioSummary})",
+            "Subtitles: $subStatus · Delay ${player.subtitleDelayMs} ms · ${(subtitleScale * 100).toInt()}%",
+            "Off-Screen Play: $offscreenStatus"
         )
         AlertDialog.Builder(this)
-            .setTitle("Audio & HDR Options")
+            .setTitle("Video, Audio, HDR & Subtitles")
             .setItems(options) { _, which ->
                 when (which) {
-                    0 -> showHdrModePicker()
-                    1 -> showAudioTrackPicker()
+                    0 -> showDecodeModePicker()
+                    1 -> showHdrModePicker()
+                    2 -> showAudioTrackPicker()
+                    3 -> showSubtitleOptionsDialog()
+                    4 -> {
+                        val next = !player.backgroundPlayOffscreen
+                        player.backgroundPlayOffscreen = next
+                        runCatching { catalog.updateSettings("{\"backgroundPlayOffscreen\":$next}") }
+                        Toast.makeText(
+                            this,
+                            if (next) "Off-screen background audio enabled" else "Playback will pause when off-screen",
+                            Toast.LENGTH_SHORT
+                        ).show()
+                    }
                 }
             }
             .setNegativeButton("Close", null)
+            .show()
+    }
+
+    private fun showDecodeModePicker() {
+        val modes = listOf(
+            "auto" to "Auto (Hardware MediaCodec -> Software Fallback)",
+            "hardware" to "Hardware Decode Only (GPU / SoC MediaCodec)",
+            "software" to "Software Decode (CPU c2.android / OMX.google)"
+        )
+        val labels = modes.map { (code, label) ->
+            if (player.decodeMode.equals(code, ignoreCase = true)) "✓ $label" else label
+        }.toTypedArray()
+
+        AlertDialog.Builder(this)
+            .setTitle("Hardware / Software Video Decoding")
+            .setItems(labels) { _, idx ->
+                val chosen = modes[idx].first
+                player.decodeMode = chosen
+                runCatching { catalog.updateSettings("{\"decodeMode\":\"$chosen\"}") }
+                player.currentChannel?.let { ch ->
+                    player.playChannel(ch, catalog.getStreams(ch.id), routeIndex = player.activeRouteIdx)
+                }
+                Toast.makeText(this, "Decode Mode: ${modes[idx].second}", Toast.LENGTH_SHORT).show()
+            }
+            .setNegativeButton("Cancel", null)
             .show()
     }
 
@@ -775,6 +908,301 @@ class MainActivity : AppCompatActivity() {
                 if (player.selectAudioTrack(idx)) {
                     Toast.makeText(this, "Switched to ${labels[idx].removePrefix("✓ ")}", Toast.LENGTH_SHORT).show()
                 }
+            }
+            .setNegativeButton("Cancel", null)
+            .show()
+    }
+
+    private fun showSubtitleOptionsDialog() {
+        val root = runCatching { JSONObject(player.getSubtitleTracksJson()) }.getOrNull()
+        val tracksArr = root?.optJSONArray("tracks")
+        val selectedIdx = root?.optInt("selectedIndex", if (player.subtitlesEnabled) 0 else -1) ?: -1
+
+        val entries = ArrayList<Pair<String, () -> Unit>>()
+        val offPrefix = if (!player.subtitlesEnabled || selectedIdx < 0) "✓ " else ""
+        entries.add("${offPrefix}Disable Subtitles" to {
+            player.selectSubtitleTrack(-1)
+            runCatching { catalog.updateSettings("{\"subtitlesEnabled\":false}") }
+        })
+
+        if (tracksArr != null && tracksArr.length() > 0) {
+            for (i in 0 until tracksArr.length()) {
+                val tr = tracksArr.optJSONObject(i) ?: continue
+                val label = tr.optString("label", "Subtitle ${i + 1}")
+                val fmt = tr.optString("format", "sub").uppercase(Locale.US)
+                val lang = tr.optString("language", "").takeIf { it.isNotBlank() }?.uppercase(Locale.US)
+                val mark = if (player.subtitlesEnabled && selectedIdx == i) "✓ " else ""
+                val title = buildString {
+                    append(mark)
+                    append("Track ${i + 1}: $label [$fmt]")
+                    if (lang != null) append(" · $lang")
+                }
+                entries.add(title to {
+                    player.selectSubtitleTrack(i)
+                    runCatching { catalog.updateSettings("{\"subtitlesEnabled\":true}") }
+                })
+            }
+        } else {
+            val autoPrefix = if (player.subtitlesEnabled) "✓ " else ""
+            entries.add("${autoPrefix}Enable Auto Captions (CEA-608 / Teletext / HLS WebVTT)" to {
+                player.selectSubtitleTrack(0)
+                runCatching { catalog.updateSettings("{\"subtitlesEnabled\":true}") }
+            })
+        }
+
+        entries.add("Subtitle Timing: -250 ms (Current: ${player.subtitleDelayMs} ms)" to {
+            val next = player.subtitleDelayMs - 250
+            player.updateSubtitleDelay(next)
+            runCatching { catalog.updateSettings("{\"subtitleDelayMs\":$next}") }
+            Toast.makeText(this, "Subtitle delay: $next ms", Toast.LENGTH_SHORT).show()
+        })
+        entries.add("Subtitle Timing: +250 ms (Current: ${player.subtitleDelayMs} ms)" to {
+            val next = player.subtitleDelayMs + 250
+            player.updateSubtitleDelay(next)
+            runCatching { catalog.updateSettings("{\"subtitleDelayMs\":$next}") }
+            Toast.makeText(this, "Subtitle delay: $next ms", Toast.LENGTH_SHORT).show()
+        })
+        if (player.subtitleDelayMs != 0) {
+            entries.add("Reset Subtitle Timing (0 ms)" to {
+                player.updateSubtitleDelay(0)
+                runCatching { catalog.updateSettings("{\"subtitleDelayMs\":0}") }
+            })
+        }
+        for ((sc, lbl) in listOf(0.85f to "85%", 1.0f to "100%", 1.25f to "125%", 1.5f to "150%")) {
+            val mark = if (abs(subtitleScale - sc) < 0.05f) "✓ " else ""
+            entries.add("${mark}Font Size: $lbl" to {
+                subtitleScale = sc
+                applySubtitleOverlayStyle()
+                runCatching { catalog.updateSettings("{\"subtitleScale\":$sc}") }
+            })
+        }
+
+        AlertDialog.Builder(this)
+            .setTitle("Subtitle Tracks, Sync & Styling")
+            .setItems(entries.map { it.first }.toTypedArray()) { _, idx ->
+                entries.getOrNull(idx)?.second?.invoke()
+            }
+            .setNegativeButton("Close", null)
+            .show()
+    }
+
+    // MARK: - DLNA / Google Cast / AirPlay LAN Discovery & Remote Casting
+
+    private fun showCastDialog() {
+        Toast.makeText(this, "Scanning LAN for DLNA, Google Cast & AirPlay receivers…", Toast.LENGTH_SHORT).show()
+        uiScope.launch {
+            val discovered = withContext(Dispatchers.IO) {
+                val wm = applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
+                val lock = runCatching {
+                    wm?.createMulticastLock("ferrite-cast-scan")?.apply {
+                        setReferenceCounted(false)
+                        acquire()
+                    }
+                }.getOrNull()
+                try {
+                    runCatching { catalog.discoverCastDevices(1300) }.getOrNull()
+                } finally {
+                    runCatching { if (lock?.isHeld == true) lock.release() }
+                }
+            }
+
+            val devices = discovered?.first ?: emptyList()
+            val session = discovered?.second
+
+            val items = ArrayList<Pair<String, () -> Unit>>()
+            if (session?.active == true) {
+                val targetName = session.deviceName ?: "Remote Receiver"
+                items.add("⏯ Pause / Resume on $targetName" to {
+                    val act = if (session.isPlaying) "pause" else "play"
+                    uiScope.launch(Dispatchers.IO) {
+                        runCatching { catalog.controlCasting(act) }
+                    }
+                })
+                items.add("⏹ Stop Casting ($targetName)" to {
+                    uiScope.launch {
+                        withContext(Dispatchers.IO) { runCatching { catalog.controlCasting("stop") } }
+                        Toast.makeText(this@MainActivity, "Stopped remote cast session", Toast.LENGTH_SHORT).show()
+                    }
+                })
+            }
+
+            for (dev in devices) {
+                items.add("Cast to ${dev.name} [${dev.protocolName} · ${dev.host}:${dev.port}]" to {
+                    castCurrentChannelTo(dev)
+                })
+            }
+
+            items.add("+ Add Manual Receiver (DLNA / AirPlay / Google Cast)" to {
+                showManualCastReceiverDialog()
+            })
+
+            val title = if (session?.active == true) {
+                "Cast Active: ${session.deviceName}"
+            } else {
+                "Cast Stream (${devices.size} LAN Receivers)"
+            }
+
+            AlertDialog.Builder(this@MainActivity)
+                .setTitle(title)
+                .setItems(items.map { it.first }.toTypedArray()) { _, idx ->
+                    items.getOrNull(idx)?.second?.invoke()
+                }
+                .setNegativeButton("Close", null)
+                .show()
+        }
+    }
+
+    private fun castCurrentChannelTo(dev: CastDeviceRecord) {
+        val ch = player.currentChannel
+        val url = player.routes.getOrNull(player.activeRouteIdx)?.url ?: ch?.activeUrl
+        if (ch == null || url.isNullOrBlank()) {
+            Toast.makeText(this, "Start playing a channel first to cast it", Toast.LENGTH_SHORT).show()
+            return
+        }
+        uiScope.launch {
+            val res = withContext(Dispatchers.IO) {
+                runCatching { catalog.startCasting(dev.id, url, ch.name, ch.logoUrl) }
+            }
+            res.onSuccess {
+                Toast.makeText(this@MainActivity, "Casting ${ch.name} to ${dev.name} (${dev.protocolName})", Toast.LENGTH_LONG).show()
+            }.onFailure { err ->
+                Toast.makeText(this@MainActivity, err.message ?: "Cast launch failed", Toast.LENGTH_LONG).show()
+            }
+        }
+    }
+
+    private fun showManualCastReceiverDialog() {
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(20), dp(12), dp(20), dp(4))
+        }
+        val nameIn = EditText(this).apply { hint = "Receiver Name (e.g. Bedroom TV)" }
+        val protoIn = EditText(this).apply {
+            hint = "Protocol: dlna, airplay, or google_cast"
+            setText("dlna")
+        }
+        val endpointIn = EditText(this).apply { hint = "192.168.1.50:8008 or http://192.168.1.40:1400/desc.xml" }
+        box.addView(nameIn); box.addView(protoIn); box.addView(endpointIn)
+
+        AlertDialog.Builder(this)
+            .setTitle("Add Manual Cast Receiver")
+            .setView(box)
+            .setPositiveButton("Save & Cast") { _, _ ->
+                val name = nameIn.text.toString().trim().ifEmpty { "Manual TV" }
+                val proto = protoIn.text.toString().trim().ifEmpty { "dlna" }
+                val ep = endpointIn.text.toString().trim()
+                if (ep.isNotEmpty()) {
+                    uiScope.launch {
+                        val added = withContext(Dispatchers.IO) {
+                            runCatching { catalog.addManualCastDevice(name, proto, ep) }
+                        }
+                        added.onSuccess { dev ->
+                            if (player.currentChannel != null) {
+                                castCurrentChannelTo(dev)
+                            } else {
+                                Toast.makeText(this@MainActivity, "Added ${dev.name}", Toast.LENGTH_SHORT).show()
+                            }
+                        }.onFailure { err ->
+                            Toast.makeText(this@MainActivity, err.message ?: "Invalid endpoint", Toast.LENGTH_LONG).show()
+                        }
+                    }
+                }
+            }
+            .setNegativeButton("Cancel", null)
+            .show()
+    }
+
+    // MARK: - IPv4 / IPv6 Stack, Smart Routing & HTTP/SOCKS5 Proxy Configuration
+
+    private fun showNetworkProxyDialog() {
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(20), dp(14), dp(20), dp(8))
+        }
+
+        val ipModes = listOf(
+            "auto" to "Dual-Stack Happy Eyeballs (Auto)",
+            "prefer_ipv6" to "Prefer IPv6 -> IPv4 Fallback",
+            "prefer_ipv4" to "Prefer IPv4 -> IPv6 Fallback",
+            "ipv4_only" to "IPv4 Only",
+            "ipv6_only" to "IPv6 Only"
+        )
+        var selectedIpMode = player.ipStackMode
+
+        val ipBtn = Button(this).apply {
+            isAllCaps = false
+            val lbl = ipModes.firstOrNull { it.first == selectedIpMode }?.second ?: selectedIpMode
+            text = "IP Stack: $lbl"
+            setOnClickListener {
+                val curIdx = ipModes.indexOfFirst { it.first == selectedIpMode }
+                val next = ipModes[(curIdx + 1) % ipModes.size]
+                selectedIpMode = next.first
+                text = "IP Stack: ${next.second}"
+            }
+        }
+
+        val smartRouteCheck = CheckBox(this).apply {
+            text = "Smart Multi-Route Latency Probing & Auto-Failover"
+            isChecked = player.smartRoutingEnabled
+        }
+
+        val proxyModes = listOf(
+            "off" to "Direct (Proxy Off)",
+            "smart" to "Smart Split Proxy (Auto Geo-Unblock)",
+            "all" to "Route All Traffic via Proxy"
+        )
+        var selectedProxyMode = player.proxyMode
+
+        val proxyModeBtn = Button(this).apply {
+            isAllCaps = false
+            val lbl = proxyModes.firstOrNull { it.first == selectedProxyMode }?.second ?: selectedProxyMode
+            text = "Proxy Mode: $lbl"
+            setOnClickListener {
+                val curIdx = proxyModes.indexOfFirst { it.first == selectedProxyMode }
+                val next = proxyModes[(curIdx + 1) % proxyModes.size]
+                selectedProxyMode = next.first
+                text = "Proxy Mode: ${next.second}"
+            }
+        }
+
+        val proxyUrlIn = EditText(this).apply {
+            hint = "Proxy URL (http://host:8080 or socks5://host:1080)"
+            setText(player.proxyUrl)
+            setSingleLine(true)
+        }
+
+        box.addView(ipBtn)
+        box.addView(smartRouteCheck)
+        box.addView(proxyModeBtn)
+        box.addView(proxyUrlIn)
+
+        AlertDialog.Builder(this)
+            .setTitle("IPv4/IPv6 Stack, Smart Routing & Proxy")
+            .setView(box)
+            .setPositiveButton("Save & Apply") { _, _ ->
+                val pUrl = proxyUrlIn.text.toString().trim()
+                val smartOn = smartRouteCheck.isChecked
+                player.ipStackMode = selectedIpMode
+                player.smartRoutingEnabled = smartOn
+                player.proxyMode = selectedProxyMode
+                player.proxyUrl = pUrl
+
+                val patch = JSONObject().apply {
+                    put("ipStackMode", selectedIpMode)
+                    put("smartRoutingEnabled", smartOn)
+                    put("proxyMode", selectedProxyMode)
+                    put("proxyUrl", pUrl)
+                }
+                runCatching { catalog.updateSettings(patch.toString()) }
+
+                player.currentChannel?.let { ch ->
+                    player.playChannel(ch, catalog.getStreams(ch.id))
+                }
+                Toast.makeText(
+                    this,
+                    "Applied ${selectedIpMode.uppercase(Locale.US)} · Proxy ${selectedProxyMode.uppercase(Locale.US)}",
+                    Toast.LENGTH_SHORT
+                ).show()
             }
             .setNegativeButton("Cancel", null)
             .show()
@@ -887,6 +1315,14 @@ class MainActivity : AppCompatActivity() {
                 }
             )
             put("hdrPreference", player.hdrPreference)
+            put("decodeMode", player.decodeMode)
+            put("backgroundPlayOffscreen", player.backgroundPlayOffscreen)
+            put("subtitlesEnabled", player.subtitlesEnabled)
+            put("subtitleTrackIndex", player.selectedSubtitleTrackIndex)
+            put("subtitleDelayMs", player.subtitleDelayMs)
+            put("ipStackMode", player.ipStackMode)
+            put("smartRoutingEnabled", player.smartRoutingEnabled)
+            put("proxyMode", player.proxyMode)
             put("activeEngine", t.engineName)
             put("multiViewEnabled", false)
             put("focusedSlot", 0)
@@ -949,22 +1385,48 @@ class MainActivity : AppCompatActivity() {
                     }
                 }
                 "set_options" -> {
+                    var requiresRestart = false
                     if (obj.has("enginePreference") && !obj.isNull("enginePreference")) {
                         player.engineMode = when (obj.optString("enginePreference").lowercase(Locale.US)) {
                             "rust", "force_rust" -> HybridAndroidPlayer.EngineMode.FORCE_RUST
                             "native_fallback", "exoplayer" -> HybridAndroidPlayer.EngineMode.FORCE_EXOPLAYER
                             else -> HybridAndroidPlayer.EngineMode.AUTO_HYBRID
                         }
+                        requiresRestart = true
                     }
                     if (obj.has("hdrPreference") && !obj.isNull("hdrPreference")) {
                         val hdrPref = obj.optString("hdrPreference", "auto").lowercase(Locale.US)
                         if (hdrPref.isNotEmpty() && hdrPref != player.hdrPreference) {
                             player.hdrPreference = hdrPref
                             runCatching { catalog.updateSettings("{\"hdrPreference\":\"$hdrPref\"}") }
-                            player.currentChannel?.let { ch ->
-                                player.playChannel(ch, catalog.getStreams(ch.id), routeIndex = player.activeRouteIdx)
-                            }
+                            requiresRestart = true
                         }
+                    }
+                    if (obj.has("decodeMode") && !obj.isNull("decodeMode")) {
+                        val dec = obj.optString("decodeMode", "auto").lowercase(Locale.US)
+                        if (dec.isNotEmpty() && dec != player.decodeMode) {
+                            player.decodeMode = dec
+                            runCatching { catalog.updateSettings("{\"decodeMode\":\"$dec\"}") }
+                            requiresRestart = true
+                        }
+                    }
+                    if (obj.has("backgroundPlayOffscreen") && !obj.isNull("backgroundPlayOffscreen")) {
+                        val bg = obj.optBoolean("backgroundPlayOffscreen", true)
+                        player.backgroundPlayOffscreen = bg
+                        runCatching { catalog.updateSettings("{\"backgroundPlayOffscreen\":$bg}") }
+                    }
+                    if (obj.has("subtitlesEnabled") && !obj.isNull("subtitlesEnabled")) {
+                        val subOn = obj.optBoolean("subtitlesEnabled", true)
+                        player.setSubtitlesActive(subOn)
+                        runCatching { catalog.updateSettings("{\"subtitlesEnabled\":$subOn}") }
+                    }
+                    if (obj.has("subtitleTrackIndex") && !obj.isNull("subtitleTrackIndex")) {
+                        player.selectSubtitleTrack(obj.optInt("subtitleTrackIndex", -1))
+                    }
+                    if (obj.has("subtitleDelayMs") && !obj.isNull("subtitleDelayMs")) {
+                        val d = obj.optInt("subtitleDelayMs", 0)
+                        player.updateSubtitleDelay(d)
+                        runCatching { catalog.updateSettings("{\"subtitleDelayMs\":$d}") }
                     }
                     if (obj.has("audioTrackIndex") && !obj.isNull("audioTrackIndex")) {
                         player.selectAudioTrack(obj.optInt("audioTrackIndex", 0).coerceAtLeast(0))
@@ -973,6 +1435,12 @@ class MainActivity : AppCompatActivity() {
                         val rIdx = obj.optInt("routeIndex", 0)
                         player.currentChannel?.let { ch ->
                             player.playChannel(ch, catalog.getStreams(ch.id), routeIndex = rIdx)
+                        }
+                        requiresRestart = false
+                    }
+                    if (requiresRestart) {
+                        player.currentChannel?.let { ch ->
+                            player.playChannel(ch, catalog.getStreams(ch.id), routeIndex = player.activeRouteIdx)
                         }
                     }
                     if (obj.has("showDiagnosticsHud") && !obj.isNull("showDiagnosticsHud")) {
@@ -1044,6 +1512,28 @@ class MainActivity : AppCompatActivity() {
                         if (st.has("hdrPreference") && !st.isNull("hdrPreference")) {
                             player.hdrPreference = st.optString("hdrPreference", player.hdrPreference)
                         }
+                        if (st.has("decodeMode") && !st.isNull("decodeMode")) {
+                            player.decodeMode = st.optString("decodeMode", player.decodeMode)
+                        }
+                        player.backgroundPlayOffscreen = st.optBoolean("backgroundPlayOffscreen", player.backgroundPlayOffscreen)
+                        if (st.has("subtitlesEnabled")) {
+                            player.setSubtitlesActive(st.optBoolean("subtitlesEnabled", player.subtitlesEnabled))
+                        }
+                        if (st.has("subtitleDelayMs")) {
+                            player.updateSubtitleDelay(st.optInt("subtitleDelayMs", player.subtitleDelayMs))
+                        }
+                        if (st.has("subtitleScale")) {
+                            subtitleScale = st.optDouble("subtitleScale", subtitleScale.toDouble()).toFloat()
+                            applySubtitleOverlayStyle()
+                        }
+                        if (st.has("subtitleBgOpacity")) {
+                            subtitleBgOpacity = st.optDouble("subtitleBgOpacity", subtitleBgOpacity.toDouble()).toFloat()
+                            applySubtitleOverlayStyle()
+                        }
+                        player.ipStackMode = st.optString("ipStackMode", player.ipStackMode)
+                        player.smartRoutingEnabled = st.optBoolean("smartRoutingEnabled", player.smartRoutingEnabled)
+                        player.proxyMode = st.optString("proxyMode", player.proxyMode)
+                        player.proxyUrl = st.optString("proxyUrl", player.proxyUrl)
                         showHud = st.optBoolean("showDiagnosticsHud", showHud)
                         renderHud(player.telemetry, null)
                     }

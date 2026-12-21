@@ -230,6 +230,7 @@ impl McpCatalogBackend {
 pub struct McpSharedContext {
     backend: McpCatalogBackend,
     pub player: Mutex<McpPlayerSnapshot>,
+    pub cast: crate::cast::CastManager,
     commands: Mutex<VecDeque<String>>,
     sse_clients: Mutex<Vec<TcpStream>>,
     pub bind_addr: String,
@@ -243,6 +244,7 @@ impl McpSharedContext {
         Self {
             backend,
             player: Mutex::new(McpPlayerSnapshot::default()),
+            cast: crate::cast::CastManager::new(),
             commands: Mutex::new(VecDeque::with_capacity(64)),
             sse_clients: Mutex::new(Vec::new()),
             bind_addr: format!("{}:{}", host, port),
@@ -310,6 +312,15 @@ impl McpServer {
         port: u16,
         allow_lan: bool,
     ) -> Result<Self, String> {
+        Self::start_with_shared_store_and_cast(store, crate::cast::CastManager::new(), port, allow_lan)
+    }
+
+    pub fn start_with_shared_store_and_cast(
+        store: Arc<Mutex<CatalogStore>>,
+        cast: crate::cast::CastManager,
+        port: u16,
+        allow_lan: bool,
+    ) -> Result<Self, String> {
         let maybe_path = store
             .lock()
             .ok()
@@ -318,7 +329,7 @@ impl McpServer {
             Some(path) => McpCatalogBackend::SqlitePath(path),
             None => McpCatalogBackend::SharedStore(store),
         };
-        Self::start_with_backend(backend, port, allow_lan)
+        Self::start_with_backend_and_cast(backend, cast, port, allow_lan)
     }
 
     pub fn start_with_db_path(
@@ -340,6 +351,15 @@ impl McpServer {
         port: u16,
         allow_lan: bool,
     ) -> Result<Self, String> {
+        Self::start_with_backend_and_cast(backend, crate::cast::CastManager::new(), port, allow_lan)
+    }
+
+    pub fn start_with_backend_and_cast(
+        backend: McpCatalogBackend,
+        cast: crate::cast::CastManager,
+        port: u16,
+        allow_lan: bool,
+    ) -> Result<Self, String> {
         let host = if allow_lan { "0.0.0.0" } else { "127.0.0.1" };
         let listener = TcpListener::bind((host, port))
             .map_err(|e| format!("Failed to bind MCP server on {}:{}: {}", host, port, e))?;
@@ -348,7 +368,9 @@ impl McpServer {
             .set_nonblocking(true)
             .map_err(|e| format!("Failed to set nonblocking MCP listener: {}", e))?;
 
-        let ctx = Arc::new(McpSharedContext::new(backend, actual_port, allow_lan));
+        let mut shared = McpSharedContext::new(backend, actual_port, allow_lan);
+        shared.cast = cast;
+        let ctx = Arc::new(shared);
         let stop_flag = Arc::new(AtomicBool::new(false));
 
         let w_ctx = Arc::clone(&ctx);
@@ -896,18 +918,20 @@ fn execute_resource_read(
 }
 
 // ============================================================================
-// MCP Tools Registry & Execution (19 Tools)
+// MCP Tools Registry & Execution (21 Tools)
 // ============================================================================
 
 fn build_tools_list_json() -> String {
     String::from(
         r#"{"tools":[
-{"name":"playback_status","description":"Get live playback status, current channel, active hardware decode engine, volume, Multi-View state, and stream diagnostics.","inputSchema":{"type":"object","properties":{}}},
+{"name":"playback_status","description":"Get live playback status, current channel, active hardware/software decode engine, HDR/audio state, cast session, volume, Multi-View state, and stream diagnostics.","inputSchema":{"type":"object","properties":{}}},
 {"name":"playback_play_channel","description":"Start playing a channel by channel_id or fuzzy channel_name search, optionally targeting a backup stream route or Multi-View tile slot.","inputSchema":{"type":"object","properties":{"channel_id":{"type":"integer","description":"Exact channel ID"},"channel_name":{"type":"string","description":"Channel name search query if channel_id is omitted"},"route_index":{"type":"integer","description":"Optional backup stream line index (0-based)"},"slot":{"type":"integer","description":"Optional Multi-View slot index (0..3)"}}}},
 {"name":"playback_control","description":"Control live playback transport: play, pause, toggle_play_pause, stop, next_channel, previous_channel, return_to_live, or toggle_pip.","inputSchema":{"type":"object","properties":{"action":{"type":"string","enum":["play","pause","toggle_play_pause","stop","next_channel","previous_channel","return_to_live","toggle_pip"]}},"required":["action"]}},
 {"name":"playback_set_audio","description":"Set player audio volume (0.0 to 1.0) and/or mute state.","inputSchema":{"type":"object","properties":{"volume":{"type":"number","description":"Volume level from 0.0 to 1.0"},"muted":{"type":"boolean","description":"Mute or unmute audio"}}}},
-{"name":"playback_set_options","description":"Change play options including hardware engine preference (auto, rust, native_fallback), HDR mode (auto, dolby_vision, hdr10, hlg, sdr), audio_track_index, backup stream route_index, 4-stream multi_view_enabled, focused_slot, show_diagnostics_hud, or show_epg.","inputSchema":{"type":"object","properties":{"engine_preference":{"type":"string","enum":["auto","rust","native_fallback"]},"hdr_preference":{"type":"string","enum":["auto","dolby_vision","hdr10","hlg","sdr"]},"audio_track_index":{"type":"integer","description":"0-based MPEG-TS PMT audio track index"},"route_index":{"type":"integer"},"multi_view_enabled":{"type":"boolean"},"focused_slot":{"type":"integer"},"show_diagnostics_hud":{"type":"boolean"},"show_epg":{"type":"boolean"}}}},
+{"name":"playback_set_options","description":"Change play options including engine_preference (auto, rust, native_fallback), decode_mode (auto, hardware, software), hdr_preference (auto, dolby_vision, hdr10, hlg, sdr), audio_track_index, subtitles_enabled, subtitle_track_index (-1=off), subtitle_delay_ms, subtitle_scale, background_play_offscreen, backup route_index, multi_view_enabled, focused_slot, show_diagnostics_hud, or show_epg.","inputSchema":{"type":"object","properties":{"engine_preference":{"type":"string","enum":["auto","rust","native_fallback"]},"decode_mode":{"type":"string","enum":["auto","hardware","software"]},"hdr_preference":{"type":"string","enum":["auto","dolby_vision","hdr10","hlg","sdr"]},"audio_track_index":{"type":"integer"},"subtitles_enabled":{"type":"boolean"},"subtitle_track_index":{"type":"integer","description":"0-based subtitle track index, or -1 to disable subtitles"},"subtitle_delay_ms":{"type":"integer"},"subtitle_scale":{"type":"number"},"background_play_offscreen":{"type":"boolean"},"route_index":{"type":"integer"},"multi_view_enabled":{"type":"boolean"},"focused_slot":{"type":"integer"},"show_diagnostics_hud":{"type":"boolean"},"show_epg":{"type":"boolean"}}}},
 {"name":"playback_play_catchup","description":"Play an archived catch-up TV programme on a channel by programme_id or [start_ts, stop_ts] Unix timestamps.","inputSchema":{"type":"object","properties":{"channel_id":{"type":"integer"},"programme_id":{"type":"integer"},"start_ts":{"type":"integer"},"stop_ts":{"type":"integer"}},"required":["channel_id"]}},
+{"name":"cast_discover_and_list","description":"Discover DLNA/UPnP MediaRenderers, AirPlay receivers, and Google Cast devices on the IPv4/IPv6 LAN, or register a manual cast receiver endpoint.","inputSchema":{"type":"object","properties":{"timeout_ms":{"type":"integer","description":"Discovery scan window in milliseconds (default 900)"},"add_manual_name":{"type":"string"},"add_manual_protocol":{"type":"string","enum":["dlna","airplay","google_cast"]},"add_manual_endpoint":{"type":"string","description":"Host:port or DLNA UPnP XML description URL"}}}},
+{"name":"cast_control","description":"Start casting the current or specified stream to a DLNA, AirPlay, or Google Cast device (action=cast), or control active remote casting (play, pause, stop, set_volume, mute, unmute).","inputSchema":{"type":"object","properties":{"action":{"type":"string","enum":["cast","play","pause","stop","set_volume","mute","unmute","status"]},"device_id":{"type":"string","description":"Target cast device ID when action=cast"},"channel_id":{"type":"integer","description":"Optional channel_id to cast (defaults to currently playing channel)"},"stream_url":{"type":"string","description":"Optional explicit stream URL override"},"title":{"type":"string"},"volume":{"type":"number"}},"required":["action"]}},
 {"name":"sources_list","description":"List all configured IPTV sources/playlists (M3U, Xtream Codes, and custom playlists).","inputSchema":{"type":"object","properties":{}}},
 {"name":"sources_add_m3u","description":"Add an M3U/M3U8 or #genre# TXT IPTV source from a remote url or inline raw_text, or create an empty custom source.","inputSchema":{"type":"object","properties":{"name":{"type":"string","description":"Display name for the source"},"url":{"type":"string","description":"Remote M3U/M3U8 URL"},"raw_text":{"type":"string","description":"Inline #EXTM3U or #genre# playlist content"},"epg_url":{"type":"string","description":"Optional XMLTV (.xml or .xml.gz) guide URL"}},"required":["name"]}},
 {"name":"sources_add_xtream","description":"Add an Xtream Codes IPTV account (imports live categories, dual MPEG-TS/HLS lines, connection limits, catch-up rules, and XMLTV EPG).","inputSchema":{"type":"object","properties":{"name":{"type":"string"},"server_url":{"type":"string"},"username":{"type":"string"},"password":{"type":"string"}},"required":["name","server_url","username","password"]}},
@@ -919,8 +943,8 @@ fn build_tools_list_json() -> String {
 {"name":"channels_add","description":"Add a new channel to an existing playlist_id (or automatically into 'Custom Channels').","inputSchema":{"type":"object","properties":{"playlist_id":{"type":"integer"},"name":{"type":"string"},"group_name":{"type":"string"},"stream_url":{"type":"string"},"logo_url":{"type":"string"},"tvg_id":{"type":"string"},"user_agent":{"type":"string"},"referer":{"type":"string"}},"required":["name","stream_url"]}},
 {"name":"channels_update","description":"Modify a channel's name, group_name, stream_url, logo_url, tvg_id, is_favorite, is_hidden, or preferred_stream_idx.","inputSchema":{"type":"object","properties":{"channel_id":{"type":"integer"},"name":{"type":"string"},"group_name":{"type":"string"},"stream_url":{"type":"string"},"logo_url":{"type":"string"},"tvg_id":{"type":"string"},"is_favorite":{"type":"boolean"},"is_hidden":{"type":"boolean"},"preferred_stream_idx":{"type":"integer"}},"required":["channel_id"]}},
 {"name":"channels_remove","description":"Delete a channel by channel_id.","inputSchema":{"type":"object","properties":{"channel_id":{"type":"integer"}},"required":["channel_id"]}},
-{"name":"settings_get","description":"View all Ferrite application, playback, HDR, audio, and MCP server settings.","inputSchema":{"type":"object","properties":{}}},
-{"name":"settings_update","description":"Update Ferrite application settings (enginePreference, hdrPreference, preferredAudioLanguage, defaultVolume, liveSnapshotsEnabled, showDiagnosticsHud, targetBufferMs, customUserAgent, mcpPort, mcpAllowLan, mcpEnabled).","inputSchema":{"type":"object","properties":{"enginePreference":{"type":"string","enum":["auto","rust","native_fallback"]},"hdrPreference":{"type":"string","enum":["auto","dolby_vision","hdr10","hlg","sdr"]},"preferredAudioLanguage":{"type":"string","description":"Preferred 3-letter ISO 639-2 language code such as eng, yue, jpn"},"defaultVolume":{"type":"number"},"liveSnapshotsEnabled":{"type":"boolean"},"showDiagnosticsHud":{"type":"boolean"},"targetBufferMs":{"type":"integer"},"customUserAgent":{"type":"string"},"mcpPort":{"type":"integer"},"mcpAllowLan":{"type":"boolean"},"mcpEnabled":{"type":"boolean"}}}}
+{"name":"settings_get","description":"View all Ferrite application, playback, decodeMode, HDR, audio, subtitle, off-screen playback, IPv4/IPv6 network stack, smart routing, proxy, and MCP server settings.","inputSchema":{"type":"object","properties":{}}},
+{"name":"settings_update","description":"Update Ferrite application settings (enginePreference, decodeMode, hdrPreference, preferredAudioLanguage, backgroundPlayOffscreen, subtitlesEnabled, preferredSubtitleLanguage, subtitleDelayMs, subtitleScale, subtitleBgOpacity, ipStackMode, smartRoutingEnabled, proxyMode, proxyUrl, noProxy, defaultVolume, liveSnapshotsEnabled, showDiagnosticsHud, targetBufferMs, customUserAgent, mcpPort, mcpAllowLan, mcpEnabled).","inputSchema":{"type":"object","properties":{"enginePreference":{"type":"string","enum":["auto","rust","native_fallback"]},"decodeMode":{"type":"string","enum":["auto","hardware","software"]},"hdrPreference":{"type":"string","enum":["auto","dolby_vision","hdr10","hlg","sdr"]},"preferredAudioLanguage":{"type":"string"},"backgroundPlayOffscreen":{"type":"boolean"},"subtitlesEnabled":{"type":"boolean"},"preferredSubtitleLanguage":{"type":"string"},"subtitleDelayMs":{"type":"integer"},"subtitleScale":{"type":"number"},"subtitleBgOpacity":{"type":"number"},"ipStackMode":{"type":"string","enum":["auto","ipv4_only","ipv6_only","prefer_ipv6","prefer_ipv4"]},"smartRoutingEnabled":{"type":"boolean"},"proxyMode":{"type":"string","enum":["off","all","smart"]},"proxyUrl":{"type":"string","description":"HTTP, HTTPS, SOCKS5, or SOCKS5h proxy URL e.g. socks5h://user:pass@127.0.0.1:1080"},"noProxy":{"type":"string"},"defaultVolume":{"type":"number"},"liveSnapshotsEnabled":{"type":"boolean"},"showDiagnosticsHud":{"type":"boolean"},"targetBufferMs":{"type":"integer"},"customUserAgent":{"type":"string"},"mcpPort":{"type":"integer"},"mcpAllowLan":{"type":"boolean"},"mcpEnabled":{"type":"boolean"}}}}
 ]}"#,
     )
 }
@@ -1084,20 +1108,60 @@ fn handle_tool_impl(
 
         "playback_set_options" => {
             let eng = args.get("engine_preference").and_then(JsonValue::as_str);
+            let dec_mode = args.get("decode_mode").and_then(JsonValue::as_str);
             let hdr_pref = args.get("hdr_preference").and_then(JsonValue::as_str);
             let audio_trk = args
                 .get("audio_track_index")
                 .and_then(JsonValue::as_flexible_i64);
+            let subs_en = args.get("subtitles_enabled").and_then(JsonValue::as_bool);
+            let sub_trk = args
+                .get("subtitle_track_index")
+                .and_then(JsonValue::as_flexible_i64);
+            let sub_delay = args
+                .get("subtitle_delay_ms")
+                .and_then(JsonValue::as_flexible_i64);
+            let sub_scale = args.get("subtitle_scale").and_then(JsonValue::as_f64);
+            let bg_offscreen = args
+                .get("background_play_offscreen")
+                .and_then(JsonValue::as_bool);
             let route_idx = args.get("route_index").and_then(JsonValue::as_flexible_i64);
             let mv = args.get("multi_view_enabled").and_then(JsonValue::as_bool);
             let slot = args.get("focused_slot").and_then(JsonValue::as_flexible_i64);
             let hud = args.get("show_diagnostics_hud").and_then(JsonValue::as_bool);
             let epg = args.get("show_epg").and_then(JsonValue::as_bool);
 
+            // Persist durable settings adjustments
+            let mut patch_fields = Vec::new();
             if let Some(hp) = hdr_pref {
-                let mut patch = String::from("{\"hdrPreference\":");
-                push_json_str(&mut patch, hp);
-                patch.push('}');
+                let mut s = String::from("\"hdrPreference\":");
+                push_json_str(&mut s, hp);
+                patch_fields.push(s);
+            }
+            if let Some(dm) = dec_mode {
+                let mut s = String::from("\"decodeMode\":");
+                push_json_str(&mut s, dm);
+                patch_fields.push(s);
+            }
+            if let Some(se) = subs_en {
+                patch_fields.push(format!(
+                    "\"subtitlesEnabled\":{}",
+                    if se { "true" } else { "false" }
+                ));
+            }
+            if let Some(sd) = sub_delay {
+                patch_fields.push(format!("\"subtitleDelayMs\":{}", sd));
+            }
+            if let Some(ss) = sub_scale {
+                patch_fields.push(format!("\"subtitleScale\":{:.2}", ss));
+            }
+            if let Some(bg) = bg_offscreen {
+                patch_fields.push(format!(
+                    "\"backgroundPlayOffscreen\":{}",
+                    if bg { "true" } else { "false" }
+                ));
+            }
+            if !patch_fields.is_empty() {
+                let patch = format!("{{{}}}", patch_fields.join(","));
                 let _ = ctx.backend.with_store(|store| {
                     store
                         .update_settings_json(&patch)
@@ -1150,12 +1214,37 @@ fn handle_tool_impl(
                 cmd.push_str(",\"enginePreference\":");
                 push_json_str(&mut cmd, e);
             }
+            if let Some(dm) = dec_mode {
+                cmd.push_str(",\"decodeMode\":");
+                push_json_str(&mut cmd, dm);
+            }
             if let Some(hp) = hdr_pref {
                 cmd.push_str(",\"hdrPreference\":");
                 push_json_str(&mut cmd, hp);
             }
             if let Some(at) = audio_trk {
                 cmd.push_str(&format!(",\"audioTrackIndex\":{}", at.max(0)));
+            }
+            if let Some(se) = subs_en {
+                cmd.push_str(&format!(
+                    ",\"subtitlesEnabled\":{}",
+                    if se { "true" } else { "false" }
+                ));
+            }
+            if let Some(st) = sub_trk {
+                cmd.push_str(&format!(",\"subtitleTrackIndex\":{}", st));
+            }
+            if let Some(sd) = sub_delay {
+                cmd.push_str(&format!(",\"subtitleDelayMs\":{}", sd));
+            }
+            if let Some(ss) = sub_scale {
+                cmd.push_str(&format!(",\"subtitleScale\":{:.2}", ss));
+            }
+            if let Some(bg) = bg_offscreen {
+                cmd.push_str(&format!(
+                    ",\"backgroundPlayOffscreen\":{}",
+                    if bg { "true" } else { "false" }
+                ));
             }
             if let Some(r) = route_idx {
                 cmd.push_str(&format!(",\"routeIndex\":{}", r.max(0)));
@@ -1181,6 +1270,125 @@ fn handle_tool_impl(
             cmd.push('}');
             ctx.push_command_json(cmd);
             Ok("{\"status\":\"ok\"}".to_string())
+        }
+
+        "cast_discover_and_list" => {
+            if let Some(endpoint) = args.get("add_manual_endpoint").and_then(JsonValue::as_str) {
+                if !endpoint.trim().is_empty() {
+                    let name = args
+                        .get("add_manual_name")
+                        .and_then(JsonValue::as_str)
+                        .unwrap_or("");
+                    let proto_str = args
+                        .get("add_manual_protocol")
+                        .and_then(JsonValue::as_str)
+                        .unwrap_or("dlna");
+                    let _ = ctx.cast.add_manual_device(
+                        name,
+                        crate::cast::CastProtocol::from_code(proto_str),
+                        endpoint,
+                        0,
+                    )?;
+                }
+            }
+
+            let timeout_ms = args
+                .get("timeout_ms")
+                .and_then(JsonValue::as_flexible_i64)
+                .unwrap_or(750)
+                .clamp(250, 4_000) as u64;
+            let ip_mode = ctx
+                .backend
+                .with_store(|st| {
+                    st.get_settings()
+                        .map(|s| crate::network::IpStackMode::from_code(&s.ip_stack_mode))
+                        .map_err(|e| e.to_string())
+                })
+                .unwrap_or(crate::network::IpStackMode::Auto);
+
+            let devices = ctx.cast.discover(timeout_ms, ip_mode);
+            let mut out = String::from("{\"devices\":[");
+            for (i, d) in devices.iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                d.to_json(&mut out);
+            }
+            out.push_str("],\"session\":");
+            ctx.cast.session_state().to_json(&mut out);
+            out.push('}');
+            Ok(out)
+        }
+
+        "cast_control" => {
+            let action = args
+                .get("action")
+                .and_then(JsonValue::as_str)
+                .ok_or_else(|| "Missing `action`".to_string())?;
+            if action.eq_ignore_ascii_case("status") {
+                let mut out = String::new();
+                ctx.cast.session_state().to_json(&mut out);
+                return Ok(out);
+            }
+            if action.eq_ignore_ascii_case("cast") {
+                let dev_id = args
+                    .get("device_id")
+                    .and_then(JsonValue::as_str)
+                    .ok_or_else(|| "Missing `device_id` for action=cast".to_string())?;
+                let explicit_url = args.get("stream_url").and_then(JsonValue::as_str);
+                let explicit_title = args.get("title").and_then(JsonValue::as_str);
+
+                let (stream_url, title, logo) = if let Some(u) = explicit_url {
+                    (
+                        u.to_string(),
+                        explicit_title.unwrap_or("Ferrite Live Stream").to_string(),
+                        None,
+                    )
+                } else if let Some(cid) =
+                    args.get("channel_id").and_then(JsonValue::as_flexible_i64)
+                {
+                    let ch = ctx.backend.with_store(|st| {
+                        st.get_channel_by_id(cid)
+                            .map_err(|e| e.to_string())?
+                            .ok_or_else(|| format!("Channel {} not found", cid))
+                    })?;
+                    (ch.active_url, ch.name, ch.logo_url)
+                } else {
+                    let (cur_url, cur_name) = ctx
+                        .player
+                        .lock()
+                        .ok()
+                        .map(|p| (p.current_stream_url.clone(), p.current_channel_name.clone()))
+                        .unwrap_or((None, None));
+                    let u = cur_url.ok_or_else(|| {
+                        "No active stream playing; pass `channel_id` or `stream_url`".to_string()
+                    })?;
+                    (
+                        u,
+                        explicit_title
+                            .map(String::from)
+                            .or(cur_name)
+                            .unwrap_or_else(|| "Ferrite Live".to_string()),
+                        None,
+                    )
+                };
+
+                let session =
+                    ctx.cast
+                        .cast_stream(dev_id, &stream_url, &title, logo.as_deref())?;
+                let mut out = String::new();
+                session.to_json(&mut out);
+                Ok(out)
+            } else {
+                let vol = args
+                    .get("volume")
+                    .and_then(JsonValue::as_f64)
+                    .map(|v| v as f32);
+                let session = ctx.cast.control(action, vol)?;
+                let mut out = String::new();
+                session.to_json(&mut out);
+                Ok(out)
+            }
         }
 
         "playback_play_catchup" => {

@@ -195,3 +195,62 @@ public struct AVPlayerContainerView: UIViewControllerRepresentable {
     }
 }
 #endif
+
+// MARK: - Native Apple AirPlay 2 Route Picker & Live Subtitle Caption Overlay
+
+#if os(macOS)
+public struct AirPlayRoutePickerButton: NSViewRepresentable {
+    public init() {}
+
+    public func makeNSView(context: Context) -> AVRoutePickerView {
+        let picker = AVRoutePickerView()
+        picker.isRoutePickerButtonBordered = false
+        return picker
+    }
+
+    public func updateNSView(_ nsView: AVRoutePickerView, context: Context) {}
+}
+#elseif os(iOS) || os(tvOS)
+public struct AirPlayRoutePickerButton: UIViewRepresentable {
+    public init() {}
+
+    public func makeUIView(context: Context) -> AVRoutePickerView {
+        let picker = AVRoutePickerView()
+        picker.tintColor = .white
+        picker.activeTintColor = .systemCyan
+        return picker
+    }
+
+    public func updateUIView(_ uiView: AVRoutePickerView, context: Context) {}
+}
+#endif
+
+public struct SubtitleOverlayView: View {
+    public let text: String
+    public let scale: Float
+    public let bgOpacity: Float
+
+    public init(text: String, scale: Float = 1.0, bgOpacity: Float = 0.68) {
+        self.text = text
+        self.scale = scale
+        self.bgOpacity = bgOpacity
+    }
+
+    public var body: some View {
+        if !text.isEmpty {
+            Text(text)
+                .font(.system(size: CGFloat(max(13, min(42, 19.0 * scale))), weight: .semibold))
+                .foregroundStyle(.white)
+                .multilineTextAlignment(.center)
+                .shadow(color: .black.opacity(0.85), radius: 2, x: 0, y: 1)
+                .padding(.horizontal, 14)
+                .padding(.vertical, 7)
+                .background(
+                    Color.black.opacity(Double(max(0.0, min(1.0, bgOpacity)))),
+                    in: RoundedRectangle(cornerRadius: 8, style: .continuous)
+                )
+                .padding(.horizontal, 28)
+                .allowsHitTesting(false)
+        }
+    }
+}

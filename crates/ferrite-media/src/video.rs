@@ -2,6 +2,7 @@
 // Copyright (c) 2026 James Ng
 
 use crate::bitreader::{unescape_rbsp, BitReader};
+use crate::subtitles::{Cea608Decoder, SubtitleCue};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum VideoCodec {
@@ -266,11 +267,14 @@ pub struct VideoBitstreamNormalizer {
     /// True after joining an open-GOP HEVC `CRA`/`BLA` keyframe until the first non-RASL picture arrives.
     drop_hevc_rasl: bool,
 
-    // Accumulated container / SEI / OBU HDR signaling
+    // Accumulated container / SEI / OBU HDR signaling & CEA-608 closed captions
     container_dv_profile: Option<u8>,
     sei_alt_transfer: Option<u8>,
     dynamic_hdr_override: Option<HdrFormat>,
     hdr_static: HdrStaticMetadata,
+    last_pts_90k: i64,
+    cea608: Cea608Decoder,
+    pending_captions: Vec<SubtitleCue>,
 }
 
 impl VideoBitstreamNormalizer {
@@ -289,6 +293,9 @@ impl VideoBitstreamNormalizer {
             sei_alt_transfer: None,
             dynamic_hdr_override: None,
             hdr_static: HdrStaticMetadata::default(),
+            last_pts_90k: 0,
+            cea608: Cea608Decoder::new(),
+            pending_captions: Vec::new(),
         }
     }
 
@@ -307,10 +314,19 @@ impl VideoBitstreamNormalizer {
     pub fn reset_on_discontinuity(&mut self) {
         self.has_seen_keyframe = false;
         self.drop_hevc_rasl = false;
+        self.cea608.reset();
     }
 
     pub fn current_format(&self) -> Option<&VideoFormat> {
         self.active_format.as_ref()
+    }
+
+    pub fn has_cea608_captions(&self) -> bool {
+        self.cea608.has_detected_captions()
+    }
+
+    pub fn take_captions(&mut self) -> Vec<SubtitleCue> {
+        std::mem::take(&mut self.pending_captions)
     }
 
     /// Normalizes a raw Annex-B (H.264/HEVC) or OBU (AV1) video access unit into a decoder-ready frame.
@@ -320,6 +336,7 @@ impl VideoBitstreamNormalizer {
         pts_90k: i64,
         dts_90k: Option<i64>,
     ) -> Option<NormalizedVideoFrame> {
+        self.last_pts_90k = pts_90k;
         match self.codec {
             VideoCodec::H264 => {
                 let nals = split_annex_b_nals(payload);
@@ -382,6 +399,10 @@ impl VideoBitstreamNormalizer {
                             self.dynamic_hdr_override = Some(dyn_hdr);
                             self.format_dirty = true;
                         }
+                    }
+                    let cues = self.cea608.push_itu_t_t35(msg, self.last_pts_90k);
+                    if !cues.is_empty() {
+                        self.pending_captions.extend(cues);
                     }
                 }
                 6 => {
@@ -903,6 +924,10 @@ impl VideoBitstreamNormalizer {
                         self.dynamic_hdr_override = Some(dyn_hdr);
                         self.format_dirty = true;
                     }
+                }
+                let cues = self.cea608.push_itu_t_t35(body, self.last_pts_90k);
+                if !cues.is_empty() {
+                    self.pending_captions.extend(cues);
                 }
             }
             _ => {}

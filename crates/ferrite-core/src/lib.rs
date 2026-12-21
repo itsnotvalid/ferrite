@@ -1,16 +1,19 @@
 // SPDX-License-Identifier: LicenseRef-MITNC-1.0
 // Copyright (c) 2026 James Ng
 
+pub mod cast;
 pub mod catchup;
 pub mod epg;
 pub mod gzip;
 pub mod json;
 pub mod mcp;
+pub mod network;
 pub mod playlist;
 pub mod sqlite;
 pub mod store;
 pub mod xtream;
 
+pub use cast::{CastDevice, CastManager, CastProtocol, CastSessionState};
 pub use catchup::{build_catchup_url, expand_catchup_template, UtcDateTime};
 pub use epg::{
     canonicalize_channel_keys, decode_xml_entities, parse_xmltv_streaming, parse_xmltv_timestamp,
@@ -20,6 +23,12 @@ pub use gzip::{is_gzip_bytes, stream_maybe_gzip};
 pub use mcp::{
     run_stdio_proxy, McpCatalogBackend, McpPlayerSnapshot, McpServer, MCP_DEFAULT_PORT,
     MCP_PROTOCOL_VERSION,
+};
+pub use network::{
+    base64_encode, connect_stream_with_policy, connect_tcp_with_stack,
+    connect_via_http_connect_proxy, connect_via_socks5, split_host_port, ConnectedSocketInfo,
+    IpStackMode, NetworkPolicy, ParsedHttpUrl, ProxyConfig, ProxyRoutingMode, ProxyScheme,
+    RouteHealthEntry, SmartRouteSelection, SmartRouter,
 };
 pub use playlist::{parse_playlist, ParsedChannel, ParsedPlaylist, StreamRoute};
 pub use sqlite::{Result as CoreResult, SqliteError};

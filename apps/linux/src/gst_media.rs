@@ -1,14 +1,16 @@
 // SPDX-License-Identifier: LicenseRef-MITNC-1.0
 // Copyright (c) 2026 James Ng
 //
-// Runtime-bound GStreamer 1.0 + `gstapp` hybrid hardware playback pipeline for Linux desktop:
-// - Primary path: Rust `ferrite-media` (`TsMediaSession` / `HlsLiveTracker` / `UdpEndpoint` multicast)
-//   demuxing into Annex-B H.264/HEVC + broadcast audio -> GStreamer `appsrc` -> VA-API / NVDEC / V4L2
-//   hardware decoder (`vah264dec`, `vaapih264dec`, `nvh264dec`, `v4l2slh264dec`, etc.) -> `gtk4paintablesink`.
+// Runtime-bound GStreamer 1.0 + `gstapp` hybrid hardware/software playback pipeline for Linux desktop:
+// - Primary path: Rust `ferrite-media` (`TsMediaSession` / `HlsLiveTracker` / `UdpEndpoint` IPv4/IPv6 multicast)
+//   demuxing into Annex-B H.264/HEVC/AV1 + broadcast audio + live CEA-608/Teletext/WebVTT subtitles
+//   -> GStreamer `appsrc` -> VA-API / NVDEC / V4L2 hardware OR software `avdec_*` / `dav1ddec` -> `gtk4paintablesink`.
+// - Supports off-screen audio-only continuation, `SmartRouter` multi-route probing & failover, and HTTP/SOCKS5 proxies.
 // - Automatic fallback path: GStreamer `playbin3` / `playbin` for DRM, encrypted/fMP4 HLS, and MP4 VOD.
 
 #![cfg(target_os = "linux")]
 
+use std::collections::HashSet;
 use std::ffi::{c_char, c_int, c_uint, c_void, CString};
 use std::io::ErrorKind;
 use std::ptr;
@@ -17,13 +19,15 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
+use ferrite_core::{NetworkPolicy, ProxyRoutingMode, SmartRouter, StreamRoute};
 use ferrite_media::{
-    parse_hls_manifest, probe_stream, select_best_variant_with_hdr, AudioCodec, AudioTrackInfo,
-    ContainerFormat, EngineRoute, HdrPreference, HlsLiveTracker, HlsManifest, PipelineEvent,
-    TsMediaSession, UdpEndpoint, VideoCodec,
+    parse_hls_manifest, parse_hls_subtitle_renditions, probe_stream, resolve_relative_url,
+    select_best_variant_with_hdr, AudioCodec, AudioTrackInfo, ContainerFormat, EngineRoute,
+    HdrPreference, HlsLiveTracker, HlsManifest, IpFamilyPreference, PipelineEvent, SubtitleCue,
+    SubtitleFormat, SubtitleTrackInfo, TsMediaSession, UdpEndpoint, VideoCodec,
 };
 
-use crate::curl_net::{http_get_bytes, http_stream_chunks};
+use crate::curl_net::{http_get_bytes_with_policy, http_stream_chunks_with_policy};
 use crate::dl::SharedLib;
 
 pub type GstElement = c_void;
@@ -116,6 +120,15 @@ impl GstApi {
     }
 
     pub fn select_best_video_decoder(&self, codec: VideoCodec) -> (&'static str, bool) {
+        self.select_video_decoder_with_mode(codec, "auto")
+            .unwrap_or(("decodebin", false))
+    }
+
+    pub fn select_video_decoder_with_mode(
+        &self,
+        codec: VideoCodec,
+        decode_mode: &str,
+    ) -> Option<(&'static str, bool)> {
         let hw_candidates: &[&str] = match codec {
             VideoCodec::H264 => &[
                 "vah264dec",
@@ -139,21 +152,33 @@ impl GstApi {
                 "v4l2av1dec",
             ],
         };
-        for &cand in hw_candidates {
-            if self.has_factory(cand) {
-                return (cand, true);
-            }
-        }
-        match codec {
-            VideoCodec::H264 => ("avdec_h264", false),
-            VideoCodec::Hevc => ("avdec_h265", false),
+
+        let sw_decoder = match codec {
+            VideoCodec::H264 => "avdec_h264",
+            VideoCodec::Hevc => "avdec_h265",
             VideoCodec::Av1 => {
                 if self.has_factory("dav1ddec") {
-                    ("dav1ddec", false)
+                    "dav1ddec"
                 } else {
-                    ("av1dec", false)
+                    "av1dec"
                 }
             }
+        };
+
+        if decode_mode.eq_ignore_ascii_case("software") {
+            return Some((sw_decoder, false));
+        }
+
+        for &cand in hw_candidates {
+            if self.has_factory(cand) {
+                return Some((cand, true));
+            }
+        }
+
+        if decode_mode.eq_ignore_ascii_case("hardware") {
+            None
+        } else {
+            Some((sw_decoder, false))
         }
     }
 }
@@ -198,8 +223,6 @@ pub fn wrap_raw_aac_in_adts(asc: &[u8], raw_aac: &[u8]) -> Vec<u8> {
         let aot = (asc[0] >> 3) & 0x1F;
         let f_idx = ((asc[0] & 0x07) << 1) | ((asc[1] >> 7) & 0x01);
         let c_cfg = (asc[1] >> 3) & 0x07;
-        // Explicit HE-AAC v1 (AOT 5) / HE-AAC v2 (AOT 29) puts extension sample rate first;
-        // ADTS header always signals AAC-LC core profile (1) with the core sample rate!
         let adts_profile = if aot == 5 || aot == 29 || aot == 0 {
             1u8
         } else {
@@ -207,7 +230,7 @@ pub fn wrap_raw_aac_in_adts(asc: &[u8], raw_aac: &[u8]) -> Vec<u8> {
         };
         (adts_profile, f_idx, c_cfg)
     } else {
-        (1u8, 3u8, 2u8) // AAC-LC 48 kHz Stereo default
+        (1u8, 3u8, 2u8)
     };
 
     let mut out = Vec::with_capacity(frame_len);
@@ -228,6 +251,11 @@ pub struct LinuxHudMetrics {
     pub video_summary: String,
     pub audio_summary: String,
     pub hdr_format: String,
+    pub decode_badge: String,
+    pub network_badge: String,
+    pub active_subtitle: String,
+    pub subtitle_track_index: Option<usize>,
+    pub active_route_index: usize,
     pub audio_codec_name: String,
     pub audio_track_index: usize,
     pub rate: f32,
@@ -270,9 +298,17 @@ impl ActiveGstGraph {
 pub struct LinuxHybridPlayer {
     stop_flag: Arc<AtomicBool>,
     paused_flag: Arc<AtomicBool>,
+    offscreen_audio_only: Arc<AtomicBool>,
+    subtitles_enabled: Arc<AtomicBool>,
     hdr_preference: Arc<Mutex<String>>,
+    decode_mode: Arc<Mutex<String>>,
+    subtitle_delay_ms: Arc<Mutex<i32>>,
+    network_policy: Arc<Mutex<NetworkPolicy>>,
+    smart_router: SmartRouter,
     pending_audio_track: Arc<Mutex<Option<usize>>>,
+    pending_subtitle_track: Arc<Mutex<Option<Option<usize>>>>,
     audio_tracks: Arc<Mutex<Vec<AudioTrackInfo>>>,
+    subtitle_tracks: Arc<Mutex<Vec<SubtitleTrackInfo>>>,
     pub hud: Arc<Mutex<LinuxHudMetrics>>,
     pub pending_paintable: Arc<Mutex<Option<usize>>>,
     worker: Option<JoinHandle<()>>,
@@ -283,9 +319,17 @@ impl LinuxHybridPlayer {
         Self {
             stop_flag: Arc::new(AtomicBool::new(false)),
             paused_flag: Arc::new(AtomicBool::new(false)),
+            offscreen_audio_only: Arc::new(AtomicBool::new(false)),
+            subtitles_enabled: Arc::new(AtomicBool::new(true)),
             hdr_preference: Arc::new(Mutex::new("auto".to_string())),
+            decode_mode: Arc::new(Mutex::new("auto".to_string())),
+            subtitle_delay_ms: Arc::new(Mutex::new(0)),
+            network_policy: Arc::new(Mutex::new(NetworkPolicy::default())),
+            smart_router: SmartRouter::new(),
             pending_audio_track: Arc::new(Mutex::new(None)),
+            pending_subtitle_track: Arc::new(Mutex::new(None)),
             audio_tracks: Arc::new(Mutex::new(Vec::new())),
+            subtitle_tracks: Arc::new(Mutex::new(Vec::new())),
             hud: Arc::new(Mutex::new(LinuxHudMetrics {
                 engine_label: "IDLE".to_string(),
                 rate: 1.0,
@@ -309,6 +353,92 @@ impl LinuxHybridPlayer {
             .unwrap_or_else(|_| "auto".to_string())
     }
 
+    pub fn set_decode_mode(&self, mode: &str) {
+        if let Ok(mut m) = self.decode_mode.lock() {
+            *m = mode.to_ascii_lowercase();
+        }
+    }
+
+    pub fn decode_mode(&self) -> String {
+        self.decode_mode
+            .lock()
+            .map(|m| m.clone())
+            .unwrap_or_else(|_| "auto".to_string())
+    }
+
+    pub fn set_offscreen_audio_only(&self, offscreen: bool) {
+        self.offscreen_audio_only.store(offscreen, Ordering::Relaxed);
+    }
+
+    pub fn is_offscreen_audio_only(&self) -> bool {
+        self.offscreen_audio_only.load(Ordering::Relaxed)
+    }
+
+    pub fn set_subtitles_enabled(&self, enabled: bool) {
+        self.subtitles_enabled.store(enabled, Ordering::Relaxed);
+        if let Ok(mut slot) = self.pending_subtitle_track.lock() {
+            *slot = Some(if enabled { Some(0) } else { None });
+        }
+        if !enabled {
+            if let Ok(mut h) = self.hud.lock() {
+                h.active_subtitle.clear();
+                h.subtitle_track_index = None;
+            }
+        }
+    }
+
+    pub fn subtitles_enabled(&self) -> bool {
+        self.subtitles_enabled.load(Ordering::Relaxed)
+    }
+
+    pub fn set_subtitle_delay_ms(&self, delay_ms: i32) {
+        if let Ok(mut d) = self.subtitle_delay_ms.lock() {
+            *d = delay_ms;
+        }
+    }
+
+    pub fn subtitle_delay_ms(&self) -> i32 {
+        self.subtitle_delay_ms.lock().map(|d| *d).unwrap_or(0)
+    }
+
+    pub fn subtitle_tracks(&self) -> Vec<SubtitleTrackInfo> {
+        self.subtitle_tracks
+            .lock()
+            .map(|t| t.clone())
+            .unwrap_or_default()
+    }
+
+    pub fn select_subtitle_track(&self, index: Option<usize>) {
+        self.subtitles_enabled
+            .store(index.is_some(), Ordering::Relaxed);
+        if let Ok(mut slot) = self.pending_subtitle_track.lock() {
+            *slot = Some(index);
+        }
+        if let Ok(mut h) = self.hud.lock() {
+            h.subtitle_track_index = index;
+            if index.is_none() {
+                h.active_subtitle.clear();
+            }
+        }
+    }
+
+    pub fn set_network_policy(&self, policy: NetworkPolicy) {
+        if let Ok(mut p) = self.network_policy.lock() {
+            *p = policy;
+        }
+    }
+
+    pub fn network_policy(&self) -> NetworkPolicy {
+        self.network_policy
+            .lock()
+            .map(|p| p.clone())
+            .unwrap_or_default()
+    }
+
+    pub fn smart_router(&self) -> &SmartRouter {
+        &self.smart_router
+    }
+
     pub fn audio_tracks(&self) -> Vec<AudioTrackInfo> {
         self.audio_tracks
             .lock()
@@ -325,6 +455,10 @@ impl LinuxHybridPlayer {
         }
     }
 
+    pub fn set_paused(&self, paused: bool) {
+        self.paused_flag.store(paused, Ordering::Relaxed);
+    }
+
     pub fn toggle_pause(&self) -> bool {
         let prev = self.paused_flag.load(Ordering::Relaxed);
         self.paused_flag.store(!prev, Ordering::Relaxed);
@@ -339,9 +473,13 @@ impl LinuxHybridPlayer {
         if let Ok(mut t) = self.audio_tracks.lock() {
             t.clear();
         }
+        if let Ok(mut st) = self.subtitle_tracks.lock() {
+            st.clear();
+        }
         if let Ok(mut h) = self.hud.lock() {
             h.engine_label = "IDLE".to_string();
             h.hdr_format.clear();
+            h.active_subtitle.clear();
             h.audio_codec_name.clear();
             h.audio_track_index = 0;
         }
@@ -353,18 +491,54 @@ impl LinuxHybridPlayer {
         user_agent: Option<String>,
         referer: Option<String>,
     ) {
+        self.play_routes(
+            vec![StreamRoute {
+                url,
+                label: None,
+                user_agent,
+                referer,
+            }],
+            0,
+            false,
+        );
+    }
+
+    pub fn play_routes(
+        &mut self,
+        routes: Vec<StreamRoute>,
+        preferred_idx: usize,
+        allow_smart_probe: bool,
+    ) {
+        if routes.is_empty() {
+            return;
+        }
         self.stop();
         self.stop_flag = Arc::new(AtomicBool::new(false));
         self.paused_flag.store(false, Ordering::Relaxed);
         if let Ok(mut slot) = self.pending_audio_track.lock() {
             *slot = None;
         }
+        if let Ok(mut slot) = self.pending_subtitle_track.lock() {
+            *slot = Some(if self.subtitles_enabled() {
+                Some(0)
+            } else {
+                None
+            });
+        }
 
         let stop = Arc::clone(&self.stop_flag);
         let paused = Arc::clone(&self.paused_flag);
+        let offscreen = Arc::clone(&self.offscreen_audio_only);
+        let subs_enabled = Arc::clone(&self.subtitles_enabled);
         let hdr_pref = Arc::clone(&self.hdr_preference);
+        let dec_mode = Arc::clone(&self.decode_mode);
+        let sub_delay = Arc::clone(&self.subtitle_delay_ms);
+        let net_policy = Arc::clone(&self.network_policy);
+        let router = self.smart_router.clone();
         let pending_track = Arc::clone(&self.pending_audio_track);
+        let pending_sub = Arc::clone(&self.pending_subtitle_track);
         let tracks_out = Arc::clone(&self.audio_tracks);
+        let sub_tracks_out = Arc::clone(&self.subtitle_tracks);
         let hud = Arc::clone(&self.hud);
         let paintable_slot = Arc::clone(&self.pending_paintable);
 
@@ -372,14 +546,22 @@ impl LinuxHybridPlayer {
             .name("ferrite-linux-gst".to_string())
             .spawn(move || {
                 run_gst_hybrid_worker(
-                    url,
-                    user_agent,
-                    referer,
+                    routes,
+                    preferred_idx,
+                    allow_smart_probe,
                     stop,
                     paused,
+                    offscreen,
+                    subs_enabled,
                     hdr_pref,
+                    dec_mode,
+                    sub_delay,
+                    net_policy,
+                    router,
                     pending_track,
+                    pending_sub,
                     tracks_out,
+                    sub_tracks_out,
                     hud,
                     paintable_slot,
                 );
@@ -401,7 +583,6 @@ unsafe fn push_slice_to_appsrc(api: &GstApi, appsrc: *mut GstElement, bytes: &[u
     let buf = (api.gst_buffer_new_allocate)(ptr::null_mut(), bytes.len(), ptr::null_mut());
     if !buf.is_null() {
         (api.gst_buffer_fill)(buf, 0, bytes.as_ptr(), bytes.len());
-        // Note: gst_app_src_push_buffer takes ownership of `buf`!
         let _ = (api.gst_app_src_push_buffer)(appsrc, buf);
     }
 }
@@ -418,17 +599,20 @@ impl SliceExt for [u8] {
 unsafe fn build_rust_appsrc_graph(
     api: &GstApi,
     v_codec: VideoCodec,
+    decode_mode: &str,
     a_codec: Option<AudioCodec>,
     lpcm_rate: u32,
     lpcm_channels: u8,
     paintable_slot: &Mutex<Option<usize>>,
-) -> Result<(ActiveGstGraph, String), String> {
+) -> Result<(ActiveGstGraph, String, bool), String> {
     let parser = match v_codec {
         VideoCodec::H264 => "h264parse",
         VideoCodec::Hevc => "h265parse",
         VideoCodec::Av1 => "av1parse",
     };
-    let (dec_elem, is_hw) = api.select_best_video_decoder(v_codec);
+    let Some((dec_elem, is_hw)) = api.select_video_decoder_with_mode(v_codec, decode_mode) else {
+        return Err("no_hw_vaapi_nvdec_decoder".to_string());
+    };
     let use_gtk4_sink = api.has_factory("gtk4paintablesink");
     let vsink = if use_gtk4_sink {
         "gtk4paintablesink name=vsink"
@@ -531,7 +715,7 @@ unsafe fn build_rust_appsrc_graph(
     let engine_badge = if is_hw {
         format!("RUST + {} (VA-API/HW)", dec_elem.to_uppercase())
     } else {
-        format!("RUST + {} (GST)", dec_elem.to_uppercase())
+        format!("RUST + {} (SW)", dec_elem.to_uppercase())
     };
 
     Ok((
@@ -541,18 +725,28 @@ unsafe fn build_rust_appsrc_graph(
             asrc,
         },
         engine_badge,
+        is_hw,
     ))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_gst_hybrid_worker(
-    url: String,
-    user_agent: Option<String>,
-    referer: Option<String>,
+    routes: Vec<StreamRoute>,
+    preferred_idx: usize,
+    allow_smart_probe: bool,
     stop: Arc<AtomicBool>,
     paused: Arc<AtomicBool>,
+    offscreen: Arc<AtomicBool>,
+    subs_enabled: Arc<AtomicBool>,
     hdr_pref_arc: Arc<Mutex<String>>,
+    decode_mode_arc: Arc<Mutex<String>>,
+    sub_delay_arc: Arc<Mutex<i32>>,
+    net_policy_arc: Arc<Mutex<NetworkPolicy>>,
+    router: SmartRouter,
     pending_audio_track: Arc<Mutex<Option<usize>>>,
+    pending_subtitle_track: Arc<Mutex<Option<Option<usize>>>>,
     audio_tracks_out: Arc<Mutex<Vec<AudioTrackInfo>>>,
+    subtitle_tracks_out: Arc<Mutex<Vec<SubtitleTrackInfo>>>,
     hud_arc: Arc<Mutex<LinuxHudMetrics>>,
     paintable_slot: Arc<Mutex<Option<usize>>>,
 ) {
@@ -563,9 +757,123 @@ fn run_gst_hybrid_worker(
         return;
     };
 
+    let policy = net_policy_arc
+        .lock()
+        .map(|p| p.clone())
+        .unwrap_or_default();
+
+    let mut cur_route_idx = preferred_idx.min(routes.len().saturating_sub(1));
+    let mut via_proxy = policy.proxy_mode == ProxyRoutingMode::All && policy.proxy.is_some();
+
+    if allow_smart_probe
+        && policy.smart_routing
+        && (routes.len() > 1
+            || (policy.proxy_mode == ProxyRoutingMode::Smart && policy.proxy.is_some()))
+    {
+        if let Some(sel) = router.select_and_probe_route(&routes, cur_route_idx, &policy, 750) {
+            cur_route_idx = sel.selected_index.min(routes.len().saturating_sub(1));
+            via_proxy = sel.via_proxy;
+        }
+    }
+
+    let mut tried_indices = HashSet::new();
+
+    while !stop.load(Ordering::Relaxed) {
+        tried_indices.insert(cur_route_idx);
+        let active_route = &routes[cur_route_idx];
+        let url = active_route.url.clone();
+        let user_agent = active_route.user_agent.clone();
+        let referer = active_route.referer.clone();
+
+        let net_badge = if via_proxy || policy.effective_proxy_for_url(&url, Some(&router)).is_some()
+        {
+            format!(
+                "{} · PROXY · R#{}",
+                policy.ip_stack.as_code().to_uppercase(),
+                cur_route_idx + 1
+            )
+        } else {
+            format!(
+                "{} · DIRECT · R#{}",
+                policy.ip_stack.as_code().to_uppercase(),
+                cur_route_idx + 1
+            )
+        };
+
+        let ok = run_single_route_attempt(
+            api,
+            &url,
+            user_agent.as_deref(),
+            referer.as_deref(),
+            cur_route_idx,
+            &net_badge,
+            &policy,
+            &router,
+            &stop,
+            &paused,
+            &offscreen,
+            &subs_enabled,
+            &hdr_pref_arc,
+            &decode_mode_arc,
+            &sub_delay_arc,
+            &pending_audio_track,
+            &pending_subtitle_track,
+            &audio_tracks_out,
+            &subtitle_tracks_out,
+            &hud_arc,
+            &paintable_slot,
+        );
+
+        if ok || stop.load(Ordering::Relaxed) || routes.len() <= 1 {
+            break;
+        }
+
+        // Multi-route smart failover
+        let next_opt = router
+            .next_failover_route(&routes, cur_route_idx)
+            .filter(|idx| !tried_indices.contains(idx))
+            .or_else(|| (0..routes.len()).find(|idx| !tried_indices.contains(idx)));
+
+        if let Some(next_idx) = next_opt {
+            cur_route_idx = next_idx;
+            continue;
+        } else {
+            break;
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_single_route_attempt(
+    api: &'static GstApi,
+    url: &str,
+    user_agent: Option<&str>,
+    referer: Option<&str>,
+    route_idx: usize,
+    net_badge: &str,
+    policy: &NetworkPolicy,
+    router: &SmartRouter,
+    stop: &Arc<AtomicBool>,
+    paused: &Arc<AtomicBool>,
+    offscreen: &Arc<AtomicBool>,
+    subs_enabled: &Arc<AtomicBool>,
+    hdr_pref_arc: &Arc<Mutex<String>>,
+    decode_mode_arc: &Arc<Mutex<String>>,
+    sub_delay_arc: &Arc<Mutex<i32>>,
+    pending_audio_track: &Arc<Mutex<Option<usize>>>,
+    pending_subtitle_track: &Arc<Mutex<Option<Option<usize>>>>,
+    audio_tracks_out: &Arc<Mutex<Vec<AudioTrackInfo>>>,
+    subtitle_tracks_out: &Arc<Mutex<Vec<SubtitleTrackInfo>>>,
+    hud_arc: &Arc<Mutex<LinuxHudMetrics>>,
+    paintable_slot: &Arc<Mutex<Option<usize>>>,
+) -> bool {
     let start_time = Instant::now();
-    let route = probe_stream(&url, None, &[]);
-    let mut session = TsMediaSession::new(&url, 550.0);
+    let route = probe_stream(url, None, &[]);
+    let mut session = TsMediaSession::new(url, 550.0);
+    if !subs_enabled.load(Ordering::Relaxed) {
+        let _ = session.select_subtitle_track(None);
+    }
+
     let mut graph = ActiveGstGraph {
         pipeline: ptr::null_mut(),
         vsrc: ptr::null_mut(),
@@ -573,21 +881,39 @@ fn run_gst_hybrid_worker(
     };
     let mut active_vcodec: Option<VideoCodec> = None;
     let mut active_acodec: Option<AudioCodec> = None;
+    let mut active_is_hw = false;
     let mut active_sample_rate: u32 = 48_000;
     let mut active_channels: u8 = 2;
     let mut param_sets: Vec<Vec<u8>> = Vec::new();
     let mut aac_asc: Vec<u8> = Vec::new();
+    let mut subtitle_cues: Vec<SubtitleCue> = Vec::new();
+    let mut latest_pts_90k: Option<i64> = None;
     let mut first_keyframe = false;
     let mut was_paused = false;
+    let mut awaiting_keyframe_resume = false;
+    let mut was_offscreen = false;
     let mut last_tick = Instant::now();
     let mut last_bytes = 0u64;
     let _ = c_uint::MAX;
+
+    let decode_mode_str = decode_mode_arc
+        .lock()
+        .map(|s| s.clone())
+        .unwrap_or_else(|_| "auto".to_string());
 
     if let Ok(mut h) = hud_arc.lock() {
         h.engine_label = "RUST + GSTREAMER".to_string();
         h.video_summary = "Probing stream…".to_string();
         h.audio_summary = "—".to_string();
         h.hdr_format.clear();
+        h.decode_badge = if decode_mode_str == "software" {
+            "SW".to_string()
+        } else {
+            "HW".to_string()
+        };
+        h.network_badge = net_badge.to_string();
+        h.active_route_index = route_idx;
+        h.active_subtitle.clear();
         h.audio_codec_name.clear();
         h.startup_ms = None;
         h.status_banner = None;
@@ -597,6 +923,12 @@ fn run_gst_hybrid_worker(
         if let Ok(mut pending) = pending_audio_track.lock() {
             if let Some(track_idx) = pending.take() {
                 let _ = sess.select_audio_track(track_idx);
+            }
+        }
+        if let Ok(mut pending_sub) = pending_subtitle_track.lock() {
+            if let Some(sub_sel) = pending_sub.take() {
+                let _ = sess.select_subtitle_track(sub_sel);
+                subtitle_cues.clear();
             }
         }
 
@@ -611,9 +943,16 @@ fn run_gst_hybrid_worker(
             }
         }
 
+        let now_offscreen = offscreen.load(Ordering::Relaxed);
+        if was_offscreen && !now_offscreen {
+            awaiting_keyframe_resume = true;
+        }
+        was_offscreen = now_offscreen;
+
         for ev in events {
             match ev {
                 PipelineEvent::VideoFrame(vf) => {
+                    latest_pts_90k = Some(vf.pts_90k);
                     if let Some(fmt) = &vf.new_format {
                         param_sets = fmt.parameter_sets.clone();
                         let scan = if fmt.is_interlaced { "i" } else { "p" };
@@ -645,57 +984,82 @@ fn run_gst_hybrid_worker(
                             match build_rust_appsrc_graph(
                                 api,
                                 vf.codec,
+                                &decode_mode_str,
                                 active_acodec,
                                 active_sample_rate,
                                 active_channels,
-                                &paintable_slot,
+                                paintable_slot,
                             ) {
-                                Ok((g, badge)) => {
+                                Ok((g, badge, is_hw)) => {
                                     graph = g;
+                                    active_is_hw = is_hw;
                                     if let Ok(mut h) = hud_arc.lock() {
                                         h.engine_label = badge;
+                                        h.decode_badge = if is_hw {
+                                            "HW".to_string()
+                                        } else {
+                                            "SW".to_string()
+                                        };
                                     }
                                 }
-                                Err(_) => return Some("gst_appsrc_build_failed".to_string()),
+                                Err(reason) => return Some(reason),
                             }
                         }
                     }
 
-                    if vf.codec == VideoCodec::Av1 {
-                        // AV1 expects raw OBUs (prepend Sequence Header OBU on keyframes if absent)
-                        let has_seq_hdr = vf
-                            .avcc_hvcc_data
-                            .first()
-                            .map_or(false, |b0| ((b0 >> 3) & 0x0F) == 1);
-                        if vf.is_keyframe && !has_seq_hdr && !param_sets.is_empty() {
-                            let mut obus =
-                                Vec::with_capacity(param_sets[0].len() + vf.avcc_hvcc_data.len());
-                            obus.extend_from_slice(&param_sets[0]);
-                            obus.extend_from_slice(&vf.avcc_hvcc_data);
-                            unsafe {
-                                push_slice_to_appsrc(api, graph.vsrc, &obus);
-                            }
+                    if !now_offscreen {
+                        if awaiting_keyframe_resume && !vf.is_keyframe {
+                            // Wait for IDR/CRA keyframe when returning from off-screen audio mode
                         } else {
-                            unsafe {
-                                push_slice_to_appsrc(api, graph.vsrc, &vf.avcc_hvcc_data);
+                            awaiting_keyframe_resume = false;
+                            if vf.codec == VideoCodec::Av1 {
+                                let has_seq_hdr = vf
+                                    .avcc_hvcc_data
+                                    .first()
+                                    .map_or(false, |b0| ((b0 >> 3) & 0x0F) == 1);
+                                if vf.is_keyframe && !has_seq_hdr && !param_sets.is_empty() {
+                                    let mut obus = Vec::with_capacity(
+                                        param_sets[0].len() + vf.avcc_hvcc_data.len(),
+                                    );
+                                    obus.extend_from_slice(&param_sets[0]);
+                                    obus.extend_from_slice(&vf.avcc_hvcc_data);
+                                    unsafe {
+                                        push_slice_to_appsrc(api, graph.vsrc, &obus);
+                                    }
+                                } else {
+                                    unsafe {
+                                        push_slice_to_appsrc(api, graph.vsrc, &vf.avcc_hvcc_data);
+                                    }
+                                }
+                            } else {
+                                let annex_b =
+                                    avcc_to_annex_b(&param_sets, &vf.avcc_hvcc_data, vf.is_keyframe);
+                                unsafe {
+                                    push_slice_to_appsrc(api, graph.vsrc, &annex_b);
+                                }
                             }
-                        }
-                    } else {
-                        let annex_b =
-                            avcc_to_annex_b(&param_sets, &vf.avcc_hvcc_data, vf.is_keyframe);
-                        unsafe {
-                            push_slice_to_appsrc(api, graph.vsrc, &annex_b);
                         }
                     }
 
                     if vf.is_keyframe && !first_keyframe {
                         first_keyframe = true;
+                        let zap_ms = start_time.elapsed().as_millis() as u64;
+                        router.record_route_result(
+                            url,
+                            true,
+                            zap_ms,
+                            policy.effective_proxy_for_url(url, Some(router)).is_some(),
+                            policy.ip_stack.as_code(),
+                        );
                         if let Ok(mut h) = hud_arc.lock() {
-                            h.startup_ms = Some(start_time.elapsed().as_millis() as u64);
+                            h.startup_ms = Some(zap_ms);
                         }
                     }
                 }
                 PipelineEvent::AudioFrame(af) => {
+                    if latest_pts_90k.is_none() {
+                        latest_pts_90k = Some(af.pts_90k);
+                    }
                     if let Some(fmt) = &af.new_format {
                         aac_asc = fmt.magic_cookie.clone();
                         active_sample_rate = fmt.sample_rate;
@@ -715,15 +1079,17 @@ fn run_gst_hybrid_worker(
                         if let Some(vc) = active_vcodec {
                             unsafe {
                                 graph.teardown(api);
-                                if let Ok((g, badge)) = build_rust_appsrc_graph(
+                                if let Ok((g, badge, is_hw)) = build_rust_appsrc_graph(
                                     api,
                                     vc,
+                                    &decode_mode_str,
                                     active_acodec,
                                     active_sample_rate,
                                     active_channels,
-                                    &paintable_slot,
+                                    paintable_slot,
                                 ) {
                                     graph = g;
+                                    active_is_hw = is_hw;
                                     if let Ok(mut h) = hud_arc.lock() {
                                         h.engine_label = badge;
                                     }
@@ -757,6 +1123,20 @@ fn run_gst_hybrid_worker(
             }
         }
 
+        // Drain newly decoded CEA-608, DVB Teletext, WebVTT, or SRT subtitle cues
+        for mut cue in sess.drain_subtitles() {
+            if cue.end_pts_90k <= cue.start_pts_90k {
+                cue.end_pts_90k = cue.start_pts_90k + 3 * 90_000;
+            }
+            if !cue.text.trim().is_empty() {
+                subtitle_cues.push(cue);
+                if subtitle_cues.len() > 160 {
+                    let drop_n = subtitle_cues.len() - 120;
+                    subtitle_cues.drain(0..drop_n);
+                }
+            }
+        }
+
         let dt = last_tick.elapsed().as_secs_f64();
         if dt >= 0.25 {
             last_tick = Instant::now();
@@ -769,6 +1149,25 @@ fn run_gst_hybrid_worker(
             if let Ok(mut tracks) = audio_tracks_out.lock() {
                 *tracks = sess.audio_tracks().to_vec();
             }
+            if let Ok(mut stracks) = subtitle_tracks_out.lock() {
+                *stracks = sess.subtitle_tracks();
+            }
+
+            let active_sub = if !subs_enabled.load(Ordering::Relaxed) {
+                String::new()
+            } else if let Some(pts) = latest_pts_90k {
+                let delay_90k = sub_delay_arc.lock().map(|d| *d as i64).unwrap_or(0) * 90;
+                let query_pts = pts - delay_90k;
+                subtitle_cues
+                    .iter()
+                    .rev()
+                    .find(|c| query_pts >= c.start_pts_90k && query_pts <= c.end_pts_90k)
+                    .map(|c| c.text.clone())
+                    .unwrap_or_default()
+            } else {
+                String::new()
+            };
+
             if let Ok(mut h) = hud_arc.lock() {
                 h.rate = if now_paused { 0.0 } else { rec_rate };
                 h.buffered_ms = 550.0;
@@ -776,21 +1175,35 @@ fn run_gst_hybrid_worker(
                 h.ts_packets = ds.packets_processed;
                 h.cc_errors = ds.cc_discontinuities;
                 h.audio_track_index = sess.selected_audio_track();
+                h.subtitle_track_index = sess.selected_subtitle_track();
+                h.active_subtitle = active_sub;
+                h.decode_badge = if now_offscreen {
+                    "AUDIO".to_string()
+                } else if active_is_hw {
+                    "HW".to_string()
+                } else {
+                    "SW".to_string()
+                };
             }
         }
         None
     };
 
     let mut fallback_reason: Option<String> = None;
+    let mut stream_succeeded = false;
 
     match route {
         EngineRoute::RustPipeline(ContainerFormat::UdpRtp) => {
-            match UdpEndpoint::parse(&url).and_then(|ep| ep.bind_socket().map_err(|e| e.to_string())) {
+            let fam = IpFamilyPreference::from_code(policy.ip_stack.as_code());
+            match UdpEndpoint::parse_with_family(url, fam)
+                .and_then(|ep| ep.bind_socket().map_err(|e| e.to_string()))
+            {
                 Ok(sock) => {
                     let mut buf = [0u8; 65_536];
                     while !stop.load(Ordering::Relaxed) {
                         match sock.recv(&mut buf) {
                             Ok(n) if n > 0 => {
+                                stream_succeeded = true;
                                 let evs = session.push_udp_datagram(&buf[..n]);
                                 if let Some(fb) = handle_events(&evs, &mut session) {
                                     fallback_reason = Some(fb);
@@ -801,7 +1214,9 @@ fn run_gst_hybrid_worker(
                             Err(e)
                                 if matches!(
                                     e.kind(),
-                                    ErrorKind::WouldBlock | ErrorKind::TimedOut | ErrorKind::Interrupted
+                                    ErrorKind::WouldBlock
+                                        | ErrorKind::TimedOut
+                                        | ErrorKind::Interrupted
                                 ) =>
                             {
                                 continue;
@@ -824,16 +1239,32 @@ fn run_gst_hybrid_worker(
         }
         EngineRoute::RustPipeline(ContainerFormat::HlsManifest) => {
             let mut tracker = HlsLiveTracker::new(2);
-            let mut manifest_url = url.clone();
+            let mut manifest_url = url.to_string();
+            let mut hls_sub_uris: Vec<(usize, String)> = Vec::new();
+            let mut fetched_vtt_segs: HashSet<String> = HashSet::new();
+
             while !stop.load(Ordering::Relaxed) {
-                match http_get_bytes(
+                match http_get_bytes_with_policy(
                     &manifest_url,
-                    user_agent.as_deref(),
-                    referer.as_deref(),
+                    user_agent,
+                    referer,
                     12_000,
+                    policy,
+                    Some(router),
                 ) {
                     Ok(bytes) => {
                         let text = String::from_utf8_lossy(&bytes);
+                        if hls_sub_uris.is_empty() && text.contains("#EXT-X-MEDIA") {
+                            for rend in parse_hls_subtitle_renditions(&manifest_url, &text) {
+                                let idx = session.register_external_subtitle_track(
+                                    &rend.name,
+                                    rend.language.as_deref(),
+                                    SubtitleFormat::WebVtt,
+                                );
+                                hls_sub_uris.push((idx, rend.uri));
+                            }
+                        }
+
                         match parse_hls_manifest(&manifest_url, &text) {
                             HlsManifest::Master(vars) => {
                                 let pref_code = hdr_pref_arc
@@ -866,12 +1297,15 @@ fn run_gst_hybrid_worker(
                                     if stop.load(Ordering::Relaxed) {
                                         break;
                                     }
-                                    if let Ok(seg_bytes) = http_get_bytes(
+                                    if let Ok(seg_bytes) = http_get_bytes_with_policy(
                                         &seg.uri,
-                                        user_agent.as_deref(),
-                                        referer.as_deref(),
+                                        user_agent,
+                                        referer,
                                         12_000,
+                                        policy,
+                                        Some(router),
                                     ) {
+                                        stream_succeeded = true;
                                         session.notify_segment_boundary(seg.discontinuity);
                                         let evs = session.push_chunk(&seg_bytes);
                                         if let Some(fb) = handle_events(&evs, &mut session) {
@@ -885,10 +1319,65 @@ fn run_gst_hybrid_worker(
                                         }
                                     }
                                 }
+
+                                // Poll active HLS WebVTT subtitle rendition
+                                if subs_enabled.load(Ordering::Relaxed) && !hls_sub_uris.is_empty()
+                                {
+                                    let sel_sub = session.selected_subtitle_track().unwrap_or(0);
+                                    let target_uri = hls_sub_uris
+                                        .iter()
+                                        .find(|(idx, _)| *idx == sel_sub)
+                                        .or_else(|| hls_sub_uris.first())
+                                        .map(|(_, u)| u.as_str());
+                                    if let Some(sub_pl_url) = target_uri {
+                                        if let Ok(sub_pl_bytes) = http_get_bytes_with_policy(
+                                            sub_pl_url,
+                                            user_agent,
+                                            referer,
+                                            8_000,
+                                            policy,
+                                            Some(router),
+                                        ) {
+                                            let sub_pl_txt = String::from_utf8_lossy(&sub_pl_bytes);
+                                            if sub_pl_txt.trim_start().starts_with("WEBVTT") {
+                                                if fetched_vtt_segs.insert(sub_pl_url.to_string()) {
+                                                    session.push_subtitle_text(&sub_pl_txt, 0);
+                                                }
+                                            } else {
+                                                let seg_lines: Vec<String> = sub_pl_txt
+                                                    .lines()
+                                                    .map(str::trim)
+                                                    .filter(|l| !l.is_empty() && !l.starts_with('#'))
+                                                    .map(|l| resolve_relative_url(sub_pl_url, l))
+                                                    .collect();
+                                                for vtt_u in seg_lines.iter().rev().take(3).rev() {
+                                                    if fetched_vtt_segs.len() > 240 {
+                                                        fetched_vtt_segs.clear();
+                                                    }
+                                                    if fetched_vtt_segs.insert(vtt_u.clone()) {
+                                                        if let Ok(vb) = http_get_bytes_with_policy(
+                                                            vtt_u,
+                                                            user_agent,
+                                                            referer,
+                                                            8_000,
+                                                            policy,
+                                                            Some(router),
+                                                        ) {
+                                                            let vt = String::from_utf8_lossy(&vb);
+                                                            session.push_subtitle_text(&vt, 0);
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+
                                 if fallback_reason.is_some() || media.is_endlist {
                                     break;
                                 }
-                                let sleep_ms = (media.target_duration_secs * 650.0).max(400.0) as u64;
+                                let sleep_ms =
+                                    (media.target_duration_secs * 650.0).max(400.0) as u64;
                                 thread::sleep(Duration::from_millis(sleep_ms));
                             }
                         }
@@ -906,13 +1395,16 @@ fn run_gst_hybrid_worker(
             fallback_reason = Some(reason.as_code_str().to_string());
         }
         _ => {
-            let res = http_stream_chunks(
-                &url,
-                user_agent.as_deref(),
-                referer.as_deref(),
+            let res = http_stream_chunks_with_policy(
+                url,
+                user_agent,
+                referer,
                 0,
-                &stop,
+                policy,
+                Some(router),
+                stop,
                 |chunk| {
+                    stream_succeeded = true;
                     let evs = session.push_chunk(chunk);
                     if let Some(fb) = handle_events(&evs, &mut session) {
                         fallback_reason = Some(fb);
@@ -948,8 +1440,9 @@ fn run_gst_hybrid_worker(
                 let mut err: *mut c_void = ptr::null_mut();
                 let pb = (api.gst_parse_launch)(launch.as_ptr(), &mut err);
                 if !pb.is_null() {
+                    stream_succeeded = true;
                     let uri_prop = CString::new("uri").unwrap();
-                    if let Ok(url_c) = CString::new(url.as_str()) {
+                    if let Ok(url_c) = CString::new(url) {
                         (api.g_object_set_str)(
                             pb as *mut c_void,
                             uri_prop.as_ptr(),
@@ -959,7 +1452,8 @@ fn run_gst_hybrid_worker(
                     }
                     (api.gst_element_set_state)(pb, GST_STATE_PLAYING);
                     if let Ok(mut h) = hud_arc.lock() {
-                        h.engine_label = format!("GSTREAMER {} ({})", bin_name.to_uppercase(), reason);
+                        h.engine_label =
+                            format!("GSTREAMER {} ({})", bin_name.to_uppercase(), reason);
                         h.video_summary = "Native GStreamer Fallback".to_string();
                         h.startup_ms = Some(start_time.elapsed().as_millis() as u64);
                     }
@@ -972,4 +1466,6 @@ fn run_gst_hybrid_worker(
             }
         }
     }
+
+    stream_succeeded || first_keyframe
 }

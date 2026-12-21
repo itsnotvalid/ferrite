@@ -450,3 +450,68 @@ fn split_hls_attributes(attrs: &str) -> Vec<(&str, &str)> {
     }
     out
 }
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HlsSubtitleRendition {
+    pub group_id: String,
+    pub name: String,
+    pub language: Option<String>,
+    pub is_default: bool,
+    pub is_forced: bool,
+    pub uri: String,
+}
+
+/// Extracts `#EXT-X-MEDIA:TYPE=SUBTITLES` renditions from an HLS Master Multivariant manifest.
+pub fn parse_hls_subtitle_renditions(base_url: &str, text: &str) -> Vec<HlsSubtitleRendition> {
+    let mut out = Vec::new();
+    let body = text.strip_prefix('\u{feff}').unwrap_or(text);
+
+    for raw in body.lines() {
+        let line = raw.trim();
+        let Some(attrs) = line.strip_prefix("#EXT-X-MEDIA:") else {
+            continue;
+        };
+        let mut is_subtitles = false;
+        let mut group_id = String::new();
+        let mut name = String::new();
+        let mut language = None;
+        let mut is_default = false;
+        let mut is_forced = false;
+        let mut uri = None;
+
+        for (k, v) in split_hls_attributes(attrs) {
+            let unquoted = v.trim_matches('"');
+            match k {
+                "TYPE" => is_subtitles = unquoted.eq_ignore_ascii_case("SUBTITLES"),
+                "GROUP-ID" => group_id = unquoted.to_string(),
+                "NAME" => name = unquoted.to_string(),
+                "LANGUAGE" => language = Some(unquoted.to_ascii_lowercase()),
+                "DEFAULT" => is_default = unquoted.eq_ignore_ascii_case("YES"),
+                "FORCED" => is_forced = unquoted.eq_ignore_ascii_case("YES"),
+                "URI" => uri = Some(resolve_relative_url(base_url, unquoted)),
+                _ => {}
+            }
+        }
+
+        if is_subtitles {
+            if let Some(u) = uri {
+                if name.is_empty() {
+                    name = language
+                        .as_deref()
+                        .unwrap_or("Subtitles")
+                        .to_ascii_uppercase();
+                }
+                out.push(HlsSubtitleRendition {
+                    group_id,
+                    name,
+                    language,
+                    is_default,
+                    is_forced,
+                    uri: u,
+                });
+            }
+        }
+    }
+
+    out
+}

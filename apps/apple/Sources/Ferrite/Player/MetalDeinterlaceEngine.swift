@@ -24,14 +24,22 @@ public final class MetalDeinterlaceEngine {
     private var decompressionSession: VTDecompressionSession?
     private var currentFormatDesc: CMVideoFormatDescription?
     private var previousPixelBuffer: CVPixelBuffer?
+    private var lastHardwareEnabled: Bool = true
+    private var applyDeinterlaceFilter: Bool = true
     private let renderLock = NSLock()
+
+    private struct ShaderParams {
+        var fieldParity: UInt32
+        var enableDeinterlace: UInt32
+    }
 
     private static let shaderSource = """
     #include <metal_stdlib>
     using namespace metal;
 
     struct DeinterlaceParams {
-        uint fieldParity; // 0 = top-field primary, 1 = bottom-field primary
+        uint fieldParity;       // 0 = top-field primary, 1 = bottom-field primary
+        uint enableDeinterlace; // 0 = progressive passthrough (software VT decode), 1 = motion-adaptive deinterlace
     };
 
     kernel void deinterlace_nv12_motion_adaptive(
@@ -49,7 +57,7 @@ public final class MetalDeinterlaceEngine {
         }
 
         float yVal;
-        bool isPrimaryLine = ((gid.y & 1u) == params.fieldParity);
+        bool isPrimaryLine = (params.enableDeinterlace == 0u) || ((gid.y & 1u) == params.fieldParity);
         if (isPrimaryLine) {
             yVal = yCurr.read(gid).r;
         } else {
@@ -113,9 +121,17 @@ public final class MetalDeinterlaceEngine {
         device != nil && computePipeline != nil && textureCache != nil
     }
 
-    public func configure(formatDescription: CMVideoFormatDescription, isHdr: Bool = false, isHlg: Bool = false) -> Bool {
+    public func configure(
+        formatDescription: CMVideoFormatDescription,
+        isHdr: Bool = false,
+        isHlg: Bool = false,
+        enableHardwareDecode: Bool = true,
+        applyDeinterlace: Bool = true
+    ) -> Bool {
         renderLock.lock()
         defer { renderLock.unlock() }
+
+        self.applyDeinterlaceFilter = applyDeinterlace
 
         #if os(macOS) || os(iOS)
         metalLayer.wantsExtendedDynamicRangeContent = isHdr
@@ -131,6 +147,7 @@ public final class MetalDeinterlaceEngine {
         }
 
         if let existing = decompressionSession,
+           lastHardwareEnabled == enableHardwareDecode,
            VTDecompressionSessionCanAcceptFormatDescription(existing, formatDescription: formatDescription)
         {
             currentFormatDesc = formatDescription
@@ -150,7 +167,7 @@ public final class MetalDeinterlaceEngine {
         ]
 
         let decoderSpec: [CFString: Any] = [
-            kVTVideoDecoderSpecification_EnableHardwareAcceleratedVideoDecoder: true
+            kVTVideoDecoderSpecification_EnableHardwareAcceleratedVideoDecoder: enableHardwareDecode
         ]
 
         var sessionOut: VTDecompressionSession?
@@ -165,6 +182,7 @@ public final class MetalDeinterlaceEngine {
         guard status == noErr, let session = sessionOut else {
             return false
         }
+        lastHardwareEnabled = enableHardwareDecode
         currentFormatDesc = formatDescription
         decompressionSession = session
         return true
@@ -186,7 +204,6 @@ public final class MetalDeinterlaceEngine {
             infoFlagsOut: &infoFlags
         ) { [weak self] status, _, imageBuffer, _, _ in
             guard status == noErr, let pixelBuffer = imageBuffer, let self else { return }
-            // Render both top and bottom field passes (25i -> 50p / 30i -> 60p)
             self.renderFieldPass(pixelBuffer: pixelBuffer, fieldParity: 0)
         }
     }
@@ -232,13 +249,16 @@ public final class MetalDeinterlaceEngine {
             return
         }
 
-        var params = fieldParity
+        var params = ShaderParams(
+            fieldParity: fieldParity,
+            enableDeinterlace: applyDeinterlaceFilter ? 1 : 0
+        )
         encoder.setComputePipelineState(pipeline)
         encoder.setTexture(yTexCurr, index: 0)
         encoder.setTexture(uvTexCurr, index: 1)
         encoder.setTexture(yTexPrev, index: 2)
         encoder.setTexture(drawable.texture, index: 3)
-        encoder.setBytes(&params, length: MemoryLayout<UInt32>.size, index: 0)
+        encoder.setBytes(&params, length: MemoryLayout<ShaderParams>.size, index: 0)
 
         let tgSize = MTLSize(width: 16, height: 16, depth: 1)
         let grid = MTLSize(

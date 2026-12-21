@@ -17,8 +17,20 @@ pub struct AppSettings {
     pub mcp_port: u16,
     pub mcp_allow_lan: bool,
     pub engine_preference: String,
+    pub decode_mode: String,
     pub hdr_preference: String,
     pub preferred_audio_language: Option<String>,
+    pub background_play_offscreen: bool,
+    pub subtitles_enabled: bool,
+    pub preferred_subtitle_language: Option<String>,
+    pub subtitle_delay_ms: i64,
+    pub subtitle_scale: f32,
+    pub subtitle_bg_opacity: f32,
+    pub ip_stack_mode: String,
+    pub smart_routing_enabled: bool,
+    pub proxy_mode: String,
+    pub proxy_url: Option<String>,
+    pub no_proxy: String,
     pub default_volume: f32,
     pub live_snapshots_enabled: bool,
     pub show_diagnostics_hud: bool,
@@ -33,8 +45,20 @@ impl Default for AppSettings {
             mcp_port: 9876,
             mcp_allow_lan: false,
             engine_preference: "auto".to_string(),
+            decode_mode: "auto".to_string(),
             hdr_preference: "auto".to_string(),
             preferred_audio_language: None,
+            background_play_offscreen: false,
+            subtitles_enabled: false,
+            preferred_subtitle_language: None,
+            subtitle_delay_ms: 0,
+            subtitle_scale: 1.0,
+            subtitle_bg_opacity: 0.75,
+            ip_stack_mode: "auto".to_string(),
+            smart_routing_enabled: true,
+            proxy_mode: "off".to_string(),
+            proxy_url: None,
+            no_proxy: "localhost,127.0.0.1,::1,.local,.lan".to_string(),
             default_volume: 1.0,
             live_snapshots_enabled: false,
             show_diagnostics_hud: true,
@@ -45,6 +69,16 @@ impl Default for AppSettings {
 }
 
 impl AppSettings {
+    pub fn network_policy(&self) -> crate::network::NetworkPolicy {
+        crate::network::NetworkPolicy::from_settings_fields(
+            &self.ip_stack_mode,
+            self.smart_routing_enabled,
+            &self.proxy_mode,
+            self.proxy_url.as_deref().unwrap_or(""),
+            &self.no_proxy,
+        )
+    }
+
     pub fn to_json(&self, out: &mut String) {
         out.push_str("{\"mcpEnabled\":");
         out.push_str(if self.mcp_enabled { "true" } else { "false" });
@@ -54,10 +88,34 @@ impl AppSettings {
         out.push_str(if self.mcp_allow_lan { "true" } else { "false" });
         out.push_str(",\"enginePreference\":");
         push_json_str(out, &self.engine_preference);
+        out.push_str(",\"decodeMode\":");
+        push_json_str(out, &self.decode_mode);
         out.push_str(",\"hdrPreference\":");
         push_json_str(out, &self.hdr_preference);
         out.push_str(",\"preferredAudioLanguage\":");
         push_json_opt_str(out, self.preferred_audio_language.as_deref());
+        out.push_str(",\"backgroundPlayOffscreen\":");
+        out.push_str(if self.background_play_offscreen { "true" } else { "false" });
+        out.push_str(",\"subtitlesEnabled\":");
+        out.push_str(if self.subtitles_enabled { "true" } else { "false" });
+        out.push_str(",\"preferredSubtitleLanguage\":");
+        push_json_opt_str(out, self.preferred_subtitle_language.as_deref());
+        out.push_str(",\"subtitleDelayMs\":");
+        out.push_str(&self.subtitle_delay_ms.to_string());
+        out.push_str(",\"subtitleScale\":");
+        out.push_str(&format!("{:.2}", self.subtitle_scale.clamp(0.5, 2.5)));
+        out.push_str(",\"subtitleBgOpacity\":");
+        out.push_str(&format!("{:.2}", self.subtitle_bg_opacity.clamp(0.0, 1.0)));
+        out.push_str(",\"ipStackMode\":");
+        push_json_str(out, &self.ip_stack_mode);
+        out.push_str(",\"smartRoutingEnabled\":");
+        out.push_str(if self.smart_routing_enabled { "true" } else { "false" });
+        out.push_str(",\"proxyMode\":");
+        push_json_str(out, &self.proxy_mode);
+        out.push_str(",\"proxyUrl\":");
+        push_json_opt_str(out, self.proxy_url.as_deref());
+        out.push_str(",\"noProxy\":");
+        push_json_str(out, &self.no_proxy);
         out.push_str(",\"defaultVolume\":");
         out.push_str(&format!("{:.3}", self.default_volume.clamp(0.0, 1.0)));
         out.push_str(",\"liveSnapshotsEnabled\":");
@@ -1358,10 +1416,49 @@ impl CatalogStore {
                 }
                 "mcp_allow_lan" => out.mcp_allow_lan = matches!(v.as_str(), "1" | "true" | "TRUE"),
                 "engine_preference" => out.engine_preference = v,
+                "decode_mode" => out.decode_mode = v,
                 "hdr_preference" => out.hdr_preference = v,
                 "preferred_audio_language" => {
                     out.preferred_audio_language =
                         if v.trim().is_empty() { None } else { Some(v) };
+                }
+                "background_play_offscreen" => {
+                    out.background_play_offscreen = matches!(v.as_str(), "1" | "true" | "TRUE")
+                }
+                "subtitles_enabled" => {
+                    out.subtitles_enabled = matches!(v.as_str(), "1" | "true" | "TRUE")
+                }
+                "preferred_subtitle_language" => {
+                    out.preferred_subtitle_language =
+                        if v.trim().is_empty() { None } else { Some(v) };
+                }
+                "subtitle_delay_ms" => {
+                    if let Ok(d) = v.parse::<i64>() {
+                        out.subtitle_delay_ms = d.clamp(-15_000, 15_000);
+                    }
+                }
+                "subtitle_scale" => {
+                    if let Ok(sc) = v.parse::<f32>() {
+                        out.subtitle_scale = sc.clamp(0.5, 2.5);
+                    }
+                }
+                "subtitle_bg_opacity" => {
+                    if let Ok(op) = v.parse::<f32>() {
+                        out.subtitle_bg_opacity = op.clamp(0.0, 1.0);
+                    }
+                }
+                "ip_stack_mode" => out.ip_stack_mode = v,
+                "smart_routing_enabled" => {
+                    out.smart_routing_enabled = matches!(v.as_str(), "1" | "true" | "TRUE")
+                }
+                "proxy_mode" => out.proxy_mode = v,
+                "proxy_url" => {
+                    out.proxy_url = if v.trim().is_empty() { None } else { Some(v) };
+                }
+                "no_proxy" => {
+                    if !v.trim().is_empty() {
+                        out.no_proxy = v;
+                    }
                 }
                 "default_volume" => {
                     if let Ok(vol) = v.parse::<f32>() {
@@ -1431,6 +1528,16 @@ impl CatalogStore {
                         self.set_setting("engine_preference", norm)?;
                     }
                 }
+                "decodeMode" | "decode_mode" => {
+                    if let Some(s) = val.as_str() {
+                        let norm = match s.trim().to_ascii_lowercase().as_str() {
+                            "hardware" | "hw" => "hardware",
+                            "software" | "sw" | "cpu" => "software",
+                            _ => "auto",
+                        };
+                        self.set_setting("decode_mode", norm)?;
+                    }
+                }
                 "hdrPreference" | "hdr_preference" => {
                     if let Some(s) = val.as_str() {
                         let norm = match s.trim().to_ascii_lowercase().as_str() {
@@ -1446,6 +1553,79 @@ impl CatalogStore {
                 "preferredAudioLanguage" | "preferred_audio_language" => {
                     let s = val.as_str().unwrap_or("").trim().to_ascii_lowercase();
                     self.set_setting("preferred_audio_language", &s)?;
+                }
+                "backgroundPlayOffscreen" | "background_play_offscreen" => {
+                    if let Some(b) = val.as_bool() {
+                        self.set_setting(
+                            "background_play_offscreen",
+                            if b { "true" } else { "false" },
+                        )?;
+                    }
+                }
+                "subtitlesEnabled" | "subtitles_enabled" => {
+                    if let Some(b) = val.as_bool() {
+                        self.set_setting("subtitles_enabled", if b { "true" } else { "false" })?;
+                    }
+                }
+                "preferredSubtitleLanguage" | "preferred_subtitle_language" => {
+                    let s = val.as_str().unwrap_or("").trim().to_ascii_lowercase();
+                    self.set_setting("preferred_subtitle_language", &s)?;
+                }
+                "subtitleDelayMs" | "subtitle_delay_ms" => {
+                    if let Some(d) = val.as_flexible_i64() {
+                        self.set_setting(
+                            "subtitle_delay_ms",
+                            &d.clamp(-15_000, 15_000).to_string(),
+                        )?;
+                    }
+                }
+                "subtitleScale" | "subtitle_scale" => {
+                    if let Some(f) = val.as_f64() {
+                        self.set_setting(
+                            "subtitle_scale",
+                            &format!("{:.2}", (f as f32).clamp(0.5, 2.5)),
+                        )?;
+                    }
+                }
+                "subtitleBgOpacity" | "subtitle_bg_opacity" => {
+                    if let Some(f) = val.as_f64() {
+                        self.set_setting(
+                            "subtitle_bg_opacity",
+                            &format!("{:.2}", (f as f32).clamp(0.0, 1.0)),
+                        )?;
+                    }
+                }
+                "ipStackMode" | "ip_stack_mode" => {
+                    if let Some(s) = val.as_str() {
+                        let norm = crate::network::IpStackMode::from_code(s).as_code();
+                        self.set_setting("ip_stack_mode", norm)?;
+                    }
+                }
+                "smartRoutingEnabled" | "smart_routing_enabled" => {
+                    if let Some(b) = val.as_bool() {
+                        self.set_setting(
+                            "smart_routing_enabled",
+                            if b { "true" } else { "false" },
+                        )?;
+                    }
+                }
+                "proxyMode" | "proxy_mode" => {
+                    if let Some(s) = val.as_str() {
+                        let norm = crate::network::ProxyRoutingMode::from_code(s).as_code();
+                        self.set_setting("proxy_mode", norm)?;
+                    }
+                }
+                "proxyUrl" | "proxy_url" => {
+                    let s = val.as_str().unwrap_or("").trim();
+                    self.set_setting("proxy_url", s)?;
+                }
+                "noProxy" | "no_proxy" => {
+                    if let Some(s) = val.as_str() {
+                        let clean = s.trim();
+                        if !clean.is_empty() {
+                            self.set_setting("no_proxy", clean)?;
+                        }
+                    }
                 }
                 "defaultVolume" | "default_volume" => {
                     if let Some(f) = val.as_f64() {

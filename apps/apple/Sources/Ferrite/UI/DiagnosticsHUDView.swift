@@ -21,6 +21,14 @@ public struct DiagnosticsHUDView: View {
                     .foregroundStyle(badgeColor)
                     .clipShape(Capsule())
 
+                Text(diagnostics.decodeBackendBadge)
+                    .font(.system(size: 10, weight: .bold, design: .monospaced))
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 2)
+                    .background(Color.purple.opacity(0.24))
+                    .foregroundStyle(.purple)
+                    .clipShape(Capsule())
+
                 if !diagnostics.hdrBadge.isEmpty {
                     Text(diagnostics.hdrBadge)
                         .font(.system(size: 10, weight: .bold, design: .monospaced))
@@ -81,6 +89,12 @@ public struct DiagnosticsHUDView: View {
                     GridRow {
                         hudLabel("STREAM")
                         hudValue(String(format: "%.2f Mbps", diagnostics.bitrateMbps))
+                    }
+                }
+                if !diagnostics.networkBadge.isEmpty {
+                    GridRow {
+                        hudLabel("NET")
+                        hudValue(diagnostics.networkBadge)
                     }
                 }
             }

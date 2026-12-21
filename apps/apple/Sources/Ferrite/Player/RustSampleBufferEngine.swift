@@ -12,6 +12,7 @@ public protocol RustSampleBufferEngineDelegate: AnyObject {
     func rustEngineDidRenderFirstKeyframe(startupMs: Double, usingMetalDeinterlacer: Bool)
     func rustEngineDidUpdateMetrics(
         videoCodec: String,
+        decodeBackendBadge: String,
         width: UInt32,
         height: UInt32,
         bitDepth: UInt8,
@@ -21,6 +22,9 @@ public protocol RustSampleBufferEngineDelegate: AnyObject {
         audioSummary: String,
         audioTracks: [AudioTrackItem],
         selectedAudioTrackIndex: Int,
+        subtitleTracks: [SubtitleTrackItem],
+        selectedSubtitleTrackIndex: Int,
+        activeSubtitleText: String,
         rate: Float,
         bufferedMs: Double,
         bitrateMbps: Double,
@@ -31,10 +35,12 @@ public protocol RustSampleBufferEngineDelegate: AnyObject {
 }
 
 /// Low-latency custom playback engine supporting:
-/// - HTTP-TS, HLS-TS, HTTP-FLV (`AVC`, `HEVC`, `AV1`, `Dolby Vision`), and native UDP/RTP Multicast sockets
-/// - Progressive direct WindowServer EDR plane (`AVSampleBufferVideoRenderer`) + HDR10 / HDR10+ / HLG / Dolby Vision / HDR Vivid + Native PiP
+/// - HTTP-TS, HLS-TS, HTTP-FLV (`AVC`, `HEVC`, `AV1`, `Dolby Vision`), and native IPv4/IPv6 UDP/RTP Multicast sockets
+/// - Hardware (`AVSampleBufferVideoRenderer` / `VTDecompressionSession`) & Software (`VideoToolbox` CPU) decode switch
+/// - Subtitles & Closed Captions (`CEA-608`, `EBU Teletext`, `HLS WebVTT`, `SubRip SRT`) with live PTS delay offset
+/// - Off-screen audio-only playback (suspending GPU video presentation while backgrounded)
 /// - Interlaced 1080i automatic GPU motion-adaptive deinterlacing (`MetalDeinterlaceEngine`)
-/// - 12 native CoreAudio formats (`AAC-LC`, `HE-AAC v1/v2`, `AC-3`, `E-AC-3`, `Dolby Atmos JOC`, `AC-4`, `FLAC`, `Opus`, `LPCM`, `MP2`, `MP3`) + live PMT multi-track switching
+/// - 12 native CoreAudio formats + live PMT multi-track switching
 public final class RustSampleBufferEngine: NSObject {
     public let displayLayer = AVSampleBufferDisplayLayer()
     public let metalDeinterlacer = MetalDeinterlaceEngine()
@@ -44,28 +50,34 @@ public final class RustSampleBufferEngine: NSObject {
     public weak var delegate: RustSampleBufferEngineDelegate?
 
     private let mediaQueue = DispatchQueue(label: "io.ngjames.ferrite.rust-media", qos: .userInteractive)
-    private lazy var urlSession: URLSession = {
-        let cfg = URLSessionConfiguration.default
-        cfg.requestCachePolicy = .reloadIgnoringLocalCacheData
-        cfg.timeoutIntervalForRequest = 12
-        cfg.httpMaximumConnectionsPerHost = 2
-        let opQueue = OperationQueue()
-        opQueue.underlyingQueue = mediaQueue
-        opQueue.maxConcurrentOperationCount = 1
-        return URLSession(configuration: cfg, delegate: self, delegateQueue: opQueue)
-    }()
+    private var urlSession: URLSession!
+    private var activeProxySignature: String = "off|"
 
     private var sessionHandle: OpaquePointer?
     private var udpSessionHandle: OpaquePointer?
     private var activeDataTask: URLSessionDataTask?
     private var hlsLoopTask: Task<Void, Never>?
+    private var hlsSubtitleTask: Task<Void, Never>?
     private var metricsTimer: DispatchSourceTimer?
 
     private var videoFormatDesc: CMVideoFormatDescription?
     private var audioFormatDesc: CMAudioFormatDescription?
     private var hdrMode: HdrModePreference = .auto
+    private var decodeMode: DecodeModePreference = .auto
+    private var ipStackMode: IpStackPreference = .auto
+    private var proxyMode: ProxyModePreference = .off
+    private var proxyURLString: String = ""
+
+    private var offscreenVideoSuspended: Bool = false
+    private var awaitingKeyframeAfterResume: Bool = false
+
+    private var subtitlesEnabled: Bool = true
+    private var subtitleDelayMs: Int64 = 0
+    private var subtitleCueWindow: [SubtitleCueItem] = []
+    private var hlsSubtitleRenditions: [Int: HlsSubtitleRenditionItem] = [:]
 
     private var videoCodecLabel: String = "—"
+    private var decodeBadgeLabel: String = "HW"
     private var videoWidth: UInt32 = 0
     private var videoHeight: UInt32 = 0
     private var videoBitDepth: UInt8 = 0
@@ -98,6 +110,7 @@ public final class RustSampleBufferEngine: NSObject {
         audioRenderer.audioTimePitchAlgorithm = .timeDomain
         synchronizer.addRenderer(displayLayer.sampleBufferRenderer)
         synchronizer.addRenderer(audioRenderer)
+        rebuildURLSessionLocked(proxyMode: .off, proxyURL: "")
 
         if AVPictureInPictureController.isPictureInPictureSupported() {
             let source = AVPictureInPictureController.ContentSource(
@@ -110,6 +123,28 @@ public final class RustSampleBufferEngine: NSObject {
 
     deinit {
         stopSync()
+    }
+
+    private func rebuildURLSessionLocked(proxyMode: ProxyModePreference, proxyURL: String) {
+        let sig = "\(proxyMode.code)|\(proxyURL)"
+        if urlSession != nil && sig == activeProxySignature {
+            return
+        }
+        activeProxySignature = sig
+        let cfg = URLSessionConfiguration.default
+        cfg.requestCachePolicy = .reloadIgnoringLocalCacheData
+        cfg.timeoutIntervalForRequest = 12
+        cfg.httpMaximumConnectionsPerHost = 2
+        if let proxyDict = RustCatalogBridge.makeConnectionProxyDictionary(
+            proxyMode: proxyMode,
+            proxyURLString: proxyURL
+        ) {
+            cfg.connectionProxyDictionary = proxyDict
+        }
+        let opQueue = OperationQueue()
+        opQueue.underlyingQueue = mediaQueue
+        opQueue.maxConcurrentOperationCount = 1
+        urlSession = URLSession(configuration: cfg, delegate: self, delegateQueue: opQueue)
     }
 
     public func prewarmOriginConnection(for streamURL: URL) {
@@ -141,6 +176,12 @@ public final class RustSampleBufferEngine: NSObject {
         userAgent: String?,
         referer: String?,
         hdrPreference: HdrModePreference = .auto,
+        decodePreference: DecodeModePreference = .auto,
+        ipStackPreference: IpStackPreference = .auto,
+        proxyMode: ProxyModePreference = .off,
+        proxyURL: String = "",
+        subtitlesEnabled: Bool = true,
+        subtitleDelayMs: Int = 0,
         targetBufferMs: Double = 550.0
     ) {
         #if os(macOS) || os(iOS)
@@ -151,6 +192,13 @@ public final class RustSampleBufferEngine: NSObject {
             guard let self else { return }
             self.teardownLocked()
             self.hdrMode = hdrPreference
+            self.decodeMode = decodePreference
+            self.ipStackMode = ipStackPreference
+            self.proxyMode = proxyMode
+            self.proxyURLString = proxyURL
+            self.subtitlesEnabled = subtitlesEnabled
+            self.subtitleDelayMs = Int64(subtitleDelayMs)
+            self.rebuildURLSessionLocked(proxyMode: proxyMode, proxyURL: proxyURL)
 
             self.startTimestamp = CACurrentMediaTime()
             self.lastMetricsTimestamp = self.startTimestamp
@@ -170,11 +218,17 @@ public final class RustSampleBufferEngine: NSObject {
             self.startMetricsLoopLocked()
 
             if mode == FERRITE_ROUTE_RUST_UDP_RTP {
+                let ipCode = ipStackPreference.code
                 self.udpSessionHandle = url.absoluteString.withCString { urlCStr in
-                    ferrite_udp_session_start(urlCStr, targetBufferMs, callbacks)
+                    ipCode.withCString { ipCStr in
+                        ferrite_udp_session_start_with_ip_stack(urlCStr, targetBufferMs, ipCStr, callbacks)
+                    }
+                }
+                if let u = self.udpSessionHandle, !subtitlesEnabled {
+                    _ = ferrite_udp_session_select_subtitle_track(u, -1)
                 }
                 if self.udpSessionHandle == nil {
-                    self.notifyFailure("Failed to bind UDP/RTP multicast socket for \(url.absoluteString)")
+                    self.notifyFailure("Failed to bind UDP/RTP socket (\(ipCode)) for \(url.absoluteString)")
                 }
                 return
             }
@@ -182,13 +236,18 @@ public final class RustSampleBufferEngine: NSObject {
             self.sessionHandle = url.absoluteString.withCString { urlCStr in
                 ferrite_media_session_new(urlCStr, targetBufferMs, callbacks)
             }
+            if let h = self.sessionHandle, !subtitlesEnabled {
+                _ = ferrite_media_session_select_subtitle_track(h, -1)
+            }
 
             if mode == FERRITE_ROUTE_RUST_HLS {
                 self.startHlsLoopLocked(
                     manifestURL: url,
                     userAgent: userAgent,
                     referer: referer,
-                    hdrPreferenceCode: hdrPreference.code
+                    hdrPreferenceCode: hdrPreference.code,
+                    proxyMode: proxyMode,
+                    proxyURL: proxyURL
                 )
             } else {
                 var req = URLRequest(url: url)
@@ -212,6 +271,43 @@ public final class RustSampleBufferEngine: NSObject {
             if switched {
                 self.audioRenderer.flush()
                 self.audioFormatDesc = nil
+            }
+        }
+    }
+
+    public func selectSubtitleTrack(_ index: Int) {
+        mediaQueue.async { [weak self] in
+            guard let self else { return }
+            self.subtitlesEnabled = (index >= 0)
+            self.subtitleCueWindow.removeAll()
+            if let h = self.sessionHandle {
+                _ = ferrite_media_session_select_subtitle_track(h, Int32(index))
+            } else if let u = self.udpSessionHandle {
+                _ = ferrite_udp_session_select_subtitle_track(u, Int32(index))
+            }
+            if let rend = self.hlsSubtitleRenditions[index] {
+                self.startHlsSubtitleFetcherLocked(rendition: rend)
+            } else {
+                self.hlsSubtitleTask?.cancel()
+                self.hlsSubtitleTask = nil
+            }
+        }
+    }
+
+    public func setSubtitleDelayMs(_ delayMs: Int) {
+        mediaQueue.async { [weak self] in
+            self?.subtitleDelayMs = Int64(delayMs)
+        }
+    }
+
+    public func setOffscreenVideoSuspended(_ suspended: Bool) {
+        mediaQueue.async { [weak self] in
+            guard let self, self.offscreenVideoSuspended != suspended else { return }
+            self.offscreenVideoSuspended = suspended
+            if suspended {
+                self.displayLayer.sampleBufferRenderer.flush(removingDisplayedImage: false, completionHandler: nil)
+            } else {
+                self.awaitingKeyframeAfterResume = true
             }
         }
     }
@@ -245,6 +341,7 @@ public final class RustSampleBufferEngine: NSObject {
 
     private func stopSync() {
         hlsLoopTask?.cancel()
+        hlsSubtitleTask?.cancel()
         activeDataTask?.cancel()
         metricsTimer?.cancel()
         if let u = udpSessionHandle {
@@ -261,6 +358,8 @@ public final class RustSampleBufferEngine: NSObject {
     private func teardownLocked() {
         hlsLoopTask?.cancel()
         hlsLoopTask = nil
+        hlsSubtitleTask?.cancel()
+        hlsSubtitleTask = nil
         activeDataTask?.cancel()
         activeDataTask = nil
         metricsTimer?.cancel()
@@ -284,8 +383,12 @@ public final class RustSampleBufferEngine: NSObject {
         audioFormatDesc = nil
         hasLockedClock = false
         hasReportedFirstFrame = false
+        awaitingKeyframeAfterResume = false
         highestEnqueuedPTS90k = nil
+        subtitleCueWindow.removeAll()
+        hlsSubtitleRenditions.removeAll()
         videoCodecLabel = "—"
+        decodeBadgeLabel = "HW"
         videoWidth = 0
         videoHeight = 0
         videoBitDepth = 0
@@ -307,19 +410,35 @@ public final class RustSampleBufferEngine: NSObject {
         }
     }
 
-    // MARK: - Low-Latency HLS-TS Driver
+    private static func makeAsyncSession(proxyMode: ProxyModePreference, proxyURL: String) -> URLSession {
+        guard let proxyDict = RustCatalogBridge.makeConnectionProxyDictionary(
+            proxyMode: proxyMode,
+            proxyURLString: proxyURL
+        ) else {
+            return URLSession.shared
+        }
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.connectionProxyDictionary = proxyDict
+        return URLSession(configuration: cfg)
+    }
+
+    // MARK: - Low-Latency HLS-TS & HLS WebVTT Subtitle Driver
 
     private func startHlsLoopLocked(
         manifestURL: URL,
         userAgent: String?,
         referer: String?,
-        hdrPreferenceCode: String
+        hdrPreferenceCode: String,
+        proxyMode: ProxyModePreference,
+        proxyURL: String
     ) {
         hlsLoopTask = Task.detached(priority: .userInitiated) { [weak self] in
             guard let hlsHandle = ferrite_hls_session_new(2) else { return }
             defer { ferrite_hls_session_free(hlsHandle) }
 
+            let fetchSession = Self.makeAsyncSession(proxyMode: proxyMode, proxyURL: proxyURL)
             var currentManifestURL = manifestURL
+            var registeredSubRenditions = false
 
             while !Task.isCancelled {
                 guard let self else { return }
@@ -327,7 +446,7 @@ public final class RustSampleBufferEngine: NSObject {
                     var mReq = URLRequest(url: currentManifestURL)
                     mReq.cachePolicy = .reloadIgnoringLocalCacheData
                     Self.applyCustomHeaders(&mReq, userAgent: userAgent, referer: referer)
-                    let (mData, mResp) = try await URLSession.shared.data(for: mReq)
+                    let (mData, mResp) = try await fetchSession.data(for: mReq)
                     if let http = mResp as? HTTPURLResponse, !(200..<300).contains(http.statusCode) {
                         self.notifyFailure("HLS HTTP \(http.statusCode)")
                         return
@@ -335,6 +454,46 @@ public final class RustSampleBufferEngine: NSObject {
                     guard let mText = String(data: mData, encoding: .utf8) else {
                         self.notifyFallback("invalid_hls_utf8")
                         return
+                    }
+
+                    if !registeredSubRenditions && mText.contains("#EXT-X-MEDIA:") {
+                        registeredSubRenditions = true
+                        let subPtr = currentManifestURL.absoluteString.withCString { uCStr in
+                            mText.withCString { tCStr in
+                                ferrite_hls_parse_subtitles_json(uCStr, tCStr)
+                            }
+                        }
+                        if let subPtr {
+                            let subJson = String(cString: subPtr)
+                            ferrite_string_free(subPtr)
+                            if let rends = try? JSONDecoder().decode([HlsSubtitleRenditionItem].self, from: Data(subJson.utf8)),
+                               !rends.isEmpty
+                            {
+                                self.mediaQueue.sync {
+                                    guard let h = self.sessionHandle else { return }
+                                    var defaultRend: HlsSubtitleRenditionItem?
+                                    for r in rends {
+                                        let idx = r.name.withCString { nCStr in
+                                            (r.language ?? "").withCString { lCStr in
+                                                "vtt".withCString { fCStr in
+                                                    Int(ferrite_media_session_register_external_subtitle(h, nCStr, lCStr, fCStr))
+                                                }
+                                            }
+                                        }
+                                        if idx >= 0 {
+                                            self.hlsSubtitleRenditions[idx] = r
+                                            if (r.isDefault || defaultRend == nil) && self.subtitlesEnabled {
+                                                defaultRend = r
+                                                _ = ferrite_media_session_select_subtitle_track(h, Int32(idx))
+                                            }
+                                        }
+                                    }
+                                    if let chosen = defaultRend {
+                                        self.startHlsSubtitleFetcherLocked(rendition: chosen)
+                                    }
+                                }
+                            }
+                        }
                     }
 
                     let rawPtr = currentManifestURL.absoluteString.withCString { uCStr in
@@ -370,7 +529,7 @@ public final class RustSampleBufferEngine: NSObject {
 
                         var segReq = URLRequest(url: segURL)
                         Self.applyCustomHeaders(&segReq, userAgent: userAgent, referer: referer)
-                        let (segBytes, _) = try await URLSession.shared.data(for: segReq)
+                        let (segBytes, _) = try await fetchSession.data(for: segReq)
                         if Task.isCancelled { return }
 
                         self.mediaQueue.sync {
@@ -403,11 +562,74 @@ public final class RustSampleBufferEngine: NSObject {
         }
     }
 
-    // MARK: - Telemetry & PI Live-Edge Rate Loop
+    private func startHlsSubtitleFetcherLocked(rendition: HlsSubtitleRenditionItem) {
+        hlsSubtitleTask?.cancel()
+        guard let playlistURL = URL(string: rendition.uri) else { return }
+        let pMode = proxyMode
+        let pURL = proxyURLString
+
+        hlsSubtitleTask = Task.detached(priority: .utility) { [weak self] in
+            guard let subHls = ferrite_hls_session_new(2) else { return }
+            defer { ferrite_hls_session_free(subHls) }
+            let fetchSession = Self.makeAsyncSession(proxyMode: pMode, proxyURL: pURL)
+
+            while !Task.isCancelled {
+                guard let self else { return }
+                do {
+                    var req = URLRequest(url: playlistURL)
+                    req.cachePolicy = .reloadIgnoringLocalCacheData
+                    let (data, _) = try await fetchSession.data(for: req)
+                    guard let body = String(data: data, encoding: .utf8) else { break }
+
+                    if body.trimmingCharacters(in: .whitespacesAndNewlines).hasPrefix("WEBVTT") {
+                        self.mediaQueue.sync {
+                            guard let h = self.sessionHandle else { return }
+                            let basePts = self.highestEnqueuedPTS90k ?? 0
+                            _ = body.withCString { cStr in
+                                ferrite_media_session_push_subtitle_text(h, cStr, basePts)
+                            }
+                        }
+                        return
+                    }
+
+                    let rawPtr = playlistURL.absoluteString.withCString { uCStr in
+                        body.withCString { bCStr in
+                            ferrite_hls_session_ingest_json(subHls, uCStr, bCStr, 0)
+                        }
+                    }
+                    guard let rawPtr else { break }
+                    let jsonStr = String(cString: rawPtr)
+                    ferrite_string_free(rawPtr)
+                    let action = try JSONDecoder().decode(HlsIngestResponse.self, from: Data(jsonStr.utf8))
+                    for seg in action.segments ?? [] {
+                        if Task.isCancelled { return }
+                        guard let segURL = URL(string: seg.uri) else { continue }
+                        let (vttData, _) = try await fetchSession.data(from: segURL)
+                        if let vttText = String(data: vttData, encoding: .utf8) {
+                            self.mediaQueue.sync {
+                                guard let h = self.sessionHandle else { return }
+                                let basePts = self.highestEnqueuedPTS90k ?? 0
+                                _ = vttText.withCString { cStr in
+                                    ferrite_media_session_push_subtitle_text(h, cStr, basePts)
+                                }
+                            }
+                        }
+                    }
+                    if action.isEndlist == true { return }
+                    let delay = max(1.0, (action.targetDuration ?? 4.0) * 0.75)
+                    try await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
+                } catch {
+                    return
+                }
+            }
+        }
+    }
+
+    // MARK: - Telemetry, Subtitles & PI Live-Edge Rate Loop
 
     private func startMetricsLoopLocked() {
         let timer = DispatchSource.makeTimerSource(queue: mediaQueue)
-        timer.schedule(deadline: .now() + .milliseconds(250), repeating: .milliseconds(250))
+        timer.schedule(deadline: .now() + .milliseconds(200), repeating: .milliseconds(200))
         timer.setEventHandler { [weak self] in
             self?.tickMetricsAndRateLocked()
         }
@@ -429,6 +651,9 @@ public final class RustSampleBufferEngine: NSObject {
         let stats: FerriteDemuxStats
         var audioTracks: [AudioTrackItem] = []
         var selectedAudioIdx = 0
+        var subtitleTracks: [SubtitleTrackItem] = []
+        var selectedSubIdx = -1
+
         if let h = sessionHandle {
             stats = ferrite_media_session_stats(h)
             if let tPtr = ferrite_media_session_audio_tracks_json(h) {
@@ -439,6 +664,21 @@ public final class RustSampleBufferEngine: NSObject {
                     selectedAudioIdx = resp.selectedIndex
                 }
             }
+            if let stPtr = ferrite_media_session_subtitle_tracks_json(h) {
+                let raw = String(cString: stPtr)
+                ferrite_string_free(stPtr)
+                if let resp = try? JSONDecoder().decode(SubtitleTrackListResponse.self, from: Data(raw.utf8)) {
+                    subtitleTracks = resp.tracks
+                    selectedSubIdx = resp.selectedIndex
+                }
+            }
+            if let cPtr = ferrite_media_session_poll_subtitles_json(h) {
+                let raw = String(cString: cPtr)
+                ferrite_string_free(cPtr)
+                if raw != "[]", let newly = try? JSONDecoder().decode([SubtitleCueItem].self, from: Data(raw.utf8)) {
+                    appendSubtitleCuesLocked(newly)
+                }
+            }
         } else if let u = udpSessionHandle {
             stats = ferrite_udp_session_stats(u)
             if let tPtr = ferrite_udp_session_audio_tracks_json(u) {
@@ -447,6 +687,21 @@ public final class RustSampleBufferEngine: NSObject {
                 if let resp = try? JSONDecoder().decode(AudioTrackListResponse.self, from: Data(raw.utf8)) {
                     audioTracks = resp.tracks
                     selectedAudioIdx = resp.selectedIndex
+                }
+            }
+            if let stPtr = ferrite_udp_session_subtitle_tracks_json(u) {
+                let raw = String(cString: stPtr)
+                ferrite_string_free(stPtr)
+                if let resp = try? JSONDecoder().decode(SubtitleTrackListResponse.self, from: Data(raw.utf8)) {
+                    subtitleTracks = resp.tracks
+                    selectedSubIdx = resp.selectedIndex
+                }
+            }
+            if let cPtr = ferrite_udp_session_poll_subtitles_json(u) {
+                let raw = String(cString: cPtr)
+                ferrite_string_free(cPtr)
+                if raw != "[]", let newly = try? JSONDecoder().decode([SubtitleCueItem].self, from: Data(raw.utf8)) {
+                    appendSubtitleCuesLocked(newly)
                 }
             }
         } else {
@@ -461,29 +716,37 @@ public final class RustSampleBufferEngine: NSObject {
 
         var bufferedMs = 0.0
         var activeRate = synchronizer.rate
-        if hasLockedClock, let maxPTS90k = highestEnqueuedPTS90k {
+        var activeCaption = ""
+        if hasLockedClock {
             let currentSec = CMTimeGetSeconds(synchronizer.currentTime())
             if currentSec.isFinite {
-                let maxSec = Double(maxPTS90k) / 90_000.0
-                bufferedMs = max(0.0, (maxSec - currentSec) * 1000.0)
-                if !isPaused {
-                    let recRate: Float
-                    if let h = sessionHandle {
-                        recRate = ferrite_media_session_recommended_rate(h, bufferedMs, dt)
-                    } else if let u = udpSessionHandle {
-                        recRate = ferrite_udp_session_recommended_rate(u, bufferedMs, dt)
-                    } else {
-                        recRate = 1.0
+                if let maxPTS90k = highestEnqueuedPTS90k {
+                    let maxSec = Double(maxPTS90k) / 90_000.0
+                    bufferedMs = max(0.0, (maxSec - currentSec) * 1000.0)
+                    if !isPaused {
+                        let recRate: Float
+                        if let h = sessionHandle {
+                            recRate = ferrite_media_session_recommended_rate(h, bufferedMs, dt)
+                        } else if let u = udpSessionHandle {
+                            recRate = ferrite_udp_session_recommended_rate(u, bufferedMs, dt)
+                        } else {
+                            recRate = 1.0
+                        }
+                        if abs(synchronizer.rate - recRate) >= 0.005 {
+                            synchronizer.rate = recRate
+                        }
+                        activeRate = synchronizer.rate
                     }
-                    if abs(synchronizer.rate - recRate) >= 0.005 {
-                        synchronizer.rate = recRate
-                    }
-                    activeRate = synchronizer.rate
+                }
+                if subtitlesEnabled {
+                    let targetMs = Int64(currentSec * 1000.0) - subtitleDelayMs
+                    activeCaption = evaluateActiveSubtitleLocked(atMs: targetMs)
                 }
             }
         }
 
         let codec = videoCodecLabel
+        let decBadge = decodeBadgeLabel
         let w = videoWidth
         let hPx = videoHeight
         let depth = videoBitDepth
@@ -496,6 +759,7 @@ public final class RustSampleBufferEngine: NSObject {
             guard let self else { return }
             self.delegate?.rustEngineDidUpdateMetrics(
                 videoCodec: codec,
+                decodeBackendBadge: decBadge,
                 width: w,
                 height: hPx,
                 bitDepth: depth,
@@ -505,12 +769,37 @@ public final class RustSampleBufferEngine: NSObject {
                 audioSummary: audio,
                 audioTracks: audioTracks,
                 selectedAudioTrackIndex: selectedAudioIdx,
+                subtitleTracks: subtitleTracks,
+                selectedSubtitleTrackIndex: selectedSubIdx,
+                activeSubtitleText: activeCaption,
                 rate: activeRate,
                 bufferedMs: bufferedMs,
                 bitrateMbps: mbps,
                 stats: stats
             )
         }
+    }
+
+    private func appendSubtitleCuesLocked(_ cues: [SubtitleCueItem]) {
+        for cue in cues {
+            if cue.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                // CEA-608 EDM / clear active screen cue
+                subtitleCueWindow.removeAll { $0.startMs <= cue.startMs && $0.endMs > cue.startMs }
+            } else {
+                subtitleCueWindow.append(cue)
+            }
+        }
+        if subtitleCueWindow.count > 160 {
+            subtitleCueWindow.removeFirst(subtitleCueWindow.count - 160)
+        }
+    }
+
+    private func evaluateActiveSubtitleLocked(atMs nowMs: Int64) -> String {
+        subtitleCueWindow.removeAll { $0.endMs + 5_000 < nowMs }
+        if let hit = subtitleCueWindow.last(where: { nowMs >= $0.startMs && nowMs <= $0.endMs }) {
+            return hit.text
+        }
+        return ""
     }
 
     // MARK: - C-ABI Event Handlers (thread-safe across `mediaQueue` & `ferrite-udp-rtp` worker)
@@ -530,7 +819,7 @@ public final class RustSampleBufferEngine: NSObject {
         case FERRITE_VIDEO_CODEC_HEVC:
             videoCodecLabel = "HEVC (H.265)"
         case FERRITE_VIDEO_CODEC_AV1:
-            videoCodecLabel = "AV1 (HW)"
+            videoCodecLabel = "AV1"
         default:
             videoCodecLabel = "AVC (H.264)"
         }
@@ -567,14 +856,19 @@ public final class RustSampleBufferEngine: NSObject {
             Int32($0.pointee.hdr_format) == FERRITE_HDR_FORMAT_HLG || $0.pointee.transfer_characteristics == 18
         } ?? false
 
-        if isInterlaced, let desc, metalDeinterlacer.isAvailable {
+        let wantsSoftwareVT = (decodeMode == .software)
+        if (isInterlaced || wantsSoftwareVT), let desc, metalDeinterlacer.isAvailable {
             useMetalPath = metalDeinterlacer.configure(
                 formatDescription: desc,
                 isHdr: isHdr,
-                isHlg: isHlg
+                isHlg: isHlg,
+                enableHardwareDecode: !wantsSoftwareVT,
+                applyDeinterlace: isInterlaced
             )
+            decodeBadgeLabel = useMetalPath ? (wantsSoftwareVT ? "SW VT" : "HW Metal") : "HW Direct"
         } else {
             useMetalPath = false
+            decodeBadgeLabel = "HW Direct"
         }
     }
 
@@ -586,6 +880,17 @@ public final class RustSampleBufferEngine: NSObject {
         isKeyframe: Bool
     ) {
         guard let fmt = videoFormatDesc else { return }
+        lockSynchronizerClockIfNeeded(pts90k: pts90k)
+        highestEnqueuedPTS90k = max(highestEnqueuedPTS90k ?? pts90k, pts90k)
+
+        if offscreenVideoSuspended {
+            return
+        }
+        if awaitingKeyframeAfterResume {
+            if !isKeyframe { return }
+            awaitingKeyframeAfterResume = false
+        }
+
         let isFirstFrame = !hasReportedFirstFrame && isKeyframe
 
         guard let sample = CMSampleBufferBuilder.makeVideoSampleBuffer(
@@ -597,9 +902,6 @@ public final class RustSampleBufferEngine: NSObject {
             isKeyframe: isKeyframe,
             displayImmediately: isFirstFrame
         ) else { return }
-
-        lockSynchronizerClockIfNeeded(pts90k: pts90k)
-        highestEnqueuedPTS90k = max(highestEnqueuedPTS90k ?? pts90k, pts90k)
 
         if useMetalPath {
             metalDeinterlacer.decodeAndDeinterlace(sampleBuffer: sample)
@@ -709,6 +1011,12 @@ extension RustSampleBufferEngine: URLSessionDataDelegate {
         if let mime = response.mimeType?.lowercased(), mime.contains("mpegurl") {
             let originalReq = dataTask.originalRequest
             let currentHdr = hdrMode
+            let currentDec = decodeMode
+            let currentIp = ipStackMode
+            let currentPMode = proxyMode
+            let currentPURL = proxyURLString
+            let currentSubs = subtitlesEnabled
+            let currentSubDelay = Int(subtitleDelayMs)
             completionHandler(.cancel)
             if let url = response.url ?? originalReq?.url {
                 start(
@@ -716,7 +1024,13 @@ extension RustSampleBufferEngine: URLSessionDataDelegate {
                     mode: FERRITE_ROUTE_RUST_HLS,
                     userAgent: originalReq?.value(forHTTPHeaderField: "User-Agent"),
                     referer: originalReq?.value(forHTTPHeaderField: "Referer"),
-                    hdrPreference: currentHdr
+                    hdrPreference: currentHdr,
+                    decodePreference: currentDec,
+                    ipStackPreference: currentIp,
+                    proxyMode: currentPMode,
+                    proxyURL: currentPURL,
+                    subtitlesEnabled: currentSubs,
+                    subtitleDelayMs: currentSubDelay
                 )
             }
             return

@@ -3,6 +3,7 @@
 
 use crate::audio::AudioCodec;
 use crate::probe::detect_mpeg_ts_sync;
+use crate::subtitles::{SubtitleFormat, SubtitleTrackInfo};
 use crate::video::VideoCodec;
 
 /// Discovered MPEG-TS PMT elementary audio stream entry for multi-language / multi-format selection.
@@ -30,6 +31,12 @@ pub enum DemuxPacket {
     AudioPes {
         codec: AudioCodec,
         pts_90k: i64,
+        payload: Vec<u8>,
+    },
+    SubtitlePes {
+        format: SubtitleFormat,
+        pts_90k: i64,
+        teletext_page: Option<u16>,
         payload: Vec<u8>,
     },
     UnsupportedCodec {
@@ -117,12 +124,16 @@ pub struct MpegTsDemuxer {
     audio_pid: Option<(u16, AudioCodec)>,
     audio_tracks: Vec<AudioTrackInfo>,
     selected_audio_track_idx: usize,
+    subtitle_pid: Option<(u16, SubtitleFormat, Option<u16>)>,
+    subtitle_tracks: Vec<SubtitleTrackInfo>,
+    selected_subtitle_track_idx: Option<usize>,
     reported_unsupported_video: bool,
 
     pat_sec_buf: Vec<u8>,
     pmt_sec_buf: Vec<u8>,
     video_pes: PesAssembler,
     audio_pes: PesAssembler,
+    subtitle_pes: PesAssembler,
     pts_unwrapper: PtsUnwrapper,
     pub stats: TsDemuxStats,
 }
@@ -141,11 +152,15 @@ impl MpegTsDemuxer {
             audio_pid: None,
             audio_tracks: Vec::new(),
             selected_audio_track_idx: 0,
+            subtitle_pid: None,
+            subtitle_tracks: Vec::new(),
+            selected_subtitle_track_idx: Some(0),
             reported_unsupported_video: false,
             pat_sec_buf: Vec::with_capacity(512),
             pmt_sec_buf: Vec::with_capacity(1024),
             video_pes: PesAssembler::default(),
             audio_pes: PesAssembler::default(),
+            subtitle_pes: PesAssembler::default(),
             pts_unwrapper: PtsUnwrapper::default(),
             stats: TsDemuxStats::default(),
         }
@@ -157,6 +172,36 @@ impl MpegTsDemuxer {
 
     pub fn selected_audio_track(&self) -> usize {
         self.selected_audio_track_idx
+    }
+
+    pub fn subtitle_tracks(&self) -> &[SubtitleTrackInfo] {
+        &self.subtitle_tracks
+    }
+
+    pub fn selected_subtitle_track(&self) -> Option<usize> {
+        self.selected_subtitle_track_idx
+    }
+
+    pub fn select_subtitle_track(&mut self, index: Option<usize>) -> bool {
+        match index {
+            None => {
+                self.selected_subtitle_track_idx = None;
+                self.subtitle_pid = None;
+                self.subtitle_pes.reset();
+                true
+            }
+            Some(idx) => {
+                let Some(tr) = self.subtitle_tracks.get(idx) else {
+                    return false;
+                };
+                self.selected_subtitle_track_idx = Some(idx);
+                if self.subtitle_pid.map(|(p, _, _)| p) != Some(tr.pid) {
+                    self.subtitle_pes.reset();
+                }
+                self.subtitle_pid = Some((tr.pid, tr.format, tr.teletext_page));
+                true
+            }
+        }
     }
 
     /// Switches active MPEG-TS audio demuxing to `index` in `audio_tracks()`.
@@ -185,6 +230,7 @@ impl MpegTsDemuxer {
         if discontinuity {
             self.video_pes.reset();
             self.audio_pes.reset();
+            self.subtitle_pes.reset();
             self.pts_unwrapper.reset();
         }
     }
@@ -274,6 +320,18 @@ impl MpegTsDemuxer {
                 }
             }
         }
+        if let Some((_, fmt, page)) = self.subtitle_pid {
+            if self.subtitle_pes.active && !self.subtitle_pes.buf.is_empty() {
+                let raw = std::mem::take(&mut self.subtitle_pes.buf);
+                self.subtitle_pes.active = false;
+                self.subtitle_pes.expected_total_len = None;
+                if let Some(pkt) =
+                    Self::decode_subtitle_pes(&raw, fmt, page, &mut self.pts_unwrapper)
+                {
+                    out.push(pkt);
+                }
+            }
+        }
         out
     }
 
@@ -332,6 +390,9 @@ impl MpegTsDemuxer {
                 &mut self.audio_pid,
                 &mut self.audio_tracks,
                 &mut self.selected_audio_track_idx,
+                &mut self.subtitle_pid,
+                &mut self.subtitle_tracks,
+                &mut self.selected_subtitle_track_idx,
                 &mut self.reported_unsupported_video,
                 out,
             ) {
@@ -374,6 +435,27 @@ impl MpegTsDemuxer {
                     pusi,
                     payload,
                     |completed| Self::decode_audio_pes(completed, a_codec, &mut self.pts_unwrapper),
+                    out,
+                );
+                return;
+            }
+        }
+
+        if let Some((s_pid, s_fmt, s_page)) = self.subtitle_pid {
+            if pid == s_pid {
+                Self::check_cc(
+                    &mut self.subtitle_pes.last_cc,
+                    cc,
+                    discontinuity_flag,
+                    &mut self.stats.cc_discontinuities,
+                );
+                Self::push_pes_payload(
+                    &mut self.subtitle_pes,
+                    pusi,
+                    payload,
+                    |completed| {
+                        Self::decode_subtitle_pes(completed, s_fmt, s_page, &mut self.pts_unwrapper)
+                    },
                     out,
                 );
             }
@@ -434,6 +516,9 @@ impl MpegTsDemuxer {
         audio_pid: &mut Option<(u16, AudioCodec)>,
         audio_tracks: &mut Vec<AudioTrackInfo>,
         selected_audio_idx: &mut usize,
+        subtitle_pid: &mut Option<(u16, SubtitleFormat, Option<u16>)>,
+        subtitle_tracks: &mut Vec<SubtitleTrackInfo>,
+        selected_subtitle_idx: &mut Option<usize>,
         reported_unsupported: &mut bool,
         out: &mut Vec<DemuxPacket>,
     ) -> bool {
@@ -455,6 +540,7 @@ impl MpegTsDemuxer {
         let mut pos = prog_desc_end;
         let mut chosen_video: Option<SelectedVideoStream> = None;
         let mut discovered_audio: Vec<AudioTrackInfo> = Vec::new();
+        let mut discovered_subtitles: Vec<SubtitleTrackInfo> = Vec::new();
         let mut unsupported_video: Option<(u8, &'static str)> = None;
 
         while pos + 5 <= entries_end {
@@ -630,6 +716,12 @@ impl MpegTsDemuxer {
                         detect_dvb_private_audio_descriptor(descriptors)
                     {
                         push_audio_track(&mut discovered_audio, es_pid, ac, descriptors, atmos);
+                    } else {
+                        detect_dvb_subtitle_descriptors(
+                            es_pid,
+                            descriptors,
+                            &mut discovered_subtitles,
+                        );
                     }
                 }
                 _ => {}
@@ -662,6 +754,24 @@ impl MpegTsDemuxer {
             };
             *audio_pid = Some((active.pid, codec));
             *audio_tracks = discovered_audio;
+        }
+
+        if !discovered_subtitles.is_empty() {
+            if let Some(sel) = *selected_subtitle_idx {
+                let clamped = if sel >= discovered_subtitles.len() {
+                    0
+                } else {
+                    sel
+                };
+                *selected_subtitle_idx = Some(clamped);
+                let active_sub = &discovered_subtitles[clamped];
+                *subtitle_pid = Some((
+                    active_sub.pid,
+                    active_sub.format,
+                    active_sub.teletext_page,
+                ));
+            }
+            *subtitle_tracks = discovered_subtitles;
         }
 
         true
@@ -762,11 +872,141 @@ impl MpegTsDemuxer {
             payload: es.to_vec(),
         })
     }
+
+    fn decode_subtitle_pes(
+        pes: &[u8],
+        format: SubtitleFormat,
+        teletext_page: Option<u16>,
+        unwrapper: &mut PtsUnwrapper,
+    ) -> Option<DemuxPacket> {
+        let (pts_raw, _dts_raw, es) = parse_pes_header(pes)?;
+        if es.is_empty() {
+            return None;
+        }
+        let pts_90k = pts_raw.map(|p| unwrapper.unwrap(p)).unwrap_or(0);
+        Some(DemuxPacket::SubtitlePes {
+            format,
+            pts_90k,
+            teletext_page,
+            payload: es.to_vec(),
+        })
+    }
 }
 
 impl Default for MpegTsDemuxer {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+fn detect_dvb_subtitle_descriptors(
+    es_pid: u16,
+    descriptors: &[u8],
+    out_tracks: &mut Vec<SubtitleTrackInfo>,
+) {
+    let mut i = 0usize;
+    while i + 2 <= descriptors.len() {
+        let tag = descriptors[i];
+        let len = descriptors[i + 1] as usize;
+        if i + 2 + len > descriptors.len() {
+            break;
+        }
+        let body = &descriptors[i + 2..i + 2 + len];
+        match tag {
+            0x56 => {
+                // DVB Teletext descriptor (EN 300 468): 5-byte entries
+                let mut pos = 0usize;
+                while pos + 5 <= body.len() {
+                    let entry = &body[pos..pos + 5];
+                    pos += 5;
+                    let lang = if entry[0..3].iter().all(|b| b.is_ascii_alphabetic()) {
+                        Some(
+                            entry[0..3]
+                                .iter()
+                                .map(|b| (*b as char).to_ascii_lowercase())
+                                .collect::<String>(),
+                        )
+                    } else {
+                        None
+                    };
+                    let ttype = (entry[3] >> 3) & 0x1F;
+                    let mag_raw = entry[3] & 0x07;
+                    let mag = if mag_raw == 0 { 8u16 } else { u16::from(mag_raw) };
+                    let tens = (entry[4] >> 4) & 0x0F;
+                    let units = entry[4] & 0x0F;
+                    let page = if tens <= 9 && units <= 9 {
+                        mag * 100 + u16::from(tens) * 10 + u16::from(units)
+                    } else {
+                        888
+                    };
+                    // `0x02` = Teletext subtitle page, `0x05` = Teletext subtitle for hearing impaired
+                    if ttype == 0x02 || ttype == 0x05 || page == 888 {
+                        let idx = out_tracks.len();
+                        let hi = ttype == 0x05;
+                        let lang_up = lang
+                            .as_deref()
+                            .unwrap_or("und")
+                            .to_ascii_uppercase();
+                        let label = format!(
+                            "{} · Teletext p.{}{}",
+                            lang_up,
+                            page,
+                            if hi { " [SDH]" } else { "" }
+                        );
+                        out_tracks.push(SubtitleTrackInfo {
+                            index: idx,
+                            pid: es_pid,
+                            format: SubtitleFormat::Teletext,
+                            language: lang,
+                            label,
+                            hearing_impaired: hi,
+                            teletext_page: Some(page),
+                        });
+                    }
+                }
+            }
+            0x59 => {
+                // DVB Subtitling descriptor (EN 300 468): 8-byte entries
+                let mut pos = 0usize;
+                while pos + 8 <= body.len() {
+                    let entry = &body[pos..pos + 8];
+                    pos += 8;
+                    let lang = if entry[0..3].iter().all(|b| b.is_ascii_alphabetic()) {
+                        Some(
+                            entry[0..3]
+                                .iter()
+                                .map(|b| (*b as char).to_ascii_lowercase())
+                                .collect::<String>(),
+                        )
+                    } else {
+                        None
+                    };
+                    let stype = entry[3];
+                    let hi = (0x20..=0x25).contains(&stype);
+                    let idx = out_tracks.len();
+                    let lang_up = lang
+                        .as_deref()
+                        .unwrap_or("und")
+                        .to_ascii_uppercase();
+                    let label = format!(
+                        "{} · DVB Subtitles{}",
+                        lang_up,
+                        if hi { " [SDH]" } else { "" }
+                    );
+                    out_tracks.push(SubtitleTrackInfo {
+                        index: idx,
+                        pid: es_pid,
+                        format: SubtitleFormat::DvbSubtitles,
+                        language: lang,
+                        label,
+                        hearing_impaired: hi,
+                        teletext_page: None,
+                    });
+                }
+            }
+            _ => {}
+        }
+        i = i.saturating_add(2 + len);
     }
 }
 

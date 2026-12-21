@@ -4,6 +4,7 @@
 package io.ngjames.ferrite
 
 import android.content.Context
+import android.util.Base64
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
@@ -13,6 +14,12 @@ import org.json.JSONObject
 import java.io.Closeable
 import java.io.File
 import java.net.HttpURLConnection
+import java.net.Inet4Address
+import java.net.Inet6Address
+import java.net.InetAddress
+import java.net.InetSocketAddress
+import java.net.Proxy
+import java.net.URI
 import java.net.URL
 
 data class PlaylistSummary(
@@ -88,12 +95,51 @@ data class EpgImportSummary(
     val matchedChannels: Int
 )
 
+data class SmartRouteSelectionInfo(
+    val selectedIndex: Int,
+    val url: String,
+    val viaProxy: Boolean,
+    val proxyUrl: String?,
+    val ipFamily: String,
+    val latencyMs: Long
+)
+
+data class CastDeviceRecord(
+    val id: String,
+    val name: String,
+    val protocol: String,
+    val protocolName: String,
+    val host: String,
+    val port: Int
+)
+
+data class CastSessionInfo(
+    val active: Boolean,
+    val deviceId: String?,
+    val deviceName: String?,
+    val protocol: String?,
+    val title: String?,
+    val isPlaying: Boolean
+)
+
 data class AppSettingsRecord(
     val mcpEnabled: Boolean,
     val mcpPort: Int,
     val mcpAllowLan: Boolean,
     val enginePreference: String,
     val hdrPreference: String,
+    val decodeMode: String,
+    val backgroundPlayOffscreen: Boolean,
+    val subtitlesEnabled: Boolean,
+    val preferredSubtitleLanguage: String,
+    val subtitleDelayMs: Int,
+    val subtitleScale: Float,
+    val subtitleBgOpacity: Float,
+    val ipStackMode: String,
+    val smartRoutingEnabled: Boolean,
+    val proxyMode: String,
+    val proxyUrl: String,
+    val noProxy: String,
     val defaultVolume: Float,
     val showDiagnosticsHud: Boolean
 )
@@ -128,7 +174,17 @@ class CatalogRepository(context: Context) : Closeable {
         name: String,
         url: String
     ): PlaylistSummary = withContext(Dispatchers.IO) {
-        val raw = String(httpGetBytes(url, 25_000), Charsets.UTF_8)
+        val st = runCatching { getSettings() }.getOrNull()
+        val raw = String(
+            httpGetBytes(
+                url,
+                25_000,
+                st?.ipStackMode ?: "auto",
+                st?.proxyMode ?: "off",
+                st?.proxyUrl ?: ""
+            ),
+            Charsets.UTF_8
+        )
         importPlaylistText(existingId, name, url, raw)
     }
 
@@ -139,15 +195,19 @@ class CatalogRepository(context: Context) : Closeable {
         username: String,
         password: String
     ): PlaylistSummary = coroutineScope {
+        val st = runCatching { getSettings() }.getOrNull()
+        val ipMode = st?.ipStackMode ?: "auto"
+        val pMode = st?.proxyMode ?: "off"
+        val pUrl = st?.proxyUrl ?: ""
         val urlsObj = ensureNoError(NativeBridge.nativeXtreamApiUrlsJson(serverUrl, username, password))
         val authJob = async(Dispatchers.IO) {
-            String(httpGetBytes(urlsObj.getString("authUrl"), 20_000), Charsets.UTF_8)
+            String(httpGetBytes(urlsObj.getString("authUrl"), 20_000, ipMode, pMode, pUrl), Charsets.UTF_8)
         }
         val catsJob = async(Dispatchers.IO) {
-            String(httpGetBytes(urlsObj.getString("categoriesUrl"), 25_000), Charsets.UTF_8)
+            String(httpGetBytes(urlsObj.getString("categoriesUrl"), 25_000, ipMode, pMode, pUrl), Charsets.UTF_8)
         }
         val streamsJob = async(Dispatchers.IO) {
-            String(httpGetBytes(urlsObj.getString("liveStreamsUrl"), 35_000), Charsets.UTF_8)
+            String(httpGetBytes(urlsObj.getString("liveStreamsUrl"), 35_000, ipMode, pMode, pUrl), Charsets.UTF_8)
         }
 
         val json = withContext(Dispatchers.IO) {
@@ -168,7 +228,14 @@ class CatalogRepository(context: Context) : Closeable {
 
     suspend fun syncEpgUrl(epgUrl: String, retainHours: Int = 168): EpgImportSummary =
         withContext(Dispatchers.IO) {
-            val payload = httpGetBytes(epgUrl, 45_000)
+            val st = runCatching { getSettings() }.getOrNull()
+            val payload = httpGetBytes(
+                epgUrl,
+                45_000,
+                st?.ipStackMode ?: "auto",
+                st?.proxyMode ?: "off",
+                st?.proxyUrl ?: ""
+            )
             val retainFromTs = (System.currentTimeMillis() / 1000L) - retainHours.coerceAtLeast(1) * 3600L
             val obj = ensureNoError(NativeBridge.nativeStoreImportEpgBytesJson(handle, payload, retainFromTs))
             EpgImportSummary(
@@ -272,6 +339,80 @@ class CatalogRepository(context: Context) : Closeable {
         NativeBridge.nativeStoreDeletePlaylist(handle, playlistId)
     }
 
+    // MARK: - Smart Route Probing, Failover & AirPlay / DLNA / Google Cast
+
+    fun selectSmartRoute(channelId: Long, preferredIdx: Int, timeoutMs: Int = 850): SmartRouteSelectionInfo? =
+        runCatching {
+            val o = ensureNoError(NativeBridge.nativeSmartRouteSelectJson(handle, channelId, preferredIdx, timeoutMs))
+            SmartRouteSelectionInfo(
+                selectedIndex = o.optInt("selectedIndex", preferredIdx),
+                url = o.getString("url"),
+                viaProxy = o.optBoolean("viaProxy", false),
+                proxyUrl = o.optNullableString("proxyUrl"),
+                ipFamily = o.optString("ipFamily", "Auto"),
+                latencyMs = o.optLong("latencyMs", 0L)
+            )
+        }.getOrNull()
+
+    fun reportSmartRoute(url: String, success: Boolean, latencyMs: Long, usedProxy: Boolean) {
+        NativeBridge.nativeSmartRouteReport(handle, url, success, latencyMs, usedProxy)
+    }
+
+    fun selectFailoverRouteIndex(channelId: Long, failedIdx: Int): Int =
+        runCatching {
+            val o = ensureNoError(NativeBridge.nativeSmartRouteFailoverJson(handle, channelId, failedIdx))
+            o.optInt("selectedIndex", -1)
+        }.getOrDefault(-1)
+
+    fun discoverCastDevices(timeoutMs: Int = 1200): Pair<List<CastDeviceRecord>, CastSessionInfo> {
+        val root = ensureNoError(NativeBridge.nativeCastDiscoverJson(handle, timeoutMs))
+        val devsArr = root.optJSONArray("devices") ?: JSONArray()
+        val list = (0 until devsArr.length()).map { i ->
+            val d = devsArr.getJSONObject(i)
+            CastDeviceRecord(
+                id = d.getString("id"),
+                name = d.getString("name"),
+                protocol = d.optString("protocol", "dlna"),
+                protocolName = d.optString("protocolName", "DLNA"),
+                host = d.optString("host", ""),
+                port = d.optInt("port", 0)
+            )
+        }
+        val s = root.optJSONObject("session") ?: JSONObject()
+        return list to parseCastSession(s)
+    }
+
+    fun addManualCastDevice(name: String, protocol: String, endpoint: String): CastDeviceRecord {
+        val d = ensureNoError(NativeBridge.nativeCastAddManualJson(handle, name, protocol, endpoint))
+        return CastDeviceRecord(
+            id = d.getString("id"),
+            name = d.getString("name"),
+            protocol = d.optString("protocol", protocol),
+            protocolName = d.optString("protocolName", protocol.uppercase()),
+            host = d.optString("host", ""),
+            port = d.optInt("port", 0)
+        )
+    }
+
+    fun startCasting(deviceId: String, streamUrl: String, title: String, logoUrl: String?): CastSessionInfo {
+        val s = ensureNoError(NativeBridge.nativeCastStartJson(handle, deviceId, streamUrl, title, logoUrl))
+        return parseCastSession(s)
+    }
+
+    fun controlCasting(action: String, volume: Float = -1f): CastSessionInfo {
+        val s = ensureNoError(NativeBridge.nativeCastControlJson(handle, action, volume))
+        return parseCastSession(s)
+    }
+
+    private fun parseCastSession(s: JSONObject) = CastSessionInfo(
+        active = s.optBoolean("active", false),
+        deviceId = s.optNullableString("deviceId"),
+        deviceName = s.optNullableString("deviceName"),
+        protocol = s.optNullableString("protocol"),
+        title = s.optNullableString("title"),
+        isPlaying = s.optBoolean("isPlaying", false)
+    )
+
     val isMcpRunning: Boolean
         get() = mcpHandle != 0L
 
@@ -319,6 +460,18 @@ class CatalogRepository(context: Context) : Closeable {
         mcpAllowLan = o.optBoolean("mcpAllowLan", false),
         enginePreference = o.optString("enginePreference", "auto"),
         hdrPreference = o.optString("hdrPreference", "auto"),
+        decodeMode = o.optString("decodeMode", "auto"),
+        backgroundPlayOffscreen = o.optBoolean("backgroundPlayOffscreen", false),
+        subtitlesEnabled = o.optBoolean("subtitlesEnabled", false),
+        preferredSubtitleLanguage = o.optString("preferredSubtitleLanguage", ""),
+        subtitleDelayMs = o.optInt("subtitleDelayMs", 0),
+        subtitleScale = o.optDouble("subtitleScale", 1.0).toFloat(),
+        subtitleBgOpacity = o.optDouble("subtitleBgOpacity", 0.68).toFloat(),
+        ipStackMode = o.optString("ipStackMode", "auto"),
+        smartRoutingEnabled = o.optBoolean("smartRoutingEnabled", true),
+        proxyMode = o.optString("proxyMode", "off"),
+        proxyUrl = o.optString("proxyUrl", ""),
+        noProxy = o.optString("noProxy", "localhost,127.0.0.1,::1,.local,.lan"),
         defaultVolume = o.optDouble("defaultVolume", 1.0).toFloat(),
         showDiagnosticsHud = o.optBoolean("showDiagnosticsHud", true)
     )
@@ -360,13 +513,87 @@ class CatalogRepository(context: Context) : Closeable {
     companion object {
         const val DEFAULT_USER_AGENT = "Ferrite/0.2 (Android)"
 
-        fun httpGetBytes(urlStr: String, timeoutMs: Int): ByteArray {
-            val conn = (URL(urlStr).openConnection() as HttpURLConnection).apply {
+        fun openConnectionWithPolicy(
+            urlStr: String,
+            timeoutMs: Int,
+            ipStackMode: String = "auto",
+            proxyMode: String = "off",
+            proxyUrl: String = "",
+            userAgent: String? = null,
+            referer: String? = null
+        ): HttpURLConnection {
+            var targetUrlStr = urlStr
+            var originalHostHeader: String? = null
+
+            val useProxy = !proxyMode.equals("off", ignoreCase = true) && proxyUrl.isNotBlank()
+            var javaProxy = Proxy.NO_PROXY
+            var proxyBasicAuth: String? = null
+
+            if (useProxy) {
+                runCatching {
+                    val normalized = if (proxyUrl.contains("://")) proxyUrl else "http://$proxyUrl"
+                    val uri = URI(normalized)
+                    val scheme = (uri.scheme ?: "http").lowercase()
+                    val pHost = uri.host
+                    val pPort = if (uri.port > 0) uri.port else if (scheme.startsWith("socks")) 1080 else 8080
+                    if (!pHost.isNullOrBlank()) {
+                        val type = if (scheme.startsWith("socks")) Proxy.Type.SOCKS else Proxy.Type.HTTP
+                        javaProxy = Proxy(type, InetSocketAddress(pHost, pPort))
+                        if (type == Proxy.Type.HTTP && !uri.userInfo.isNullOrBlank()) {
+                            val b64 = Base64.encodeToString(uri.userInfo.toByteArray(Charsets.UTF_8), Base64.NO_WRAP)
+                            proxyBasicAuth = "Basic $b64"
+                        }
+                    }
+                }
+            } else if (urlStr.startsWith("http://") && !ipStackMode.equals("auto", ignoreCase = true)) {
+                // Direct plain-HTTP IPv4/IPv6 family enforcement via explicit DNS record selection
+                runCatching {
+                    val uri = URI(urlStr)
+                    val host = uri.host
+                    if (!host.isNullOrBlank() && !host.startsWith("[")) {
+                        val all = InetAddress.getAllByName(host)
+                        val picked: InetAddress? = when (ipStackMode.lowercase()) {
+                            "ipv4_only" -> all.firstOrNull { it is Inet4Address }
+                                ?: throw IllegalStateException("No IPv4 record for $host under ipv4_only policy")
+                            "ipv6_only" -> all.firstOrNull { it is Inet6Address }
+                                ?: throw IllegalStateException("No IPv6 record for $host under ipv6_only policy")
+                            "prefer_ipv6" -> all.firstOrNull { it is Inet6Address } ?: all.firstOrNull()
+                            "prefer_ipv4" -> all.firstOrNull { it is Inet4Address } ?: all.firstOrNull()
+                            else -> null
+                        }
+                        if (picked != null) {
+                            val ipLit = if (picked is Inet6Address) "[${picked.hostAddress.substringBefore('%')}]" else picked.hostAddress
+                            val portSuffix = if (uri.port > 0) ":${uri.port}" else ""
+                            originalHostHeader = "$host$portSuffix"
+                            val pathPart = (uri.rawPath?.ifEmpty { "/" } ?: "/") + (uri.rawQuery?.let { "?$it" } ?: "")
+                            targetUrlStr = "http://$ipLit$portSuffix$pathPart"
+                        }
+                    }
+                }.onFailure { err ->
+                    if (err is IllegalStateException) throw err
+                }
+            }
+
+            return (URL(targetUrlStr).openConnection(javaProxy) as HttpURLConnection).apply {
                 connectTimeout = timeoutMs
                 readTimeout = timeoutMs
                 instanceFollowRedirects = true
-                setRequestProperty("User-Agent", DEFAULT_USER_AGENT)
+                useCaches = false
+                setRequestProperty("User-Agent", userAgent?.takeIf { it.isNotBlank() } ?: DEFAULT_USER_AGENT)
+                if (!referer.isNullOrBlank()) setRequestProperty("Referer", referer)
+                if (originalHostHeader != null) setRequestProperty("Host", originalHostHeader)
+                if (proxyBasicAuth != null) setRequestProperty("Proxy-Authorization", proxyBasicAuth)
             }
+        }
+
+        fun httpGetBytes(
+            urlStr: String,
+            timeoutMs: Int,
+            ipStackMode: String = "auto",
+            proxyMode: String = "off",
+            proxyUrl: String = ""
+        ): ByteArray {
+            val conn = openConnectionWithPolicy(urlStr, timeoutMs, ipStackMode, proxyMode, proxyUrl)
             try {
                 val code = conn.responseCode
                 if (code !in 200..299) {

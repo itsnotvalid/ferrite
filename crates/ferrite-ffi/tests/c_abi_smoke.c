@@ -95,14 +95,39 @@ int main(void) {
     assert(cu_url != NULL && strstr(cu_url, "/timeshift/bob/s3cr3t/60/") != NULL);
     ferrite_string_free(cu_url);
 
-    // 1b. Settings CRUD (including hdrPreference + preferredAudioLanguage) + Channel CRUD + Live MCP Server
+    // 1b. Settings CRUD (HDR, decodeMode, backgroundPlayOffscreen, subtitles, IPv4/IPv6, Smart Routing, Proxy) + Cast + Smart Route + Live MCP Server
     char *upd_settings = ferrite_store_update_settings_json(
-        store, "{\"mcpEnabled\":true,\"mcpPort\":9876,\"defaultVolume\":0.8,\"hdrPreference\":\"dolby_vision\",\"preferredAudioLanguage\":\"yue\"}"
+        store,
+        "{\"mcpEnabled\":true,\"mcpPort\":9876,\"defaultVolume\":0.8,"
+        "\"hdrPreference\":\"dolby_vision\",\"preferredAudioLanguage\":\"yue\","
+        "\"decodeMode\":\"hardware\",\"backgroundPlayOffscreen\":true,"
+        "\"subtitlesEnabled\":true,\"preferredSubtitleLanguage\":\"eng\",\"subtitleDelayMs\":-150,"
+        "\"ipStackMode\":\"prefer_ipv6\",\"smartRoutingEnabled\":true,"
+        "\"proxyMode\":\"smart\",\"proxyUrl\":\"socks5h://127.0.0.1:1080\"}"
     );
     assert(upd_settings != NULL && strstr(upd_settings, "\"mcpEnabled\":true") != NULL);
     assert(strstr(upd_settings, "\"hdrPreference\":\"dolby_vision\"") != NULL);
-    assert(strstr(upd_settings, "\"preferredAudioLanguage\":\"yue\"") != NULL);
+    assert(strstr(upd_settings, "\"decodeMode\":\"hardware\"") != NULL);
+    assert(strstr(upd_settings, "\"backgroundPlayOffscreen\":true") != NULL);
+    assert(strstr(upd_settings, "\"ipStackMode\":\"prefer_ipv6\"") != NULL);
+    assert(strstr(upd_settings, "\"proxyMode\":\"smart\"") != NULL);
     ferrite_string_free(upd_settings);
+
+    // Smart Route selection & failover across dual Xtream TS/HLS routes on channel 1
+    char *sr_sel = ferrite_smart_route_select_json(store, 1, 0, 0);
+    assert(sr_sel != NULL && strstr(sr_sel, "\"selectedIndex\":0") != NULL);
+    ferrite_string_free(sr_sel);
+    char *sr_fail = ferrite_smart_route_failover_json(store, 1, 0);
+    assert(sr_fail != NULL && strstr(sr_fail, "\"selectedIndex\":1") != NULL);
+    ferrite_string_free(sr_fail);
+
+    // Manual DLNA / AirPlay / Google Cast device registration & cached discovery
+    char *cast_dev = ferrite_cast_add_manual_json(store, "Living Room Chromecast", "google_cast", "192.168.1.88:8009");
+    assert(cast_dev != NULL && strstr(cast_dev, "\"protocol\":\"google_cast\"") != NULL);
+    ferrite_string_free(cast_dev);
+    char *cast_list = ferrite_cast_discover_json(store, 0);
+    assert(cast_list != NULL && strstr(cast_list, "Living Room Chromecast") != NULL);
+    ferrite_string_free(cast_list);
 
     char *added_ch = ferrite_store_add_channel_json(
         store, 1, "RTHK 32 Live", "HK Public", "https://rthk.test/32.m3u8", NULL, "rthk.32"
@@ -133,7 +158,7 @@ int main(void) {
 
     ferrite_store_free(store);
 
-    // 2. Phase 3: Probe Routing (MPEG-TS, HLS, HTTP-FLV, UDP/RTP) + HLS HDR Variant Selection
+    // 2. Phase 3: Probe Routing (MPEG-TS, HLS, HTTP-FLV, UDP/RTP) + HLS HDR Variant & Subtitle Rendition Selection
     assert(ferrite_probe_stream("http://x.test/live.ts", NULL, NULL, 0) == FERRITE_ROUTE_RUST_MPEG_TS);
     assert(ferrite_probe_stream("https://x.test/live.m3u8", NULL, NULL, 0) == FERRITE_ROUTE_RUST_HLS);
     assert(ferrite_probe_stream("https://x.test/live.flv", NULL, NULL, 0) == FERRITE_ROUTE_RUST_FLV);
@@ -143,16 +168,21 @@ int main(void) {
     assert(hls != NULL);
     const char *master_hls =
         "#EXTM3U\n"
-        "#EXT-X-STREAM-INF:BANDWIDTH=8000000,RESOLUTION=3840x2160,VIDEO-RANGE=HLG,CODECS=\"hvc1.2.4.L150.B0,ec-3\"\n"
+        "#EXT-X-MEDIA:TYPE=SUBTITLES,GROUP-ID=\"subs\",NAME=\"English\",LANGUAGE=\"en\",DEFAULT=YES,URI=\"subs_en.m3u8\"\n"
+        "#EXT-X-STREAM-INF:BANDWIDTH=8000000,RESOLUTION=3840x2160,VIDEO-RANGE=HLG,CODECS=\"hvc1.2.4.L150.B0,ec-3\",SUBTITLES=\"subs\"\n"
         "hlg.m3u8\n"
-        "#EXT-X-STREAM-INF:BANDWIDTH=12000000,RESOLUTION=3840x2160,VIDEO-RANGE=PQ,CODECS=\"hvc1.2.4.L153.B0,ec-3\",SUPPLEMENTAL-CODECS=\"dvh1.08.07/db4h\"\n"
+        "#EXT-X-STREAM-INF:BANDWIDTH=12000000,RESOLUTION=3840x2160,VIDEO-RANGE=PQ,CODECS=\"hvc1.2.4.L153.B0,ec-3\",SUPPLEMENTAL-CODECS=\"dvh1.08.07/db4h\",SUBTITLES=\"subs\"\n"
         "dovi.m3u8\n";
     char *hlg_sel = ferrite_hls_session_ingest_with_hdr_json(hls, "https://x.test/master.m3u8", master_hls, 0, "hlg");
     assert(hlg_sel != NULL && strstr(hlg_sel, "hlg.m3u8") != NULL && strstr(hlg_sel, "\"videoRange\":\"HLG\"") != NULL);
     ferrite_string_free(hlg_sel);
+
+    char *hls_subs = ferrite_hls_parse_subtitles_json("https://x.test/master.m3u8", master_hls);
+    assert(hls_subs != NULL && strstr(hls_subs, "https://x.test/subs_en.m3u8") != NULL);
+    ferrite_string_free(hls_subs);
     ferrite_hls_session_free(hls);
 
-    // 3. Phase 3: HTTP-FLV Push Session -> Zero-Copy Audio Format + Sample Callbacks + Audio Track Query
+    // 3. Phase 3: HTTP-FLV Push Session -> Zero-Copy Audio Format + Sample Callbacks + Subtitles
     FerriteMediaCallbacks cbs;
     memset(&cbs, 0, sizeof(cbs));
     cbs.on_audio_format = on_afmt;
@@ -179,10 +209,18 @@ int main(void) {
     assert(tracks_json != NULL && strstr(tracks_json, "\"selectedIndex\":0") != NULL);
     ferrite_string_free(tracks_json);
 
+    int32_t ext_sub_idx = ferrite_media_session_register_external_subtitle(ms, "English WebVTT", "en", "vtt");
+    assert(ext_sub_idx == 0);
+    const char *vtt = "WEBVTT\nX-TIMESTAMP-MAP=MPEGTS:90000,LOCAL:00:00:00.000\n\n00:00:01.000 --> 00:00:03.500\nWelcome to Ferrite Live\n";
+    assert(ferrite_media_session_push_subtitle_text(ms, vtt, 0) == 1);
+    char *cues_json = ferrite_media_session_poll_subtitles_json(ms);
+    assert(cues_json != NULL && strstr(cues_json, "Welcome to Ferrite Live") != NULL);
+    ferrite_string_free(cues_json);
+
     FerriteDemuxStats st = ferrite_media_session_stats(ms);
     assert(st.audio_frames == 1 && st.ts_packets == 2);
     ferrite_media_session_free(ms);
 
-    printf("All Phase 1, Phase 2, Phase 3, HDR, and Extended Audio C-ABI verifications passed!\n");
+    printf("All Ferrite C-ABI verifications (Catalog, MCP, HDR, Audio, Subtitles, Smart Routing, Cast) passed!\n");
     return 0;
 }

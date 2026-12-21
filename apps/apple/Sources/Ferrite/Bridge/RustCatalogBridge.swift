@@ -197,7 +197,7 @@ public final class RustCatalogBridge: @unchecked Sendable {
         var req = URLRequest(url: url)
         req.timeoutInterval = 45
         req.setValue(FerritePlatform.defaultUserAgent, forHTTPHeaderField: "User-Agent")
-        let (data, response) = try await URLSession.shared.data(for: req)
+        let (data, response) = try await makeConfiguredSession().data(for: req)
         if let http = response as? HTTPURLResponse, !(200..<300).contains(http.statusCode) {
             throw CatalogBridgeError.networkError("EPG server returned HTTP \(http.statusCode)")
         }
@@ -353,13 +353,160 @@ public final class RustCatalogBridge: @unchecked Sendable {
         }
     }
 
+    // MARK: - Smart Routing, Network Proxy Dictionary & Casting (DLNA / AirPlay / Google Cast)
+
+    public func selectSmartRoute(
+        channelId: Int64,
+        preferredIndex: Int,
+        timeoutMs: UInt32 = 900
+    ) throws -> SmartRouteSelectionResponse {
+        try withHandle { h in
+            try decodeFFIJSON(
+                ferrite_smart_route_select_json(h, channelId, Int32(preferredIndex), timeoutMs)
+            )
+        }
+    }
+
+    public func reportSmartRouteResult(
+        url: String,
+        success: Bool,
+        latencyMs: UInt64,
+        usedProxy: Bool
+    ) {
+        _ = try? withHandle { h in
+            url.withCString { uCStr in
+                ferrite_smart_route_report(h, uCStr, success, latencyMs, usedProxy)
+            }
+        }
+    }
+
+    public func selectFailoverRoute(
+        channelId: Int64,
+        failedIndex: Int
+    ) -> SmartRouteFailoverResponse? {
+        try? withHandle { h in
+            try decodeFFIJSON(ferrite_smart_route_failover_json(h, channelId, Int32(failedIndex)))
+        }
+    }
+
+    public func discoverCastDevices(timeoutMs: UInt32 = 1200) throws -> CastDiscoverResponse {
+        try withHandle { h in
+            try decodeFFIJSON(ferrite_cast_discover_json(h, timeoutMs))
+        }
+    }
+
+    public func addManualCastDevice(
+        name: String,
+        protocolCode: String,
+        endpoint: String
+    ) throws -> CastDeviceItem {
+        try withHandle { h in
+            let ptr = name.withCString { nCStr in
+                protocolCode.withCString { pCStr in
+                    endpoint.withCString { eCStr in
+                        ferrite_cast_add_manual_json(h, nCStr, pCStr, eCStr)
+                    }
+                }
+            }
+            return try decodeFFIJSON(ptr)
+        }
+    }
+
+    public func startCasting(
+        deviceId: String,
+        streamURL: String,
+        title: String,
+        logoURL: String?
+    ) throws -> CastSessionRecord {
+        try withHandle { h in
+            let ptr = deviceId.withCString { dCStr in
+                streamURL.withCString { uCStr in
+                    title.withCString { tCStr in
+                        if let logoURL, !logoURL.isEmpty {
+                            return logoURL.withCString { lCStr in
+                                ferrite_cast_start_json(h, dCStr, uCStr, tCStr, lCStr)
+                            }
+                        } else {
+                            return ferrite_cast_start_json(h, dCStr, uCStr, tCStr, nil)
+                        }
+                    }
+                }
+            }
+            return try decodeFFIJSON(ptr)
+        }
+    }
+
+    public func controlCasting(action: String, volume: Float? = nil) throws -> CastSessionRecord {
+        try withHandle { h in
+            let ptr = action.withCString { aCStr in
+                ferrite_cast_control_json(h, aCStr, volume ?? -1.0)
+            }
+            return try decodeFFIJSON(ptr)
+        }
+    }
+
+    /// Builds a cross-platform Apple `connectionProxyDictionary` (`macOS`, `iOS`, `tvOS`)
+    /// from an `http://`, `https://`, `socks5://`, or `socks5h://` proxy URL.
+    public static func makeConnectionProxyDictionary(
+        proxyMode: ProxyModePreference,
+        proxyURLString: String
+    ) -> [AnyHashable: Any]? {
+        guard proxyMode != .off else { return nil }
+        let trimmed = proxyURLString.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        let normalized = trimmed.contains("://") ? trimmed : "http://\(trimmed)"
+        guard let comps = URLComponents(string: normalized),
+              let host = comps.host,
+              !host.isEmpty
+        else { return nil }
+
+        let scheme = (comps.scheme ?? "http").lowercased()
+        let isSocks = scheme.hasPrefix("socks")
+        let port = comps.port ?? (isSocks ? 1080 : (scheme == "https" ? 443 : 8080))
+
+        var dict: [AnyHashable: Any] = [:]
+        if isSocks {
+            dict["SOCKSEnable"] = 1
+            dict["SOCKSProxy"] = host
+            dict["SOCKSPort"] = port
+            if let user = comps.user, !user.isEmpty {
+                dict["SOCKSUser"] = user
+            }
+            if let pass = comps.password {
+                dict["SOCKSPassword"] = pass
+            }
+        } else {
+            dict["HTTPEnable"] = 1
+            dict["HTTPProxy"] = host
+            dict["HTTPPort"] = port
+            dict["HTTPSEnable"] = 1
+            dict["HTTPSProxy"] = host
+            dict["HTTPSPort"] = port
+        }
+        return dict
+    }
+
     // MARK: - Private Helpers
+
+    private func makeConfiguredSession() -> URLSession {
+        guard let st = try? getSettings(),
+              let proxyDict = Self.makeConnectionProxyDictionary(
+                  proxyMode: ProxyModePreference.fromCode(st.proxyMode ?? "off"),
+                  proxyURLString: st.proxyUrl ?? ""
+              )
+        else {
+            return URLSession.shared
+        }
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.connectionProxyDictionary = proxyDict
+        return URLSession(configuration: cfg)
+    }
 
     private func fetchUTF8Text(from url: URL, timeout: TimeInterval) async throws -> String {
         var req = URLRequest(url: url)
         req.timeoutInterval = timeout
         req.setValue(FerritePlatform.defaultUserAgent, forHTTPHeaderField: "User-Agent")
-        let (data, response) = try await URLSession.shared.data(for: req)
+        let (data, response) = try await makeConfiguredSession().data(for: req)
         if let http = response as? HTTPURLResponse, !(200..<300).contains(http.statusCode) {
             throw CatalogBridgeError.networkError("Server returned HTTP \(http.statusCode)")
         }

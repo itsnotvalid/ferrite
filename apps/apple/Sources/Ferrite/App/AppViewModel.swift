@@ -60,7 +60,19 @@ public final class AppViewModel {
     public var isSyncingEPG: Bool = false
     public var epgStatusText: String?
 
+    // Network Stack (IPv4/IPv6), Smart Routing, Proxy & Casting (AirPlay / DLNA / Google Cast)
+    public var ipStackPreference: IpStackPreference = .auto
+    public var smartRoutingEnabled: Bool = true
+    public var proxyMode: ProxyModePreference = .off
+    public var proxyURL: String = ""
+    public var noProxy: String = "localhost,127.0.0.1,::1,.local,.lan"
+
     public var isShowingImportSheet: Bool = false
+    public var isShowingCastSheet: Bool = false
+    public var isShowingNetworkSheet: Bool = false
+    public var isDiscoveringCast: Bool = false
+    public var castDevices: [CastDeviceItem] = []
+    public var castSession = CastSessionRecord()
     public var bannerError: String?
 
     private var clockTimerTask: Task<Void, Never>?
@@ -73,6 +85,7 @@ public final class AppViewModel {
             self.bannerError = error.localizedDescription
         }
 
+        primaryPlayer.catalogRef = self.catalog
         primaryPlayer.onCatchupFinished = { [weak self] channel, finishedCtx in
             self?.advanceAfterCatchup(channel: channel, finished: finishedCtx)
         }
@@ -110,13 +123,31 @@ public final class AppViewModel {
             focusedSlotIndex = 0
             isMultiViewEnabled = false
         } else {
-            let slot2 = HybridPlayerCoordinator()
-            let slot3 = HybridPlayerCoordinator()
-            let slot4 = HybridPlayerCoordinator()
+            let slot2 = makeConfiguredSecondarySlot()
+            let slot3 = makeConfiguredSecondarySlot()
+            let slot4 = makeConfiguredSecondarySlot()
             multiViewSlots = [primaryPlayer, slot2, slot3, slot4]
             isMultiViewEnabled = true
             focusMultiViewSlot(primaryPlayer.currentChannel == nil ? 0 : 1)
         }
+    }
+
+    private func makeConfiguredSecondarySlot() -> HybridPlayerCoordinator {
+        let s = HybridPlayerCoordinator()
+        s.catalogRef = catalog
+        s.enginePreference = primaryPlayer.enginePreference
+        s.hdrPreference = primaryPlayer.hdrPreference
+        s.decodePreference = primaryPlayer.decodePreference
+        s.ipStackPreference = ipStackPreference
+        s.smartRoutingEnabled = smartRoutingEnabled
+        s.proxyMode = proxyMode
+        s.proxyURL = proxyURL
+        s.backgroundPlayOffscreen = primaryPlayer.backgroundPlayOffscreen
+        s.subtitlesEnabled = primaryPlayer.subtitlesEnabled
+        s.subtitleDelayMs = primaryPlayer.subtitleDelayMs
+        s.subtitleScale = primaryPlayer.subtitleScale
+        s.subtitleBgOpacity = primaryPlayer.subtitleBgOpacity
+        return s
     }
 
     public func focusMultiViewSlot(_ index: Int) {
@@ -471,6 +502,50 @@ public final class AppViewModel {
         primaryPlayer.volume = settings.defaultVolume
         primaryPlayer.showDiagnosticsHUD = settings.showDiagnosticsHud
         snapshots.isEnabled = settings.liveSnapshotsEnabled
+
+        if let rawDec = settings.decodeMode {
+            primaryPlayer.decodePreference = DecodeModePreference.fromCode(rawDec)
+        }
+        if let bgPlay = settings.backgroundPlayOffscreen {
+            primaryPlayer.backgroundPlayOffscreen = bgPlay
+        }
+        if let subsOn = settings.subtitlesEnabled {
+            primaryPlayer.subtitlesEnabled = subsOn
+            primaryPlayer.selectedSubtitleTrackIndex = subsOn ? 0 : -1
+        }
+        if let subLang = settings.preferredSubtitleLanguage {
+            primaryPlayer.preferredSubtitleLanguage = subLang
+        }
+        if let subDelay = settings.subtitleDelayMs {
+            primaryPlayer.subtitleDelayMs = subDelay
+            primaryPlayer.rustEngine.setSubtitleDelayMs(subDelay)
+        }
+        if let subScale = settings.subtitleScale {
+            primaryPlayer.subtitleScale = subScale
+        }
+        if let subBg = settings.subtitleBgOpacity {
+            primaryPlayer.subtitleBgOpacity = subBg
+        }
+        if let rawIp = settings.ipStackMode {
+            ipStackPreference = IpStackPreference.fromCode(rawIp)
+            primaryPlayer.ipStackPreference = ipStackPreference
+        }
+        if let sr = settings.smartRoutingEnabled {
+            smartRoutingEnabled = sr
+            primaryPlayer.smartRoutingEnabled = sr
+        }
+        if let rawPMode = settings.proxyMode {
+            proxyMode = ProxyModePreference.fromCode(rawPMode)
+            primaryPlayer.proxyMode = proxyMode
+        }
+        if let pUrl = settings.proxyUrl {
+            proxyURL = pUrl
+            primaryPlayer.proxyURL = pUrl
+        }
+        if let np = settings.noProxy, !np.isEmpty {
+            noProxy = np
+        }
+
         let mappedPref = mapEnginePreference(settings.enginePreference)
         if primaryPlayer.enginePreference != mappedPref {
             primaryPlayer.setEnginePreference(mappedPref)
@@ -479,6 +554,136 @@ public final class AppViewModel {
             let mappedHdr = HdrModePreference.fromCode(rawHdr)
             if primaryPlayer.hdrPreference != mappedHdr {
                 primaryPlayer.setHdrPreference(mappedHdr)
+            }
+        }
+    }
+
+    public func handleSceneActivityChange(isActive: Bool) {
+        let isOffscreen = !isActive
+        if isMultiViewEnabled {
+            for slot in multiViewSlots {
+                slot.handleOffscreenTransition(isOffscreen: isOffscreen)
+            }
+        } else {
+            primaryPlayer.handleOffscreenTransition(isOffscreen: isOffscreen)
+        }
+    }
+
+    public func saveNetworkAndProxySettings(
+        ipStack: IpStackPreference,
+        smartRouting: Bool,
+        proxyRouting: ProxyModePreference,
+        proxyURLString: String,
+        noProxyString: String
+    ) {
+        ipStackPreference = ipStack
+        smartRoutingEnabled = smartRouting
+        proxyMode = proxyRouting
+        proxyURL = proxyURLString.trimmingCharacters(in: .whitespacesAndNewlines)
+        noProxy = noProxyString.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        let allSlots = isMultiViewEnabled ? multiViewSlots : [primaryPlayer]
+        for slot in allSlots {
+            slot.ipStackPreference = ipStackPreference
+            slot.smartRoutingEnabled = smartRoutingEnabled
+            slot.proxyMode = proxyMode
+            slot.proxyURL = proxyURL
+        }
+
+        let payload: [String: Any] = [
+            "ipStackMode": ipStackPreference.code,
+            "smartRoutingEnabled": smartRoutingEnabled,
+            "proxyMode": proxyMode.code,
+            "proxyUrl": proxyURL,
+            "noProxy": noProxy
+        ]
+        if let data = try? JSONSerialization.data(withJSONObject: payload),
+           let jsonStr = String(data: data, encoding: .utf8)
+        {
+            _ = try? catalog?.updateSettings(patchJSON: jsonStr)
+        }
+
+        if let ch = player.currentChannel {
+            selectChannel(ch)
+        }
+    }
+
+    // MARK: - AirPlay / DLNA / Google Cast Discovery & Control
+
+    public var currentActiveStreamURL: String? {
+        let p = player
+        if let cu = p.activeCatchup {
+            return cu.catchupUrl
+        } else if p.availableRoutes.indices.contains(p.activeRouteIndex) {
+            return p.availableRoutes[p.activeRouteIndex].url
+        } else {
+            return p.currentChannel?.activeUrl
+        }
+    }
+
+    public func refreshCastDevices(discoverOnLan: Bool = true) {
+        guard let catalog else { return }
+        if discoverOnLan {
+            isDiscoveringCast = true
+        }
+        let timeout: UInt32 = discoverOnLan ? 1300 : 0
+        Task.detached(priority: .userInitiated) { [weak self] in
+            let resp = try? catalog.discoverCastDevices(timeoutMs: timeout)
+            await MainActor.run {
+                guard let self else { return }
+                self.isDiscoveringCast = false
+                if let resp {
+                    self.castDevices = resp.devices
+                    self.castSession = resp.session
+                }
+            }
+        }
+    }
+
+    public func addManualCastTarget(name: String, protocolCode: String, endpoint: String) {
+        guard let catalog else { return }
+        do {
+            _ = try catalog.addManualCastDevice(name: name, protocolCode: protocolCode, endpoint: endpoint)
+            refreshCastDevices(discoverOnLan: false)
+        } catch {
+            bannerError = error.localizedDescription
+        }
+    }
+
+    public func castCurrentStream(to device: CastDeviceItem) {
+        guard let catalog else { return }
+        guard let streamURL = currentActiveStreamURL, !streamURL.isEmpty else {
+            bannerError = "Play or select a channel first before casting to \(device.name)."
+            return
+        }
+        let title = player.activeCatchup?.title ?? player.currentChannel?.name ?? "Ferrite Live TV"
+        let logo = player.currentChannel?.logoUrl
+        Task.detached(priority: .userInitiated) { [weak self] in
+            do {
+                let st = try catalog.startCasting(
+                    deviceId: device.id,
+                    streamURL: streamURL,
+                    title: title,
+                    logoURL: logo
+                )
+                await MainActor.run {
+                    self?.castSession = st
+                }
+            } catch {
+                await MainActor.run {
+                    self?.bannerError = error.localizedDescription
+                }
+            }
+        }
+    }
+
+    public func controlCastSession(action: String, volume: Float? = nil) {
+        guard let catalog else { return }
+        Task.detached(priority: .userInitiated) { [weak self] in
+            if let st = try? catalog.controlCasting(action: action, volume: volume) {
+                await MainActor.run {
+                    self?.castSession = st
+                }
             }
         }
     }
@@ -580,14 +785,7 @@ public final class AppViewModel {
         guard let mcpServer else { return }
         let p = player
         let ch = p.currentChannel
-        let currentURL: String?
-        if let cu = p.activeCatchup {
-            currentURL = cu.catchupUrl
-        } else if p.availableRoutes.indices.contains(p.activeRouteIndex) {
-            currentURL = p.availableRoutes[p.activeRouteIndex].url
-        } else {
-            currentURL = ch?.activeUrl
-        }
+        let currentURL = currentActiveStreamURL
         let resSummary = p.diagnostics.resolutionSummary
         let hdrBadge = p.diagnostics.hdrBadge
         let audioSummary = p.diagnostics.audioSummary
@@ -674,6 +872,21 @@ public final class AppViewModel {
             }
             if let hdr = cmd.hdrPreference {
                 player.setHdrPreference(HdrModePreference.fromCode(hdr), persistIn: catalog)
+            }
+            if let dec = cmd.decodeMode {
+                player.setDecodePreference(DecodeModePreference.fromCode(dec), persistIn: catalog)
+            }
+            if let bg = cmd.backgroundPlayOffscreen {
+                player.setBackgroundPlayOffscreen(bg, persistIn: catalog)
+            }
+            if let subIdx = cmd.subtitleTrackIndex {
+                player.selectSubtitleTrack(subIdx, persistIn: catalog)
+            } else if let subsOn = cmd.subtitlesEnabled {
+                player.setSubtitlesEnabled(subsOn, persistIn: catalog)
+            }
+            if let sDelay = cmd.subtitleDelayMs {
+                player.subtitleDelayMs = sDelay
+                player.rustEngine.setSubtitleDelayMs(sDelay)
             }
             if let aIdx = cmd.audioTrackIndex {
                 player.selectAudioTrack(aIdx)

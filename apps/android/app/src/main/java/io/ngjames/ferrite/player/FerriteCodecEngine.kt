@@ -8,7 +8,6 @@ import android.media.AudioAttributes
 import android.media.AudioFormat
 import android.media.AudioTrack
 import android.media.MediaCodec
-import android.media.MediaCodecInfo
 import android.media.MediaCodecList
 import android.media.MediaFormat
 import android.media.PlaybackParams
@@ -18,9 +17,9 @@ import android.os.Process
 import android.view.Surface
 import io.ngjames.ferrite.CatalogRepository
 import io.ngjames.ferrite.NativeBridge
+import org.json.JSONArray
 import org.json.JSONObject
-import java.net.HttpURLConnection
-import java.net.URL
+import java.net.URI
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.util.concurrent.atomic.AtomicBoolean
@@ -35,6 +34,9 @@ data class PlaybackTelemetry(
     val bitDepth: Int = 8,
     val isInterlaced: Boolean = false,
     val hdrBadge: String = "",
+    val decodeBadge: String = "HW",
+    val networkBadge: String = "",
+    val activeSubtitle: String = "",
     val audioSummary: String = "—",
     val playbackRate: Float = 1.0f,
     val bufferedMs: Double = 0.0,
@@ -45,11 +47,13 @@ data class PlaybackTelemetry(
 )
 
 /**
- * Hardware-only custom Android playback engine powered by `ferrite-media` over zero-GC DirectByteBuffer JNI:
- * - Supports raw HTTP-TS, HLS-TS, HTTP-FLV (`AVC`, `HEVC`, `AV1`, `Dolby Vision`), and `udp://` / `rtp://` multicast
+ * Custom Android playback engine powered by `ferrite-media` over zero-GC DirectByteBuffer JNI:
+ * - Supports raw HTTP-TS, HLS-TS, HTTP-FLV (`AVC`, `HEVC`, `AV1`, `Dolby Vision`), and IPv4/IPv6 `udp://` / `rtp://` multicast
  * - Configures `BT.2020`, `SMPTE ST 2084 PQ`, `ITU-R BT.2100 HLG`, and 25-byte `CTA-861.3` `KEY_HDR_STATIC_INFO`
- * - Enforces hardware-accelerated `MediaCodec` (`isHardwareAccelerated`) rendering directly onto `Surface`
- * - Supports 15 broadcast, object, surround & lossless audio formats + live PMT multi-track switching
+ * - Supports explicit Hardware / Software `MediaCodec` decoder switching (`auto`, `hardware`, `software`)
+ * - Supports off-screen audio-only background continuation (`updateSurface(null)` suspends video decode/render cleanly)
+ * - Supports live CEA-608, DVB Teletext, WebVTT, SRT, and HLS `#EXT-X-MEDIA:TYPE=SUBTITLES` cues synchronized to PTS
+ * - Supports IPv4/IPv6 network policy and HTTP/HTTPS/SOCKS5 proxy routing
  */
 class FerriteCodecEngine(private val appContext: Context) {
 
@@ -60,13 +64,59 @@ class FerriteCodecEngine(private val appContext: Context) {
         fun onStreamError(message: String)
     }
 
+    private data class SelectedDecoder(val name: String, val isSoftware: Boolean)
+
+    private data class SubtitleCueRecord(
+        val startMs: Long,
+        val endMs: Long,
+        val text: String
+    )
+
+    private data class HlsSubRendition(
+        val trackIdx: Int,
+        val uri: String,
+        val language: String?,
+        val name: String
+    )
+
+    private class PendingVideoConfig(
+        val mime: String,
+        val isDolbyVisionMime: Boolean,
+        val baseLabel: String,
+        val width: Int,
+        val height: Int,
+        val csd0: ByteArray,
+        val csd1: ByteArray?,
+        val hdrFormat: Int,
+        val colorPrimaries: Int,
+        val transferChar: Int,
+        val fullRange: Boolean,
+        val cta25: ByteArray?
+    )
+
     var listener: Listener? = null
 
     private val running = AtomicBoolean(false)
     private val paused = AtomicBoolean(false)
     @Volatile private var volume: Float = 1.0f
     @Volatile private var activeHdrPreference: String = "auto"
+    @Volatile private var activeDecodeMode: String = "auto"
+    @Volatile private var activeDecoderIsSoftware: Boolean = false
+    @Volatile private var activeIpStackMode: String = "auto"
+    @Volatile private var activeProxyMode: String = "off"
+    @Volatile private var activeProxyUrl: String = ""
+    @Volatile private var subtitlesEnabled: Boolean = true
+    @Volatile private var subtitleDelayMs: Int = 0
+    @Volatile private var activeSubtitleTrackIdx: Int = 0
     @Volatile private var directLpcmMode: Boolean = false
+
+    @Volatile private var currentSurface: Surface? = null
+    @Volatile private var offscreenVideoSuspended: Boolean = false
+    @Volatile private var surfaceDirtyForRebind = AtomicBoolean(false)
+
+    private val subtitleCues = ArrayList<SubtitleCueRecord>()
+    @Volatile private var hlsSubtitleRenditions: List<HlsSubRendition> = emptyList()
+    private val fetchedVttUrls = HashSet<String>()
 
     private var networkThread: Thread? = null
     private var decoderThread: Thread? = null
@@ -80,25 +130,46 @@ class FerriteCodecEngine(private val appContext: Context) {
     fun start(
         url: String,
         routeMode: Int,
-        surface: Surface,
+        surface: Surface?,
         userAgent: String? = null,
         referer: String? = null,
         hdrPreference: String = "auto",
+        decodeMode: String = "auto",
+        ipStackMode: String = "auto",
+        proxyMode: String = "off",
+        proxyUrl: String = "",
+        subtitlesEnabled: Boolean = true,
+        subtitleDelayMs: Int = 0,
         targetBufferMs: Double = 550.0
     ) {
         stop()
         activeHdrPreference = hdrPreference
+        activeDecodeMode = decodeMode.lowercase()
+        activeDecoderIsSoftware = activeDecodeMode == "software"
+        activeIpStackMode = ipStackMode.lowercase()
+        activeProxyMode = proxyMode.lowercase()
+        activeProxyUrl = proxyUrl
+        this.subtitlesEnabled = subtitlesEnabled
+        this.subtitleDelayMs = subtitleDelayMs
+        activeSubtitleTrackIdx = if (subtitlesEnabled) 0 else -1
+        currentSurface = surface
+        offscreenVideoSuspended = (surface == null)
+        surfaceDirtyForRebind.set(false)
+        synchronized(subtitleCues) { subtitleCues.clear() }
+        hlsSubtitleRenditions = emptyList()
+        synchronized(fetchedVttUrls) { fetchedVttUrls.clear() }
         directLpcmMode = false
+
         running.set(true)
         paused.set(false)
         val startNs = System.nanoTime()
 
         if (routeMode == NativeBridge.ROUTE_RUST_UDP_RTP) {
             acquireMulticastLockIfNeeded()
-            val udpHandle = NativeBridge.nativeSessionStartUdp(url, targetBufferMs)
+            val udpHandle = NativeBridge.nativeSessionStartUdpWithIpStack(url, targetBufferMs, activeIpStackMode)
             if (udpHandle == 0L) {
                 running.set(false)
-                listener?.onStreamError("Unable to bind UDP/RTP multicast socket for $url")
+                listener?.onStreamError("Unable to bind UDP/RTP multicast socket ($activeIpStackMode) for $url")
                 return
             }
             sessionHandle = udpHandle
@@ -107,10 +178,28 @@ class FerriteCodecEngine(private val appContext: Context) {
             startNetworkFeeder(url, routeMode, userAgent, referer)
         }
 
+        if (!subtitlesEnabled && sessionHandle != 0L) {
+            NativeBridge.nativeSessionSelectSubtitleTrack(sessionHandle, -1)
+        }
+
         decoderThread = Thread({
             Process.setThreadPriority(Process.THREAD_PRIORITY_AUDIO)
-            runDecodeAndRenderLoop(surface, startNs)
-        }, "ferrite-hw-mediacodec").also { it.start() }
+            runDecodeAndRenderLoop(startNs)
+        }, "ferrite-mediacodec").also { it.start() }
+    }
+
+    /**
+     * Dynamically binds or detaches the output `Surface` for off-screen background audio continuation.
+     * Passing `null` suspends video frame queueing/rendering while keeping `AudioTrack` uninterrupted.
+     */
+    fun updateSurface(newSurface: Surface?) {
+        currentSurface = newSurface
+        if (newSurface == null) {
+            offscreenVideoSuspended = true
+        } else {
+            offscreenVideoSuspended = false
+            surfaceDirtyForRebind.set(true)
+        }
     }
 
     fun getAudioTracksJson(): String {
@@ -127,6 +216,38 @@ class FerriteCodecEngine(private val appContext: Context) {
             return true
         }
         return false
+    }
+
+    fun getSubtitleTracksJson(): String {
+        val h = sessionHandle
+        return if (h != 0L) NativeBridge.nativeSessionGetSubtitleTracksJson(h) else "{\"selectedIndex\":-1,\"tracks\":[]}"
+    }
+
+    fun selectSubtitleTrack(index: Int): Boolean {
+        val h = sessionHandle
+        if (index < 0) {
+            subtitlesEnabled = false
+            activeSubtitleTrackIdx = -1
+            if (h != 0L) NativeBridge.nativeSessionSelectSubtitleTrack(h, -1)
+        } else {
+            subtitlesEnabled = true
+            activeSubtitleTrackIdx = index
+            if (h != 0L) NativeBridge.nativeSessionSelectSubtitleTrack(h, index)
+        }
+        synchronized(subtitleCues) { subtitleCues.clear() }
+        return true
+    }
+
+    fun setSubtitlesEnabled(enabled: Boolean) {
+        if (enabled) {
+            selectSubtitleTrack(activeSubtitleTrackIdx.coerceAtLeast(0))
+        } else {
+            selectSubtitleTrack(-1)
+        }
+    }
+
+    fun setSubtitleDelayMs(delayMs: Int) {
+        subtitleDelayMs = delayMs
     }
 
     fun setPaused(isPaused: Boolean) {
@@ -155,6 +276,9 @@ class FerriteCodecEngine(private val appContext: Context) {
         releaseCodecs()
         releaseMulticastLock()
         directLpcmMode = false
+        synchronized(subtitleCues) { subtitleCues.clear() }
+        hlsSubtitleRenditions = emptyList()
+        synchronized(fetchedVttUrls) { fetchedVttUrls.clear() }
 
         val h = sessionHandle
         sessionHandle = 0L
@@ -185,13 +309,15 @@ class FerriteCodecEngine(private val appContext: Context) {
     }
 
     private fun runContinuousHttpPush(urlStr: String, userAgent: String?, referer: String?) {
-        val conn = (URL(urlStr).openConnection() as HttpURLConnection).apply {
-            connectTimeout = 10_000
-            readTimeout = 12_000
-            instanceFollowRedirects = true
-            setRequestProperty("User-Agent", userAgent?.takeIf { it.isNotBlank() } ?: CatalogRepository.DEFAULT_USER_AGENT)
-            if (!referer.isNullOrBlank()) setRequestProperty("Referer", referer)
-        }
+        val conn = CatalogRepository.openConnectionWithPolicy(
+            urlStr = urlStr,
+            timeoutMs = 12_000,
+            ipStackMode = activeIpStackMode,
+            proxyMode = activeProxyMode,
+            proxyUrl = activeProxyUrl,
+            userAgent = userAgent,
+            referer = referer
+        )
         try {
             val code = conn.responseCode
             if (code !in 200..299) {
@@ -231,6 +357,31 @@ class FerriteCodecEngine(private val appContext: Context) {
             var manifestUrl = initialManifestUrl
             while (running.get() && !Thread.currentThread().isInterrupted) {
                 val mText = String(fetchWithHeaders(manifestUrl, userAgent, referer), Charsets.UTF_8)
+
+                // Discover `#EXT-X-MEDIA:TYPE=SUBTITLES` renditions on master HLS playlists
+                if (hlsSubtitleRenditions.isEmpty() && mText.contains("#EXT-X-MEDIA")) {
+                    runCatching {
+                        val subArr = JSONArray(NativeBridge.nativeHlsParseSubtitlesJson(manifestUrl, mText))
+                        val h = sessionHandle
+                        val parsed = ArrayList<HlsSubRendition>(subArr.length())
+                        for (i in 0 until subArr.length()) {
+                            val o = subArr.getJSONObject(i)
+                            val name = o.optString("name", "Subtitles ${i + 1}")
+                            val lang = o.optString("language", "").takeIf { it.isNotBlank() }
+                            val uri = o.optString("uri", "")
+                            if (uri.isNotBlank()) {
+                                val trIdx = if (h != 0L) {
+                                    NativeBridge.nativeSessionRegisterExternalSubtitle(h, name, lang, "webvtt")
+                                } else i
+                                parsed.add(HlsSubRendition(trIdx, uri, lang, name))
+                            }
+                        }
+                        if (parsed.isNotEmpty()) {
+                            hlsSubtitleRenditions = parsed
+                        }
+                    }
+                }
+
                 val action = JSONObject(
                     NativeBridge.nativeHlsIngestWithHdrJson(
                         hlsHandle,
@@ -263,6 +414,9 @@ class FerriteCodecEngine(private val appContext: Context) {
                                 NativeBridge.nativeSessionFlush(h)
                             }
                         }
+                        if (subtitlesEnabled && hlsSubtitleRenditions.isNotEmpty()) {
+                            pollActiveHlsSubtitles(userAgent, referer)
+                        }
                         if (action.optBoolean("isEndlist")) return
                         val targetDur = action.optDouble("targetDuration", 2.0)
                         val sleepMs = ((if (count == 0) targetDur * 0.5 else targetDur * 0.75) * 1000.0)
@@ -277,15 +431,55 @@ class FerriteCodecEngine(private val appContext: Context) {
         }
     }
 
-    private fun fetchWithHeaders(urlStr: String, userAgent: String?, referer: String?): ByteArray {
-        val conn = (URL(urlStr).openConnection() as HttpURLConnection).apply {
-            connectTimeout = 10_000
-            readTimeout = 12_000
-            instanceFollowRedirects = true
-            useCaches = false
-            setRequestProperty("User-Agent", userAgent?.takeIf { it.isNotBlank() } ?: CatalogRepository.DEFAULT_USER_AGENT)
-            if (!referer.isNullOrBlank()) setRequestProperty("Referer", referer)
+    private fun pollActiveHlsSubtitles(userAgent: String?, referer: String?) {
+        val rends = hlsSubtitleRenditions
+        if (rends.isEmpty()) return
+        val target = rends.firstOrNull { it.trackIdx == activeSubtitleTrackIdx } ?: rends.first()
+        runCatching {
+            val playlistText = String(fetchWithHeaders(target.uri, userAgent, referer), Charsets.UTF_8)
+            val h = sessionHandle
+            if (h == 0L) return
+            if (playlistText.trimStart().startsWith("WEBVTT")) {
+                val pushOnce = synchronized(fetchedVttUrls) { fetchedVttUrls.add(target.uri) }
+                if (pushOnce) {
+                    NativeBridge.nativeSessionPushSubtitleText(h, playlistText, 0L)
+                }
+                return
+            }
+            val baseUri = URI(target.uri)
+            val segUris = playlistText.lineSequence()
+                .map { it.trim() }
+                .filter { it.isNotEmpty() && !it.startsWith("#") }
+                .mapNotNull { line -> runCatching { baseUri.resolve(line).toString() }.getOrNull() }
+                .toList()
+                .takeLast(3)
+
+            for (vttUrl in segUris) {
+                val unseen = synchronized(fetchedVttUrls) {
+                    if (fetchedVttUrls.size > 240) fetchedVttUrls.clear()
+                    fetchedVttUrls.add(vttUrl)
+                }
+                if (unseen && running.get()) {
+                    val vttText = String(fetchWithHeaders(vttUrl, userAgent, referer), Charsets.UTF_8)
+                    val curH = sessionHandle
+                    if (curH != 0L && vttText.isNotBlank()) {
+                        NativeBridge.nativeSessionPushSubtitleText(curH, vttText, 0L)
+                    }
+                }
+            }
         }
+    }
+
+    private fun fetchWithHeaders(urlStr: String, userAgent: String?, referer: String?): ByteArray {
+        val conn = CatalogRepository.openConnectionWithPolicy(
+            urlStr = urlStr,
+            timeoutMs = 12_000,
+            ipStackMode = activeIpStackMode,
+            proxyMode = activeProxyMode,
+            proxyUrl = activeProxyUrl,
+            userAgent = userAgent,
+            referer = referer
+        )
         try {
             val code = conn.responseCode
             if (code !in 200..299) throw IllegalStateException("HTTP $code")
@@ -295,7 +489,7 @@ class FerriteCodecEngine(private val appContext: Context) {
         }
     }
 
-    private fun runDecodeAndRenderLoop(surface: Surface, startNs: Long) {
+    private fun runDecodeAndRenderLoop(startNs: Long) {
         var directBuf = ByteBuffer.allocateDirect(2 * 1024 * 1024).order(ByteOrder.LITTLE_ENDIAN)
         val vInfo = MediaCodec.BufferInfo()
         val aInfo = MediaCodec.BufferInfo()
@@ -305,6 +499,8 @@ class FerriteCodecEngine(private val appContext: Context) {
         var baseWallNs = 0L
         var highestInputPtsUs = Long.MIN_VALUE
         var currentPlayedPtsUs = Long.MIN_VALUE
+        var awaitingKeyframe = false
+        var pendingVideoConfig: PendingVideoConfig? = null
 
         var vCodecLabel = "—"
         var vWidth = 0
@@ -326,6 +522,35 @@ class FerriteCodecEngine(private val appContext: Context) {
 
             val h = sessionHandle
             if (h == 0L) break
+
+            // Handle dynamic Surface re-attachment after returning from off-screen background play
+            if (surfaceDirtyForRebind.getAndSet(false)) {
+                val surf = currentSurface
+                if (surf != null && surf.isValid) {
+                    val vc = videoCodec
+                    if (vc != null) {
+                        val reboundOk = try {
+                            vc.setOutputSurface(surf)
+                            vc.flush()
+                            true
+                        } catch (_: Throwable) {
+                            false
+                        }
+                        if (!reboundOk) {
+                            try { vc.stop(); vc.release() } catch (_: Throwable) {}
+                            videoCodec = null
+                        }
+                    }
+                    if (videoCodec == null && pendingVideoConfig != null) {
+                        val cfg = pendingVideoConfig!!
+                        val label = configureVideoCodecWithFallback(cfg, surf)
+                        if (label != null) {
+                            vCodecLabel = label
+                        }
+                    }
+                    awaitingKeyframe = true
+                }
+            }
 
             val n = NativeBridge.nativeSessionDrainDirect(h, directBuf)
             if (n < -2) {
@@ -394,64 +619,51 @@ class FerriteCodecEngine(private val appContext: Context) {
                             }
                         }
 
-                        val mime = when (codecId) {
-                            NativeBridge.VIDEO_CODEC_AV1 -> {
-                                vCodecLabel = "AV1 (HW)"
-                                MediaFormat.MIMETYPE_VIDEO_AV1
-                            }
+                        var isDvMime = false
+                        val (baseLabel, mime) = when (codecId) {
+                            NativeBridge.VIDEO_CODEC_AV1 -> "AV1" to MediaFormat.MIMETYPE_VIDEO_AV1
                             NativeBridge.VIDEO_CODEC_HEVC -> {
                                 if (!forceSdr &&
                                     hdrFormat == NativeBridge.HDR_FORMAT_DOLBY_VISION &&
-                                    findHardwareDecoder(MediaFormat.MIMETYPE_VIDEO_DOLBY_VISION) != null
+                                    findVideoDecoder(MediaFormat.MIMETYPE_VIDEO_DOLBY_VISION, activeDecodeMode) != null
                                 ) {
-                                    vCodecLabel = "Dolby Vision (HW)"
-                                    MediaFormat.MIMETYPE_VIDEO_DOLBY_VISION
+                                    isDvMime = true
+                                    "Dolby Vision" to MediaFormat.MIMETYPE_VIDEO_DOLBY_VISION
                                 } else {
-                                    vCodecLabel = "HEVC (HW)"
-                                    MediaFormat.MIMETYPE_VIDEO_HEVC
+                                    "HEVC" to MediaFormat.MIMETYPE_VIDEO_HEVC
                                 }
                             }
-                            else -> {
-                                vCodecLabel = "H.264 (HW)"
-                                MediaFormat.MIMETYPE_VIDEO_AVC
-                            }
+                            else -> "H.264" to MediaFormat.MIMETYPE_VIDEO_AVC
                         }
 
-                        if (!configureHardwareVideoCodec(
-                                mime = mime,
-                                width = vWidth,
-                                height = vHeight,
-                                csd0 = csd0,
-                                csd1 = csd1,
-                                hdrFormat = if (forceSdr) NativeBridge.HDR_FORMAT_SDR else hdrFormat,
-                                colorPrimaries = colorPrimaries,
-                                transferChar = transferChar,
-                                fullRange = fullRange,
-                                cta25 = if (forceSdr) null else cta25,
-                                surface = surface
-                            )
-                        ) {
-                            // If Dolby Vision profile configuration rejected CSD, retry backward-compatible HEVC base layer
-                            if (mime == MediaFormat.MIMETYPE_VIDEO_DOLBY_VISION &&
-                                configureHardwareVideoCodec(
-                                    mime = MediaFormat.MIMETYPE_VIDEO_HEVC,
-                                    width = vWidth,
-                                    height = vHeight,
-                                    csd0 = csd0,
-                                    csd1 = csd1,
-                                    hdrFormat = NativeBridge.HDR_FORMAT_HDR10,
-                                    colorPrimaries = colorPrimaries,
-                                    transferChar = transferChar,
-                                    fullRange = fullRange,
-                                    cta25 = cta25,
-                                    surface = surface
-                                )
-                            ) {
-                                vCodecLabel = "HEVC + DV Base (HW)"
+                        val cfg = PendingVideoConfig(
+                            mime = mime,
+                            isDolbyVisionMime = isDvMime,
+                            baseLabel = baseLabel,
+                            width = vWidth,
+                            height = vHeight,
+                            csd0 = csd0,
+                            csd1 = csd1,
+                            hdrFormat = if (forceSdr) NativeBridge.HDR_FORMAT_SDR else hdrFormat,
+                            colorPrimaries = colorPrimaries,
+                            transferChar = transferChar,
+                            fullRange = fullRange,
+                            cta25 = if (forceSdr) null else cta25
+                        )
+                        pendingVideoConfig = cfg
+
+                        val surf = currentSurface
+                        if (surf != null && surf.isValid && !offscreenVideoSuspended) {
+                            val configuredLabel = configureVideoCodecWithFallback(cfg, surf)
+                            if (configuredLabel != null) {
+                                vCodecLabel = configuredLabel
+                                awaitingKeyframe = false
                             } else {
-                                listener?.onFallbackRequired("no_hardware_video_decoder")
+                                listener?.onFallbackRequired("no_${activeDecodeMode}_video_decoder")
                                 return
                             }
+                        } else {
+                            vCodecLabel = "$baseLabel (Off-Screen Audio)"
                         }
                     }
 
@@ -464,14 +676,27 @@ class FerriteCodecEngine(private val appContext: Context) {
                             baseWallNs = System.nanoTime()
                         }
                         highestInputPtsUs = maxOf(highestInputPtsUs, ptsUs)
-                        queueCodecSample(
-                            codec = videoCodec,
-                            directBuf = directBuf,
-                            offset = 24,
-                            length = payloadLen,
-                            ptsUs = ptsUs,
-                            flags = if (isKey) MediaCodec.BUFFER_FLAG_KEY_FRAME else 0
-                        )
+                        if (offscreenVideoSuspended || currentSurface == null) {
+                            currentPlayedPtsUs = maxOf(currentPlayedPtsUs, ptsUs)
+                            if (!reportedFirstFrame) {
+                                reportedFirstFrame = true
+                                listener?.onFirstVideoFrame((System.nanoTime() - startNs) / 1_000_000L)
+                            }
+                        } else {
+                            if (awaitingKeyframe && !isKey) {
+                                // Wait for IDR/CRA keyframe after surface re-attachment
+                            } else {
+                                awaitingKeyframe = false
+                                queueCodecSample(
+                                    codec = videoCodec,
+                                    directBuf = directBuf,
+                                    offset = 24,
+                                    length = payloadLen,
+                                    ptsUs = ptsUs,
+                                    flags = if (isKey) MediaCodec.BUFFER_FLAG_KEY_FRAME else 0
+                                )
+                            }
+                        }
                     }
 
                     NativeBridge.EVENT_AUDIO_FORMAT -> {
@@ -522,6 +747,28 @@ class FerriteCodecEngine(private val appContext: Context) {
                         listener?.onFallbackRequired(String(bytes, Charsets.UTF_8))
                         return
                     }
+
+                    NativeBridge.EVENT_SUBTITLE -> {
+                        val startUs = directBuf.getLong(8)
+                        val endUs = directBuf.getLong(16)
+                        val txtLen = directBuf.getInt(24)
+                        if (txtLen > 0 && 28 + txtLen <= n) {
+                            val bytes = ByteArray(txtLen)
+                            directBuf.position(28)
+                            directBuf.get(bytes)
+                            val cueText = String(bytes, Charsets.UTF_8).trim()
+                            if (cueText.isNotEmpty()) {
+                                val sMs = startUs / 1000L
+                                val eMs = (endUs / 1000L).coerceAtLeast(sMs + 1_200L)
+                                synchronized(subtitleCues) {
+                                    subtitleCues.add(SubtitleCueRecord(sMs, eMs, cueText))
+                                    if (subtitleCues.size > 160) {
+                                        subtitleCues.subList(0, subtitleCues.size - 120).clear()
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
             }
 
@@ -550,25 +797,31 @@ class FerriteCodecEngine(private val appContext: Context) {
                 }
             }
 
-            // Drain hardware-decoded video frames directly onto Surface synchronized to live clock
-            videoCodec?.let { vc ->
-                while (running.get()) {
-                    val outIdx = try { vc.dequeueOutputBuffer(vInfo, 0) } catch (_: Throwable) { break }
-                    if (outIdx >= 0) {
-                        currentPlayedPtsUs = maxOf(currentPlayedPtsUs, vInfo.presentationTimeUs)
-                        val renderTimestampNs = if (baseMediaPtsUs != Long.MIN_VALUE) {
-                            val deltaMediaNs = ((vInfo.presentationTimeUs - baseMediaPtsUs) * 1000L / activeRate).toLong()
-                            (baseWallNs + deltaMediaNs).coerceAtLeast(System.nanoTime() - 40_000_000L)
+            // Drain decoded video frames onto Surface synchronized to live clock (suspended off-screen)
+            if (!offscreenVideoSuspended && currentSurface != null) {
+                videoCodec?.let { vc ->
+                    while (running.get()) {
+                        val outIdx = try { vc.dequeueOutputBuffer(vInfo, 0) } catch (_: Throwable) { break }
+                        if (outIdx >= 0) {
+                            currentPlayedPtsUs = maxOf(currentPlayedPtsUs, vInfo.presentationTimeUs)
+                            val renderTimestampNs = if (baseMediaPtsUs != Long.MIN_VALUE) {
+                                val deltaMediaNs = ((vInfo.presentationTimeUs - baseMediaPtsUs) * 1000L / activeRate).toLong()
+                                (baseWallNs + deltaMediaNs).coerceAtLeast(System.nanoTime() - 40_000_000L)
+                            } else {
+                                System.nanoTime()
+                            }
+                            try {
+                                vc.releaseOutputBuffer(outIdx, renderTimestampNs)
+                            } catch (_: Throwable) {
+                                break
+                            }
+                            if (!reportedFirstFrame) {
+                                reportedFirstFrame = true
+                                listener?.onFirstVideoFrame((System.nanoTime() - startNs) / 1_000_000L)
+                            }
                         } else {
-                            System.nanoTime()
+                            break
                         }
-                        vc.releaseOutputBuffer(outIdx, renderTimestampNs)
-                        if (!reportedFirstFrame) {
-                            reportedFirstFrame = true
-                            listener?.onFirstVideoFrame((System.nanoTime() - startNs) / 1_000_000L)
-                        }
-                    } else {
-                        break
                     }
                 }
             }
@@ -577,7 +830,7 @@ class FerriteCodecEngine(private val appContext: Context) {
                 Thread.sleep(3)
             }
 
-            // 250 ms PI Live-Edge Rate & Telemetry Tick
+            // 250 ms PI Live-Edge Rate, Subtitle PTS Evaluation & Telemetry Tick
             val nowNs = System.nanoTime()
             if (nowNs - lastTelemetryNs >= 250_000_000L) {
                 val dtSecs = (nowNs - lastTelemetryNs) / 1_000_000_000.0
@@ -601,15 +854,40 @@ class FerriteCodecEngine(private val appContext: Context) {
                 lastBytes = rxBytes
                 val mbps = (deltaBytes * 8.0) / (dtSecs * 1_000_000.0)
 
+                val activeSub = if (!subtitlesEnabled || currentPlayedPtsUs == Long.MIN_VALUE) {
+                    ""
+                } else {
+                    val queryMs = (currentPlayedPtsUs / 1000L) - subtitleDelayMs.toLong()
+                    synchronized(subtitleCues) {
+                        subtitleCues.lastOrNull { queryMs in it.startMs..it.endMs }?.text ?: ""
+                    }
+                }
+
+                val decTag = if (offscreenVideoSuspended) "AUDIO" else if (activeDecoderIsSoftware) "SW" else "HW"
+                val engName = when {
+                    offscreenVideoSuspended -> "RUST + OFFSCREEN AUDIO"
+                    activeDecoderIsSoftware -> "RUST + SW MEDIACODEC"
+                    else -> "RUST + HW MEDIACODEC"
+                }
+                val netBadge = buildString {
+                    append(activeIpStackMode.uppercase())
+                    if (activeProxyMode != "off" && activeProxyUrl.isNotBlank()) {
+                        append(" · PROXY")
+                    }
+                }
+
                 listener?.onTelemetryUpdated(
                     PlaybackTelemetry(
-                        engineName = "RUST + HW MEDIACODEC",
+                        engineName = engName,
                         videoCodec = vCodecLabel,
                         width = vWidth,
                         height = vHeight,
                         bitDepth = vDepth,
                         isInterlaced = vInterlaced,
                         hdrBadge = vHdrBadge,
+                        decodeBadge = decTag,
+                        networkBadge = netBadge,
+                        activeSubtitle = activeSub,
                         audioSummary = aSummary,
                         playbackRate = activeRate,
                         bufferedMs = bufferedMs,
@@ -623,7 +901,46 @@ class FerriteCodecEngine(private val appContext: Context) {
         }
     }
 
-    private fun configureHardwareVideoCodec(
+    private fun configureVideoCodecWithFallback(cfg: PendingVideoConfig, surface: Surface): String? {
+        if (configureVideoCodec(
+                mime = cfg.mime,
+                width = cfg.width,
+                height = cfg.height,
+                csd0 = cfg.csd0,
+                csd1 = cfg.csd1,
+                hdrFormat = cfg.hdrFormat,
+                colorPrimaries = cfg.colorPrimaries,
+                transferChar = cfg.transferChar,
+                fullRange = cfg.fullRange,
+                cta25 = cfg.cta25,
+                surface = surface
+            )
+        ) {
+            val suffix = if (activeDecoderIsSoftware) "SW" else "HW"
+            return "${cfg.baseLabel} ($suffix)"
+        }
+        if (cfg.isDolbyVisionMime &&
+            configureVideoCodec(
+                mime = MediaFormat.MIMETYPE_VIDEO_HEVC,
+                width = cfg.width,
+                height = cfg.height,
+                csd0 = cfg.csd0,
+                csd1 = cfg.csd1,
+                hdrFormat = NativeBridge.HDR_FORMAT_HDR10,
+                colorPrimaries = cfg.colorPrimaries,
+                transferChar = cfg.transferChar,
+                fullRange = cfg.fullRange,
+                cta25 = cfg.cta25,
+                surface = surface
+            )
+        ) {
+            val suffix = if (activeDecoderIsSoftware) "SW" else "HW"
+            return "HEVC + DV Base ($suffix)"
+        }
+        return null
+    }
+
+    private fun configureVideoCodec(
         mime: String,
         width: Int,
         height: Int,
@@ -636,7 +953,7 @@ class FerriteCodecEngine(private val appContext: Context) {
         cta25: ByteArray?,
         surface: Surface
     ): Boolean {
-        val hwDecoderName = findHardwareDecoder(mime) ?: return false
+        val selected = findVideoDecoder(mime, activeDecodeMode) ?: return false
         try {
             videoCodec?.run { stop(); release() }
         } catch (_: Throwable) {}
@@ -667,14 +984,15 @@ class FerriteCodecEngine(private val appContext: Context) {
                 if (cta25 != null && cta25.size == 25) {
                     setByteBuffer(MediaFormat.KEY_HDR_STATIC_INFO, ByteBuffer.wrap(cta25))
                 }
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                if (!selected.isSoftware && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
                     setInteger(MediaFormat.KEY_LOW_LATENCY, 1)
                 }
             }
-            val codec = MediaCodec.createByCodecName(hwDecoderName)
+            val codec = MediaCodec.createByCodecName(selected.name)
             codec.configure(fmt, surface, null, 0)
             codec.start()
             videoCodec = codec
+            activeDecoderIsSoftware = selected.isSoftware
             true
         } catch (_: Throwable) {
             false
@@ -682,11 +1000,13 @@ class FerriteCodecEngine(private val appContext: Context) {
     }
 
     /**
-     * Strictly filters for silicon vendor hardware decoders — never falls back silently to
-     * CPU software `c2.android.*` or `OMX.google.*` video decoders on TV sticks!
+     * Selects a hardware or software `MediaCodec` according to `decodeMode` (`auto`, `hardware`, `software`).
      */
-    private fun findHardwareDecoder(mime: String): String? {
+    private fun findVideoDecoder(mime: String, decodeMode: String): SelectedDecoder? {
         val list = MediaCodecList(MediaCodecList.REGULAR_CODECS)
+        val hw = ArrayList<String>()
+        val sw = ArrayList<String>()
+
         for (info in list.codecInfos) {
             if (info.isEncoder) continue
             if (!info.supportedTypes.any { it.equals(mime, ignoreCase = true) }) continue
@@ -694,11 +1014,21 @@ class FerriteCodecEngine(private val appContext: Context) {
                 info.isHardwareAccelerated && !info.isSoftwareOnly
             } else {
                 val n = info.name.lowercase()
-                !n.startsWith("omx.google.") && !n.startsWith("c2.android.")
+                !n.startsWith("omx.google.") && !n.startsWith("c2.android.") && !n.contains(".sw.")
             }
-            if (isHw) return info.name
+            if (isHw) {
+                hw.add(info.name)
+            } else {
+                sw.add(info.name)
+            }
         }
-        return null
+
+        return when (decodeMode.lowercase()) {
+            "hardware" -> hw.firstOrNull()?.let { SelectedDecoder(it, false) }
+            "software" -> sw.firstOrNull()?.let { SelectedDecoder(it, true) }
+            else -> hw.firstOrNull()?.let { SelectedDecoder(it, false) }
+                ?: sw.firstOrNull()?.let { SelectedDecoder(it, true) }
+        }
     }
 
     private fun configureAudioPipeline(
@@ -744,7 +1074,6 @@ class FerriteCodecEngine(private val appContext: Context) {
                         setByteBuffer("csd-0", ByteBuffer.wrap(csd0))
                     }
                     if (codecId == NativeBridge.AUDIO_CODEC_OPUS) {
-                        // Android c2.android.opus.decoder requires 8-byte LE pre-skip (csd-1) and seek pre-roll (csd-2) in ns
                         val csd1 = ByteBuffer.allocate(8).order(ByteOrder.nativeOrder()).putLong(0L).also { it.flip() }
                         val csd2 = ByteBuffer.allocate(8).order(ByteOrder.nativeOrder()).putLong(80_000_000L).also { it.flip() }
                         setByteBuffer("csd-1", csd1)
@@ -816,7 +1145,9 @@ class FerriteCodecEngine(private val appContext: Context) {
         slice.limit(offset + length.coerceAtMost(dst.remaining()))
         val actualLen = slice.remaining()
         dst.put(slice)
-        codec.queueInputBuffer(inIdx, 0, actualLen, ptsUs, flags)
+        try {
+            codec.queueInputBuffer(inIdx, 0, actualLen, ptsUs, flags)
+        } catch (_: Throwable) {}
     }
 
     private fun releaseCodecs() {

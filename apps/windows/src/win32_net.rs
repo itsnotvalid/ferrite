@@ -1,15 +1,23 @@
 // SPDX-License-Identifier: LicenseRef-MITNC-1.0
 // Copyright (c) 2026 James Ng
 //
-// Zero-dependency native Windows HTTP/HTTPS streaming client built directly on `winhttp.dll`.
+// Zero-dependency native Windows HTTP/HTTPS & SOCKS5 streaming client (`winhttp.dll` + pure-Rust
+// dual-stack Happy Eyeballs & RFC 1928/1929 SOCKS5/SOCKS5h connector).
 // Supports TLS 1.2/1.3, HTTP redirects, custom IPTV `User-Agent` / `Referer` headers,
-// one-shot playlist/EPG downloads, and continuous low-latency live HTTP-TS / HTTP-FLV push streaming.
+// Dual-Stack IPv4/IPv6 family enforcement, HTTP/HTTPS/SOCKS5/SOCKS5h proxies, and Smart Split-Proxy failover.
 
 #![cfg(target_os = "windows")]
 
 use std::ffi::c_void;
+use std::io::{BufRead, BufReader, Read, Write};
 use std::ptr;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+
+use ferrite_core::{
+    connect_stream_with_policy, IpStackMode, NetworkPolicy, ParsedHttpUrl, ProxyConfig,
+    ProxyRoutingMode, ProxyScheme, SmartRouter,
+};
 
 type HINTERNET = *mut c_void;
 type BOOL = i32;
@@ -18,6 +26,7 @@ type WORD = u16;
 type LPCWSTR = *const u16;
 
 const WINHTTP_ACCESS_TYPE_DEFAULT_PROXY: DWORD = 0;
+const WINHTTP_ACCESS_TYPE_NAMED_PROXY: DWORD = 3;
 const WINHTTP_FLAG_SECURE: DWORD = 0x0080_0000;
 const WINHTTP_ADDREQ_FLAG_ADD: DWORD = 0x2000_0000;
 const WINHTTP_ADDREQ_FLAG_REPLACE: DWORD = 0x8000_0000;
@@ -106,54 +115,40 @@ impl Drop for WinHttpGuard {
     }
 }
 
-fn split_http_url(url: &str) -> Result<(bool, String, u16, String), String> {
-    let trimmed = url.trim();
-    let (is_https, rest, default_port) = if let Some(r) = trimmed.strip_prefix("https://") {
-        (true, r, 443u16)
-    } else if let Some(r) = trimmed.strip_prefix("http://") {
-        (false, r, 80u16)
-    } else {
-        return Err(format!("Unsupported HTTP URL scheme: {}", trimmed));
-    };
-
-    let (authority, path) = match rest.find('/') {
-        Some(idx) => (&rest[..idx], &rest[idx..]),
-        None => (rest, "/"),
-    };
-
-    let (host, port) = if let Some(colon) = authority.rfind(':') {
-        if authority.ends_with(']') {
-            (authority.to_string(), default_port)
-        } else {
-            let p = authority[colon + 1..]
-                .parse::<u16>()
-                .unwrap_or(default_port);
-            (authority[..colon].to_string(), p)
-        }
-    } else {
-        (authority.to_string(), default_port)
-    };
-
-    if host.is_empty() {
-        return Err("Empty HTTP hostname".to_string());
-    }
-    Ok((is_https, host, port, path.to_string()))
-}
-
 pub fn http_get_bytes(
     url: &str,
     user_agent: Option<&str>,
     referer: Option<&str>,
     timeout_ms: i32,
 ) -> Result<(String, Vec<u8>), String> {
-    let mut out = Vec::new();
-    let mut ct_captured = String::new();
-    let stop = AtomicBool::new(false);
-    http_stream_chunks(
+    http_get_bytes_with_policy(
         url,
         user_agent,
         referer,
         timeout_ms,
+        &NetworkPolicy::default(),
+        None,
+    )
+}
+
+pub fn http_get_bytes_with_policy(
+    url: &str,
+    user_agent: Option<&str>,
+    referer: Option<&str>,
+    timeout_ms: i32,
+    policy: &NetworkPolicy,
+    router: Option<&SmartRouter>,
+) -> Result<(String, Vec<u8>), String> {
+    let mut out = Vec::new();
+    let mut ct_captured = String::new();
+    let stop = AtomicBool::new(false);
+    http_stream_chunks_with_policy(
+        url,
+        user_agent,
+        referer,
+        timeout_ms,
+        policy,
+        router,
         &stop,
         |content_type| {
             ct_captured = content_type.to_string();
@@ -172,6 +167,35 @@ pub fn http_stream_chunks<FHeader, FChunk>(
     referer: Option<&str>,
     timeout_ms: i32,
     stop_flag: &AtomicBool,
+    on_content_type: FHeader,
+    on_chunk: FChunk,
+) -> Result<(), String>
+where
+    FHeader: FnMut(&str),
+    FChunk: FnMut(&[u8]) -> bool,
+{
+    http_stream_chunks_with_policy(
+        url,
+        user_agent,
+        referer,
+        timeout_ms,
+        &NetworkPolicy::default(),
+        None,
+        stop_flag,
+        on_content_type,
+        on_chunk,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn http_stream_chunks_with_policy<FHeader, FChunk>(
+    url: &str,
+    user_agent: Option<&str>,
+    referer: Option<&str>,
+    timeout_ms: i32,
+    policy: &NetworkPolicy,
+    router: Option<&SmartRouter>,
+    stop_flag: &AtomicBool,
     mut on_content_type: FHeader,
     mut on_chunk: FChunk,
 ) -> Result<(), String>
@@ -179,34 +203,159 @@ where
     FHeader: FnMut(&str),
     FChunk: FnMut(&[u8]) -> bool,
 {
-    let (is_https, host, port, path) = split_http_url(url)?;
+    let effective_proxy = policy.effective_proxy_for_url(url, router);
+    let mut delivered = 0usize;
+
+    let first = execute_single_transfer(
+        url,
+        user_agent,
+        referer,
+        timeout_ms,
+        policy,
+        effective_proxy.as_ref(),
+        router,
+        stop_flag,
+        &mut on_content_type,
+        &mut |chunk| {
+            delivered = delivered.saturating_add(chunk.len());
+            on_chunk(chunk)
+        },
+    );
+
+    match first {
+        Ok(()) => Ok(()),
+        Err((msg, status_code)) => {
+            let can_retry_smart_proxy = effective_proxy.is_none()
+                && delivered == 0
+                && !stop_flag.load(Ordering::Relaxed)
+                && policy.proxy_mode == ProxyRoutingMode::Smart
+                && policy.proxy.is_some()
+                && ParsedHttpUrl::parse(url)
+                    .map(|u| !policy.should_bypass_proxy(&u.host))
+                    .unwrap_or(false)
+                && (status_code == 0 || matches!(status_code, 401 | 403 | 451));
+
+            if can_retry_smart_proxy {
+                if let Some(rtr) = router {
+                    rtr.record_route_result(url, false, 2_500, false, policy.ip_stack.as_code());
+                }
+                execute_single_transfer(
+                    url,
+                    user_agent,
+                    referer,
+                    timeout_ms,
+                    policy,
+                    policy.proxy.as_ref(),
+                    router,
+                    stop_flag,
+                    &mut on_content_type,
+                    &mut on_chunk,
+                )
+                .map_err(|(e, _)| e)
+            } else {
+                Err(msg)
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn execute_single_transfer<FHeader, FChunk>(
+    url: &str,
+    user_agent: Option<&str>,
+    referer: Option<&str>,
+    timeout_ms: i32,
+    policy: &NetworkPolicy,
+    proxy_opt: Option<&ProxyConfig>,
+    router: Option<&SmartRouter>,
+    stop_flag: &AtomicBool,
+    on_content_type: &mut FHeader,
+    on_chunk: &mut FChunk,
+) -> Result<(), (String, u32)>
+where
+    FHeader: FnMut(&str),
+    FChunk: FnMut(&[u8]) -> bool,
+{
+    let parsed = ParsedHttpUrl::parse(url).map_err(|e| (e, 0))?;
+
+    // For plain `http://` when SOCKS5/SOCKS5h (including RFC 1929 auth) or explicit IPv4/IPv6 stack policy
+    // is active, use `ferrite-core`'s pure-Rust Happy Eyeballs + SOCKS5/HTTP socket connector directly!
+    let use_raw_socket_http = !parsed.is_https
+        && (policy.ip_stack != IpStackMode::Auto
+            || matches!(
+                proxy_opt.map(|p| p.scheme),
+                Some(ProxyScheme::Socks5 | ProxyScheme::Socks5RemoteDns)
+            ));
+
+    if use_raw_socket_http {
+        return stream_plain_http_over_policy_socket(
+            url,
+            user_agent,
+            referer,
+            timeout_ms,
+            policy,
+            proxy_opt,
+            router,
+            stop_flag,
+            on_content_type,
+            on_chunk,
+        );
+    }
+
     let ua = user_agent
         .filter(|s| !s.trim().is_empty())
         .unwrap_or(DEFAULT_WINDOWS_UA);
 
     unsafe {
         let ua_w = to_wide_nul(ua);
+        let (access_type, proxy_w_opt, bypass_w_opt) = if let Some(p) = proxy_opt {
+            let proxy_spec = match p.scheme {
+                ProxyScheme::Socks5 | ProxyScheme::Socks5RemoteDns => {
+                    format!("socks={}:{}", p.host, p.port)
+                }
+                ProxyScheme::Http | ProxyScheme::Https => {
+                    format!("http={}:{}", p.host, p.port)
+                }
+            };
+            let bypass = "<local>".to_string();
+            (
+                WINHTTP_ACCESS_TYPE_NAMED_PROXY,
+                Some(to_wide_nul(&proxy_spec)),
+                Some(to_wide_nul(&bypass)),
+            )
+        } else {
+            (WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, None, None)
+        };
+
         let session = WinHttpGuard(WinHttpOpen(
             ua_w.as_ptr(),
-            WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
-            ptr::null(),
-            ptr::null(),
+            access_type,
+            proxy_w_opt.as_ref().map_or(ptr::null(), |v| v.as_ptr()),
+            bypass_w_opt.as_ref().map_or(ptr::null(), |v| v.as_ptr()),
             0,
         ));
         if session.0.is_null() {
-            return Err("WinHttpOpen failed".to_string());
+            return Err(("WinHttpOpen failed".to_string(), 0));
         }
         WinHttpSetTimeouts(session.0, timeout_ms, timeout_ms, timeout_ms, timeout_ms);
 
-        let host_w = to_wide_nul(&host);
-        let connect = WinHttpGuard(WinHttpConnect(session.0, host_w.as_ptr(), port, 0));
+        let host_for_winhttp = if parsed.host.contains(':') && !parsed.host.starts_with('[') {
+            format!("[{}]", parsed.host)
+        } else {
+            parsed.host.clone()
+        };
+        let host_w = to_wide_nul(&host_for_winhttp);
+        let connect = WinHttpGuard(WinHttpConnect(session.0, host_w.as_ptr(), parsed.port, 0));
         if connect.0.is_null() {
-            return Err(format!("WinHttpConnect failed for {}:{}", host, port));
+            return Err((
+                format!("WinHttpConnect failed for {}:{}", parsed.host, parsed.port),
+                0,
+            ));
         }
 
         let verb_w = to_wide_nul("GET");
-        let path_w = to_wide_nul(&path);
-        let flags = if is_https { WINHTTP_FLAG_SECURE } else { 0 };
+        let path_w = to_wide_nul(&parsed.path_and_query);
+        let flags = if parsed.is_https { WINHTTP_FLAG_SECURE } else { 0 };
         let request = WinHttpGuard(WinHttpOpenRequest(
             connect.0,
             verb_w.as_ptr(),
@@ -217,7 +366,7 @@ where
             flags,
         ));
         if request.0.is_null() {
-            return Err("WinHttpOpenRequest failed".to_string());
+            return Err(("WinHttpOpenRequest failed".to_string(), 0));
         }
 
         if let Some(ref_str) = referer.filter(|s| !s.trim().is_empty()) {
@@ -230,20 +379,21 @@ where
             );
         }
 
-        if WinHttpSendRequest(
-            request.0,
-            ptr::null(),
-            0,
-            ptr::null(),
-            0,
-            0,
-            0,
-        ) == 0
-        {
-            return Err("WinHttpSendRequest failed".to_string());
+        if let Some(auth_val) = proxy_opt.and_then(|p| p.basic_auth_header()) {
+            let hdr_w = to_wide_nul(&format!("Proxy-Authorization: {}\r\n", auth_val));
+            WinHttpAddRequestHeaders(
+                request.0,
+                hdr_w.as_ptr(),
+                u32::MAX,
+                WINHTTP_ADDREQ_FLAG_ADD | WINHTTP_ADDREQ_FLAG_REPLACE,
+            );
+        }
+
+        if WinHttpSendRequest(request.0, ptr::null(), 0, ptr::null(), 0, 0, 0) == 0 {
+            return Err(("WinHttpSendRequest failed".to_string(), 0));
         }
         if WinHttpReceiveResponse(request.0, ptr::null_mut()) == 0 {
-            return Err("WinHttpReceiveResponse failed".to_string());
+            return Err(("WinHttpReceiveResponse failed".to_string(), 0));
         }
 
         let mut status_code: DWORD = 0;
@@ -258,7 +408,7 @@ where
         ) != 0
             && !(200..300).contains(&status_code)
         {
-            return Err(format!("HTTP {}", status_code));
+            return Err((format!("HTTP {}", status_code), status_code));
         }
 
         let mut ct_buf = [0u16; 256];
@@ -289,7 +439,7 @@ where
                 &mut n_read,
             ) == 0
             {
-                return Err("WinHttpReadData interrupted".to_string());
+                return Err(("WinHttpReadData interrupted".to_string(), status_code));
             }
             if n_read == 0 {
                 break;
@@ -301,4 +451,188 @@ where
     }
 
     Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn stream_plain_http_over_policy_socket<FHeader, FChunk>(
+    initial_url: &str,
+    user_agent: Option<&str>,
+    referer: Option<&str>,
+    timeout_ms: i32,
+    policy: &NetworkPolicy,
+    proxy_opt: Option<&ProxyConfig>,
+    router: Option<&SmartRouter>,
+    stop_flag: &AtomicBool,
+    on_content_type: &mut FHeader,
+    on_chunk: &mut FChunk,
+) -> Result<(), (String, u32)>
+where
+    FHeader: FnMut(&str),
+    FChunk: FnMut(&[u8]) -> bool,
+{
+    let mut current_url = initial_url.to_string();
+    let timeout = Duration::from_millis(timeout_ms.max(2_000) as u64);
+    let ua = user_agent
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or(DEFAULT_WINDOWS_UA);
+
+    let mut effective_policy = policy.clone();
+    if let Some(p) = proxy_opt {
+        effective_policy.proxy = Some(p.clone());
+        effective_policy.proxy_mode = ProxyRoutingMode::All;
+    }
+
+    for _hop in 0..5 {
+        let parsed = ParsedHttpUrl::parse(&current_url).map_err(|e| (e, 0))?;
+        if parsed.is_https {
+            // Redirected from http:// to https:// — delegate seamlessly to WinHTTP TLS!
+            return execute_single_transfer(
+                &current_url,
+                user_agent,
+                referer,
+                timeout_ms,
+                &NetworkPolicy {
+                    ip_stack: IpStackMode::Auto,
+                    ..effective_policy
+                },
+                proxy_opt,
+                router,
+                stop_flag,
+                on_content_type,
+                on_chunk,
+            );
+        }
+
+        let (mut sock, _) = connect_stream_with_policy(
+            &parsed.host,
+            parsed.port,
+            &effective_policy,
+            router,
+            timeout,
+        )
+        .map_err(|e| (e.to_string(), 0))?;
+
+        let _ = sock.set_read_timeout(Some(timeout));
+        let _ = sock.set_write_timeout(Some(timeout));
+
+        let host_hdr = if parsed.host.contains(':') {
+            format!("[{}]:{}", parsed.host, parsed.port)
+        } else if parsed.port != 80 {
+            format!("{}:{}", parsed.host, parsed.port)
+        } else {
+            parsed.host.clone()
+        };
+
+        let mut req = format!(
+            "GET {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: {}\r\nConnection: close\r\n",
+            parsed.path_and_query, host_hdr, ua
+        );
+        if let Some(r) = referer.filter(|s| !s.trim().is_empty()) {
+            req.push_str(&format!("Referer: {}\r\n", r));
+        }
+        req.push_str("\r\n");
+
+        sock.write_all(req.as_bytes())
+            .map_err(|e| (e.to_string(), 0))?;
+
+        let mut reader = BufReader::with_capacity(32_768, sock);
+        let mut status_line = String::new();
+        reader
+            .read_line(&mut status_line)
+            .map_err(|e| (e.to_string(), 0))?;
+        let status_code = status_line
+            .split_whitespace()
+            .nth(1)
+            .and_then(|c| c.parse::<u32>().ok())
+            .unwrap_or(0);
+
+        let mut location: Option<String> = None;
+        let mut is_chunked = false;
+        loop {
+            let mut line = String::new();
+            let n = reader
+                .read_line(&mut line)
+                .map_err(|e| (e.to_string(), status_code))?;
+            if n == 0 || line == "\r\n" || line == "\n" {
+                break;
+            }
+            if let Some((k, v)) = line.split_once(':') {
+                let key = k.trim().to_ascii_lowercase();
+                let val = v.trim();
+                if key == "content-type" {
+                    on_content_type(val);
+                } else if key == "location" {
+                    location = Some(val.to_string());
+                } else if key == "transfer-encoding" && val.to_ascii_lowercase().contains("chunked")
+                {
+                    is_chunked = true;
+                }
+            }
+        }
+
+        if matches!(status_code, 301 | 302 | 303 | 307 | 308) {
+            if let Some(loc) = location {
+                current_url = ferrite_media::resolve_relative_url(&current_url, &loc);
+                continue;
+            }
+        }
+
+        if !(200..300).contains(&status_code) {
+            return Err((format!("HTTP {}", status_code), status_code));
+        }
+
+        if is_chunked {
+            while !stop_flag.load(Ordering::Relaxed) {
+                let mut sz_line = String::new();
+                if reader
+                    .read_line(&mut sz_line)
+                    .map_err(|e| (e.to_string(), status_code))?
+                    == 0
+                {
+                    break;
+                }
+                let hex = sz_line.trim().split(';').next().unwrap_or("0");
+                let Ok(chunk_len) = usize::from_str_radix(hex, 16) else {
+                    break;
+                };
+                if chunk_len == 0 {
+                    break;
+                }
+                let mut rem = chunk_len;
+                let mut buf = [0u8; 32_768];
+                while rem > 0 && !stop_flag.load(Ordering::Relaxed) {
+                    let to_read = rem.min(buf.len());
+                    let n = reader
+                        .read(&mut buf[..to_read])
+                        .map_err(|e| (e.to_string(), status_code))?;
+                    if n == 0 {
+                        rem = 0;
+                        break;
+                    }
+                    rem -= n;
+                    if !on_chunk(&buf[..n]) {
+                        return Ok(());
+                    }
+                }
+                let mut crlf = [0u8; 2];
+                let _ = reader.read_exact(&mut crlf);
+            }
+        } else {
+            let mut buf = [0u8; 32_768];
+            while !stop_flag.load(Ordering::Relaxed) {
+                let n = reader
+                    .read(&mut buf)
+                    .map_err(|e| (e.to_string(), status_code))?;
+                if n == 0 {
+                    break;
+                }
+                if !on_chunk(&buf[..n]) {
+                    break;
+                }
+            }
+        }
+        return Ok(());
+    }
+
+    Err(("Too many HTTP redirects".to_string(), 310))
 }

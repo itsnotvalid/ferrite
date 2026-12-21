@@ -175,12 +175,35 @@ int32_t ferrite_media_session_select_audio_track(
     FerriteMediaSessionHandle *handle,
     size_t track_index
 );
+char *ferrite_media_session_subtitle_tracks_json(const FerriteMediaSessionHandle *handle);
+int32_t ferrite_media_session_select_subtitle_track(
+    FerriteMediaSessionHandle *handle,
+    int32_t track_index
+);
+int32_t ferrite_media_session_register_external_subtitle(
+    FerriteMediaSessionHandle *handle,
+    const char *label,
+    const char *language,
+    const char *format_code
+);
+int32_t ferrite_media_session_push_subtitle_text(
+    FerriteMediaSessionHandle *handle,
+    const char *raw_utf8,
+    int64_t base_pts_90k
+);
+char *ferrite_media_session_poll_subtitles_json(FerriteMediaSessionHandle *handle);
 void ferrite_media_session_free(FerriteMediaSessionHandle *handle);
 
-// Native UDP / RTP Multicast & Unicast Socket Session
+// Native UDP / RTP Multicast & Unicast Socket Session (IPv4 & IPv6)
 FerriteUdpSessionHandle *ferrite_udp_session_start(
     const char *udp_or_rtp_url,
     double target_buffer_ms,
+    FerriteMediaCallbacks callbacks
+);
+FerriteUdpSessionHandle *ferrite_udp_session_start_with_ip_stack(
+    const char *udp_or_rtp_url,
+    double target_buffer_ms,
+    const char *ip_stack_mode,
     FerriteMediaCallbacks callbacks
 );
 float ferrite_udp_session_recommended_rate(
@@ -194,6 +217,12 @@ int32_t ferrite_udp_session_select_audio_track(
     FerriteUdpSessionHandle *handle,
     size_t track_index
 );
+char *ferrite_udp_session_subtitle_tracks_json(const FerriteUdpSessionHandle *handle);
+int32_t ferrite_udp_session_select_subtitle_track(
+    FerriteUdpSessionHandle *handle,
+    int32_t track_index
+);
+char *ferrite_udp_session_poll_subtitles_json(FerriteUdpSessionHandle *handle);
 void ferrite_udp_session_stop(FerriteUdpSessionHandle *handle);
 
 // HLS Manifest & Sliding-Window Live Segment Session
@@ -210,6 +239,10 @@ char *ferrite_hls_session_ingest_with_hdr_json(
     const char *manifest_text,
     uint64_t max_bandwidth_bps,
     const char *hdr_preference
+);
+char *ferrite_hls_parse_subtitles_json(
+    const char *manifest_url,
+    const char *manifest_text
 );
 void ferrite_hls_session_free(FerriteHlsSessionHandle *handle);
 
@@ -332,6 +365,50 @@ char *ferrite_mcp_server_poll_commands_json(FerriteMcpServerHandle *mcp);
 void ferrite_mcp_server_update_status_json(
     FerriteMcpServerHandle *mcp,
     const char *status_json
+);
+
+// Dual-Stack IPv4/IPv6 Smart Route Probing, Split-Proxy Selection & Failover
+char *ferrite_smart_route_select_json(
+    FerriteStoreHandle *store,
+    int64_t channel_id,
+    int32_t preferred_idx,
+    uint32_t timeout_ms
+);
+void ferrite_smart_route_report(
+    FerriteStoreHandle *store,
+    const char *url,
+    bool success,
+    uint64_t latency_ms,
+    bool used_proxy
+);
+char *ferrite_smart_route_failover_json(
+    FerriteStoreHandle *store,
+    int64_t channel_id,
+    int32_t failed_idx
+);
+
+// AirPlay, DLNA / UPnP AVTransport & Google Cast Discovery and Remote Playback Control
+char *ferrite_cast_discover_json(
+    FerriteStoreHandle *store,
+    uint32_t timeout_ms
+);
+char *ferrite_cast_add_manual_json(
+    FerriteStoreHandle *store,
+    const char *name,
+    const char *protocol,
+    const char *endpoint
+);
+char *ferrite_cast_start_json(
+    FerriteStoreHandle *store,
+    const char *device_id,
+    const char *stream_url,
+    const char *title,
+    const char *logo_url
+);
+char *ferrite_cast_control_json(
+    FerriteStoreHandle *store,
+    const char *action,
+    float volume
 );
 
 #ifdef __cplusplus

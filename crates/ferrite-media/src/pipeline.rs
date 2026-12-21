@@ -1,10 +1,15 @@
 // SPDX-License-Identifier: LicenseRef-MITNC-1.0
 // Copyright (c) 2026 James Ng
 
+use std::collections::VecDeque;
+
 use crate::audio::{BroadcastAudioFramer, NormalizedAudioFrame};
 use crate::flv::FlvDemuxer;
 use crate::probe::{probe_stream, ContainerFormat, EngineRoute, FallbackReason};
 use crate::rtp_udp::{RtpReorderBuffer, RtpReorderStats};
+use crate::subtitles::{
+    parse_subtitles_auto, SubtitleCue, SubtitleFormat, SubtitleTrackInfo, TeletextSubtitleDecoder,
+};
 use crate::ts::{AudioTrackInfo, DemuxPacket, MpegTsDemuxer, TsDemuxStats};
 use crate::video::{NormalizedVideoFrame, VideoBitstreamNormalizer};
 
@@ -70,6 +75,7 @@ enum ActiveDemuxMode {
 /// - UDP / RTP multicast & unicast datagrams with 16-bit sequence reordering
 /// - 7 HDR electro-optical & dynamic formats (`SDR`, `HLG`, `HDR10`, `HDR10+`, `Dolby Vision`, `HDR Vivid`, `SL-HDR`)
 /// - 15 audio formats + multi-track MPEG-TS PMT audio discovery and live track switching
+/// - Subtitles & Closed Captions (`CEA-608 GA94`, `DVB Teletext`, `DVB Subtitles`, `WebVTT`, `SubRip SRT`)
 pub struct TsMediaSession {
     url: String,
     mode: ActiveDemuxMode,
@@ -77,6 +83,11 @@ pub struct TsMediaSession {
     rtp_reorder: RtpReorderBuffer,
     video_norm: Option<VideoBitstreamNormalizer>,
     audio_framer: BroadcastAudioFramer,
+    teletext_dec: TeletextSubtitleDecoder,
+    pending_subtitles: VecDeque<SubtitleCue>,
+    external_subtitle_tracks: Vec<SubtitleTrackInfo>,
+    subtitles_enabled: bool,
+    selected_unified_sub_idx: Option<usize>,
     rate_ctrl: LiveRateController,
     bytes_received: u64,
     video_frames_emitted: u64,
@@ -84,6 +95,8 @@ pub struct TsMediaSession {
 }
 
 impl TsMediaSession {
+    const MAX_QUEUED_SUBTITLE_CUES: usize = 256;
+
     pub fn new(url: &str, target_buffer_ms: f64) -> Self {
         Self {
             url: url.to_string(),
@@ -92,6 +105,11 @@ impl TsMediaSession {
             rtp_reorder: RtpReorderBuffer::new(16),
             video_norm: None,
             audio_framer: BroadcastAudioFramer::new(),
+            teletext_dec: TeletextSubtitleDecoder::new(888),
+            pending_subtitles: VecDeque::new(),
+            external_subtitle_tracks: Vec::new(),
+            subtitles_enabled: true,
+            selected_unified_sub_idx: Some(0),
             rate_ctrl: LiveRateController::new(target_buffer_ms),
             bytes_received: 0,
             video_frames_emitted: 0,
@@ -118,6 +136,114 @@ impl TsMediaSession {
         } else {
             false
         }
+    }
+
+    /// Returns all discovered subtitle tracks: PMT Teletext/DVB tracks, video-embedded CEA-608 CC1,
+    /// and any registered external/HLS WebVTT or SRT tracks.
+    pub fn subtitle_tracks(&self) -> Vec<SubtitleTrackInfo> {
+        let mut list = self.demuxer.subtitle_tracks().to_vec();
+        if self
+            .video_norm
+            .as_ref()
+            .map_or(false, |vn| vn.has_cea608_captions())
+        {
+            let idx = list.len();
+            list.push(SubtitleTrackInfo {
+                index: idx,
+                pid: 0,
+                format: SubtitleFormat::Cea608,
+                language: None,
+                label: "CC1 · CEA-608 Closed Captions".to_string(),
+                hearing_impaired: true,
+                teletext_page: None,
+            });
+        }
+        for ext in &self.external_subtitle_tracks {
+            let mut tr = ext.clone();
+            tr.index = list.len();
+            list.push(tr);
+        }
+        list
+    }
+
+    pub fn selected_subtitle_track(&self) -> Option<usize> {
+        if !self.subtitles_enabled {
+            None
+        } else {
+            self.selected_unified_sub_idx
+        }
+    }
+
+    /// Selects a subtitle track (`None` disables subtitles; `Some(idx)` enables and switches to `idx`).
+    pub fn select_subtitle_track(&mut self, index: Option<usize>) -> bool {
+        match index {
+            None => {
+                self.subtitles_enabled = false;
+                self.selected_unified_sub_idx = None;
+                let _ = self.demuxer.select_subtitle_track(None);
+                self.pending_subtitles.clear();
+                true
+            }
+            Some(idx) => {
+                self.subtitles_enabled = true;
+                self.selected_unified_sub_idx = Some(idx);
+                let pmt_count = self.demuxer.subtitle_tracks().len();
+                if idx < pmt_count {
+                    if let Some(page) = self.demuxer.subtitle_tracks()[idx].teletext_page {
+                        self.teletext_dec.set_target_page(page);
+                    }
+                    let _ = self.demuxer.select_subtitle_track(Some(idx));
+                }
+                true
+            }
+        }
+    }
+
+    /// Registers an external or HLS `#EXT-X-MEDIA:TYPE=SUBTITLES` track so it appears in `subtitle_tracks()`.
+    pub fn register_external_subtitle_track(
+        &mut self,
+        label: &str,
+        language: Option<&str>,
+        format: SubtitleFormat,
+    ) -> usize {
+        let idx = self.external_subtitle_tracks.len();
+        self.external_subtitle_tracks.push(SubtitleTrackInfo {
+            index: idx,
+            pid: 0,
+            format,
+            language: language.map(|s| s.to_string()),
+            label: label.to_string(),
+            hearing_impaired: false,
+            teletext_page: None,
+        });
+        self.subtitle_tracks().len().saturating_sub(1)
+    }
+
+    /// Parses a WebVTT or SubRip (`.srt`) text segment and queues its synchronized `90 kHz` cues.
+    pub fn push_subtitle_text(&mut self, raw_text: &str, base_pts_90k: i64) -> usize {
+        let cues = parse_subtitles_auto(raw_text, base_pts_90k);
+        let count = cues.len();
+        if self.subtitles_enabled {
+            for cue in cues {
+                self.enqueue_subtitle_cue(cue);
+            }
+        }
+        count
+    }
+
+    /// Drains all newly decoded `SubtitleCue`s since the previous poll.
+    pub fn drain_subtitles(&mut self) -> Vec<SubtitleCue> {
+        self.pending_subtitles.drain(..).collect()
+    }
+
+    fn enqueue_subtitle_cue(&mut self, cue: SubtitleCue) {
+        if !self.subtitles_enabled {
+            return;
+        }
+        if self.pending_subtitles.len() >= Self::MAX_QUEUED_SUBTITLE_CUES {
+            self.pending_subtitles.pop_front();
+        }
+        self.pending_subtitles.push_back(cue);
     }
 
     pub fn notify_segment_boundary(&mut self, discontinuity: bool) {
@@ -239,6 +365,9 @@ impl TsMediaSession {
     }
 
     fn process_ts_packets(&mut self, packets: Vec<DemuxPacket>, events: &mut Vec<PipelineEvent>) {
+        let mut drained_captions = Vec::new();
+        let mut teletext_cues = Vec::new();
+
         for pkt in packets {
             match pkt {
                 DemuxPacket::VideoPes {
@@ -262,6 +391,7 @@ impl TsMediaSession {
                         self.video_frames_emitted += 1;
                         events.push(PipelineEvent::VideoFrame(frame));
                     }
+                    drained_captions.extend(norm.take_captions());
                 }
                 DemuxPacket::AudioPes {
                     codec,
@@ -273,12 +403,32 @@ impl TsMediaSession {
                         events.push(PipelineEvent::AudioFrame(aframe));
                     }
                 }
+                DemuxPacket::SubtitlePes {
+                    format,
+                    pts_90k,
+                    teletext_page,
+                    payload,
+                } => {
+                    if format == SubtitleFormat::Teletext {
+                        if let Some(page) = teletext_page {
+                            self.teletext_dec.set_target_page(page);
+                        }
+                        teletext_cues.extend(self.teletext_dec.push_pes_payload(&payload, pts_90k));
+                    }
+                }
                 DemuxPacket::UnsupportedCodec { description, .. } => {
                     events.push(PipelineEvent::FallbackToNativePlayer(
                         FallbackReason::UnsupportedCodec(description.to_string()),
                     ));
                 }
             }
+        }
+
+        for cue in drained_captions {
+            self.enqueue_subtitle_cue(cue);
+        }
+        for cue in teletext_cues {
+            self.enqueue_subtitle_cue(cue);
         }
     }
 }

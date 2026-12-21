@@ -2,8 +2,30 @@
 // Copyright (c) 2026 James Ng
 
 use std::collections::BTreeMap;
-use std::net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, ToSocketAddrs, UdpSocket};
 use std::time::Duration;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum IpFamilyPreference {
+    #[default]
+    Auto,
+    Ipv4Only,
+    Ipv6Only,
+    PreferIpv6,
+    PreferIpv4,
+}
+
+impl IpFamilyPreference {
+    pub fn from_code(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "ipv4" | "ipv4_only" | "v4" => Self::Ipv4Only,
+            "ipv6" | "ipv6_only" | "v6" => Self::Ipv6Only,
+            "prefer_ipv6" => Self::PreferIpv6,
+            "prefer_ipv4" => Self::PreferIpv4,
+            _ => Self::Auto,
+        }
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UdpEndpoint {
@@ -14,9 +36,13 @@ pub struct UdpEndpoint {
 }
 
 impl UdpEndpoint {
-    /// Parses `udp://@239.255.0.1:5000`, `rtp://239.255.0.1:5000`, `udp://127.0.0.1:9000`,
-    /// or Source-Specific Multicast `udp://10.0.0.1@232.0.1.1:5000`.
+    /// Parses `udp://@239.255.0.1:5000`, `rtp://239.255.0.1:5000`, `udp://[ff0e::1]:5000`,
+    /// or Source-Specific Multicast `udp://10.0.0.1@232.0.1.1:5000` / `udp://[2001:db8::1]@[ff3e::1]:5000`.
     pub fn parse(url: &str) -> Result<Self, String> {
+        Self::parse_with_family(url, IpFamilyPreference::Auto)
+    }
+
+    pub fn parse_with_family(url: &str, family: IpFamilyPreference) -> Result<Self, String> {
         let trimmed = url.trim();
         let (is_rtp_hint, rest) = if let Some(r) = trimmed.strip_prefix("rtp://") {
             (true, r)
@@ -30,7 +56,8 @@ impl UdpEndpoint {
         let (ssm_source, host_port) = match authority.split_once('@') {
             Some(("", hp)) => (None, hp),
             Some((src_str, hp)) => {
-                let src_ip = src_str
+                let clean_src = src_str.trim_start_matches('[').trim_end_matches(']');
+                let src_ip = clean_src
                     .parse::<IpAddr>()
                     .map_err(|_| format!("Invalid SSM source IP '{}'", src_str))?;
                 (Some(src_ip), hp)
@@ -38,9 +65,42 @@ impl UdpEndpoint {
             None => (None, authority),
         };
 
-        let addr: SocketAddr = host_port
-            .parse()
-            .map_err(|_| format!("Invalid UDP/RTP host:port '{}'", host_port))?;
+        let addr: SocketAddr = if let Ok(direct) = host_port.parse::<SocketAddr>() {
+            match (family, direct) {
+                (IpFamilyPreference::Ipv4Only, SocketAddr::V6(_)) => {
+                    return Err("IPv6 UDP/RTP address blocked by ipv4_only network policy".to_string());
+                }
+                (IpFamilyPreference::Ipv6Only, SocketAddr::V4(_)) => {
+                    return Err("IPv4 UDP/RTP address blocked by ipv6_only network policy".to_string());
+                }
+                _ => direct,
+            }
+        } else {
+            let resolved: Vec<SocketAddr> = host_port
+                .to_socket_addrs()
+                .map_err(|_| format!("Failed to resolve UDP/RTP endpoint '{}'", host_port))?
+                .collect();
+            let pick = match family {
+                IpFamilyPreference::Ipv4Only => resolved.iter().find(|a| a.is_ipv4()).copied(),
+                IpFamilyPreference::Ipv6Only => resolved.iter().find(|a| a.is_ipv6()).copied(),
+                IpFamilyPreference::PreferIpv6 | IpFamilyPreference::Auto => resolved
+                    .iter()
+                    .find(|a| a.is_ipv6())
+                    .or_else(|| resolved.first())
+                    .copied(),
+                IpFamilyPreference::PreferIpv4 => resolved
+                    .iter()
+                    .find(|a| a.is_ipv4())
+                    .or_else(|| resolved.first())
+                    .copied(),
+            };
+            pick.ok_or_else(|| {
+                format!(
+                    "No matching {:?} address resolved for UDP/RTP '{}'",
+                    family, host_port
+                )
+            })?
+        };
 
         Ok(Self {
             is_rtp_hint,
@@ -58,7 +118,7 @@ impl UdpEndpoint {
             }
             IpAddr::V4(v4) => SocketAddr::new(IpAddr::V4(v4), self.port),
             IpAddr::V6(v6) if v6.is_multicast() => {
-                SocketAddr::new(IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED), self.port)
+                SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), self.port)
             }
             IpAddr::V6(v6) => SocketAddr::new(IpAddr::V6(v6), self.port),
         };

@@ -14,11 +14,15 @@ use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 
 use ferrite_core::json::{parse_json, push_json_opt_str, push_json_str, JsonValue};
-use ferrite_core::{build_xtream_api_urls, run_stdio_proxy, CatalogStore, McpServer};
+use ferrite_core::{
+    build_xtream_api_urls, run_stdio_proxy, CastManager, CastProtocol, CatalogStore, IpStackMode,
+    McpServer, SmartRouter,
+};
 use ferrite_media::{
-    parse_hls_manifest, probe_stream, select_best_variant_with_hdr, AudioTrackInfo,
-    ContainerFormat, EngineRoute, HdrPreference, HlsLiveTracker, HlsManifest, LiveRateController,
-    PipelineEvent, TsMediaSession, UdpEndpoint, VideoFormat,
+    parse_hls_manifest, parse_hls_subtitle_renditions, probe_stream, select_best_variant_with_hdr,
+    AudioTrackInfo, ContainerFormat, EngineRoute, HdrPreference, HlsLiveTracker, HlsManifest,
+    IpFamilyPreference, LiveRateController, PipelineEvent, SubtitleCue, SubtitleFormat,
+    SubtitleTrackInfo, TsMediaSession, UdpEndpoint, VideoFormat,
 };
 
 pub const FERRITE_VIDEO_CODEC_H264: u32 = 1;
@@ -57,6 +61,8 @@ pub const FERRITE_ROUTE_RUST_UDP_RTP: i32 = 4;
 
 pub struct FerriteStoreHandle {
     store: Arc<Mutex<CatalogStore>>,
+    router: SmartRouter,
+    cast: CastManager,
 }
 
 pub struct FerriteMcpServerHandle {
@@ -77,6 +83,9 @@ pub struct FerriteUdpSessionHandle {
     shared_stats: Arc<Mutex<FerriteDemuxStats>>,
     shared_tracks: Arc<Mutex<(usize, Vec<AudioTrackInfo>)>>,
     pending_track_select: Arc<Mutex<Option<usize>>>,
+    shared_sub_tracks: Arc<Mutex<(Option<usize>, Vec<SubtitleTrackInfo>)>>,
+    pending_sub_select: Arc<Mutex<Option<Option<usize>>>>,
+    shared_sub_cues: Arc<Mutex<Vec<SubtitleCue>>>,
     rate_ctrl: Mutex<LiveRateController>,
     worker: Option<JoinHandle<()>>,
 }
@@ -235,6 +244,271 @@ pub(crate) fn serialize_audio_tracks_json(selected_idx: usize, tracks: &[AudioTr
         out.push('}');
     }
     out.push_str("]}");
+    out
+}
+
+pub(crate) fn parse_subtitle_format_code(raw: &str) -> SubtitleFormat {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "cea608" | "cc" | "608" => SubtitleFormat::Cea608,
+        "teletext" | "ttx" => SubtitleFormat::Teletext,
+        "dvb" | "dvb_sub" | "dvbsub" => SubtitleFormat::DvbSubtitles,
+        "srt" | "subrip" => SubtitleFormat::SubRip,
+        _ => SubtitleFormat::WebVtt,
+    }
+}
+
+pub(crate) fn serialize_subtitle_tracks_json(
+    selected_idx: Option<usize>,
+    tracks: &[SubtitleTrackInfo],
+) -> String {
+    let mut out = String::from("{\"selectedIndex\":");
+    match selected_idx {
+        Some(idx) => out.push_str(&idx.to_string()),
+        None => out.push_str("-1"),
+    }
+    out.push_str(",\"tracks\":[");
+    for (i, t) in tracks.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        out.push_str("{\"index\":");
+        out.push_str(&t.index.to_string());
+        out.push_str(",\"pid\":");
+        out.push_str(&t.pid.to_string());
+        out.push_str(",\"formatId\":");
+        out.push_str(&t.format.ffi_id().to_string());
+        out.push_str(",\"format\":");
+        push_json_str(&mut out, t.format.display_name());
+        out.push_str(",\"language\":");
+        push_json_opt_str(&mut out, t.language.as_deref());
+        out.push_str(",\"label\":");
+        push_json_str(&mut out, &t.label);
+        out.push_str(",\"hearingImpaired\":");
+        out.push_str(if t.hearing_impaired { "true" } else { "false" });
+        out.push_str(",\"teletextPage\":");
+        match t.teletext_page {
+            Some(p) => out.push_str(&p.to_string()),
+            None => out.push_str("null"),
+        }
+        out.push('}');
+    }
+    out.push_str("]}");
+    out
+}
+
+pub(crate) fn serialize_subtitle_cues_json(cues: &[SubtitleCue]) -> String {
+    if cues.is_empty() {
+        return "[]".to_string();
+    }
+    let mut out = String::from("[");
+    for (i, c) in cues.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        let start_ms = c.start_pts_90k / 90;
+        let end_ms = c.end_pts_90k / 90;
+        out.push_str("{\"startMs\":");
+        out.push_str(&start_ms.to_string());
+        out.push_str(",\"endMs\":");
+        out.push_str(&end_ms.to_string());
+        out.push_str(",\"startPts90k\":");
+        out.push_str(&c.start_pts_90k.to_string());
+        out.push_str(",\"endPts90k\":");
+        out.push_str(&c.end_pts_90k.to_string());
+        out.push_str(",\"text\":");
+        push_json_str(&mut out, &c.text);
+        out.push_str(",\"format\":");
+        push_json_str(&mut out, c.format.display_name());
+        out.push('}');
+    }
+    out.push(']');
+    out
+}
+
+pub(crate) fn serialize_hls_subtitles_json(base_url: &str, body: &str) -> String {
+    let rends = parse_hls_subtitle_renditions(base_url, body);
+    if rends.is_empty() {
+        return "[]".to_string();
+    }
+    let mut out = String::from("[");
+    for (i, r) in rends.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        out.push_str("{\"groupId\":");
+        push_json_str(&mut out, &r.group_id);
+        out.push_str(",\"name\":");
+        push_json_str(&mut out, &r.name);
+        out.push_str(",\"language\":");
+        push_json_opt_str(&mut out, r.language.as_deref());
+        out.push_str(",\"isDefault\":");
+        out.push_str(if r.is_default { "true" } else { "false" });
+        out.push_str(",\"isForced\":");
+        out.push_str(if r.is_forced { "true" } else { "false" });
+        out.push_str(",\"uri\":");
+        push_json_str(&mut out, &r.uri);
+        out.push('}');
+    }
+    out.push(']');
+    out
+}
+
+pub(crate) fn smart_route_select_json_str(
+    store_arc: &Arc<Mutex<CatalogStore>>,
+    router: &SmartRouter,
+    channel_id: i64,
+    preferred_idx: i32,
+    timeout_ms: u32,
+) -> Result<String, String> {
+    let (routes, settings) = {
+        let guard = store_arc
+            .lock()
+            .map_err(|_| "store_poisoned".to_string())?;
+        let r = guard
+            .get_channel_streams(channel_id)
+            .map_err(|e| e.to_string())?;
+        let s = guard.get_settings().unwrap_or_default();
+        (r, s)
+    };
+    if routes.is_empty() {
+        return Err("no_stream_routes".to_string());
+    }
+    let pref = (preferred_idx.max(0) as usize).min(routes.len() - 1);
+    let policy = settings.network_policy();
+
+    let sel = if policy.smart_routing && timeout_ms > 0 {
+        router
+            .select_and_probe_route(&routes, pref, &policy, u64::from(timeout_ms))
+            .unwrap_or_else(|| ferrite_core::SmartRouteSelection {
+                selected_index: pref,
+                url: routes[pref].url.clone(),
+                via_proxy: policy.proxy.is_some()
+                    && policy.proxy_mode != ferrite_core::ProxyRoutingMode::Off,
+                proxy_url: policy.proxy.as_ref().map(|p| p.to_url_string()),
+                ip_family: policy.ip_stack.as_code(),
+                latency_ms: 0,
+            })
+    } else {
+        let idx = router
+            .rank_route_indices(&routes, pref)
+            .into_iter()
+            .next()
+            .unwrap_or(pref);
+        let via_proxy = policy.proxy.is_some()
+            && match policy.proxy_mode {
+                ferrite_core::ProxyRoutingMode::Off => false,
+                ferrite_core::ProxyRoutingMode::All => true,
+                ferrite_core::ProxyRoutingMode::Smart => ferrite_core::ParsedHttpUrl::parse(&routes[idx].url)
+                    .ok()
+                    .map_or(false, |u| router.host_prefers_proxy(&u.host)),
+            };
+        ferrite_core::SmartRouteSelection {
+            selected_index: idx,
+            url: routes[idx].url.clone(),
+            via_proxy,
+            proxy_url: if via_proxy {
+                policy.proxy.as_ref().map(|p| p.to_url_string())
+            } else {
+                None
+            },
+            ip_family: policy.ip_stack.as_code(),
+            latency_ms: 0,
+        }
+    };
+
+    let picked = &routes[sel.selected_index.min(routes.len() - 1)];
+    let mut out = String::from("{\"selectedIndex\":");
+    out.push_str(&sel.selected_index.to_string());
+    out.push_str(",\"url\":");
+    push_json_str(&mut out, &sel.url);
+    out.push_str(",\"label\":");
+    push_json_opt_str(&mut out, picked.label.as_deref());
+    out.push_str(",\"userAgent\":");
+    push_json_opt_str(&mut out, picked.user_agent.as_deref());
+    out.push_str(",\"referer\":");
+    push_json_opt_str(&mut out, picked.referer.as_deref());
+    out.push_str(",\"viaProxy\":");
+    out.push_str(if sel.via_proxy { "true" } else { "false" });
+    out.push_str(",\"proxyUrl\":");
+    push_json_opt_str(&mut out, sel.proxy_url.as_deref());
+    out.push_str(",\"ipFamily\":");
+    push_json_str(&mut out, sel.ip_family);
+    out.push_str(",\"ipStackMode\":");
+    push_json_str(&mut out, &settings.ip_stack_mode);
+    out.push_str(",\"proxyMode\":");
+    push_json_str(&mut out, &settings.proxy_mode);
+    out.push_str(",\"latencyMs\":");
+    out.push_str(&sel.latency_ms.to_string());
+    out.push('}');
+    Ok(out)
+}
+
+pub(crate) fn smart_route_failover_json_str(
+    store_arc: &Arc<Mutex<CatalogStore>>,
+    router: &SmartRouter,
+    channel_id: i64,
+    failed_idx: i32,
+) -> Result<String, String> {
+    let routes = {
+        let guard = store_arc
+            .lock()
+            .map_err(|_| "store_poisoned".to_string())?;
+        guard
+            .get_channel_streams(channel_id)
+            .map_err(|e| e.to_string())?
+    };
+    if routes.is_empty() {
+        return Ok("{\"selectedIndex\":-1}".to_string());
+    }
+    let fidx = (failed_idx.max(0) as usize).min(routes.len() - 1);
+    match router.next_failover_route(&routes, fidx) {
+        Some(next_idx) => {
+            let r = &routes[next_idx];
+            let mut out = String::from("{\"selectedIndex\":");
+            out.push_str(&next_idx.to_string());
+            out.push_str(",\"url\":");
+            push_json_str(&mut out, &r.url);
+            out.push_str(",\"label\":");
+            push_json_opt_str(&mut out, r.label.as_deref());
+            out.push_str(",\"userAgent\":");
+            push_json_opt_str(&mut out, r.user_agent.as_deref());
+            out.push_str(",\"referer\":");
+            push_json_opt_str(&mut out, r.referer.as_deref());
+            out.push('}');
+            Ok(out)
+        }
+        None => Ok("{\"selectedIndex\":-1}".to_string()),
+    }
+}
+
+pub(crate) fn cast_discover_json_str(
+    store_arc: &Arc<Mutex<CatalogStore>>,
+    cast: &CastManager,
+    timeout_ms: u32,
+) -> String {
+    let ip_stack = store_arc
+        .lock()
+        .ok()
+        .and_then(|g| g.get_settings().ok())
+        .map(|s| IpStackMode::from_code(&s.ip_stack_mode))
+        .unwrap_or(IpStackMode::Auto);
+
+    let devices = if timeout_ms > 0 {
+        cast.discover(u64::from(timeout_ms), ip_stack)
+    } else {
+        cast.list_cached_devices()
+    };
+    let sess = cast.session_state();
+    let mut out = String::from("{\"devices\":[");
+    for (i, d) in devices.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        d.to_json(&mut out);
+    }
+    out.push_str("],\"session\":");
+    sess.to_json(&mut out);
+    out.push('}');
     out
 }
 
@@ -425,6 +699,102 @@ pub unsafe extern "C" fn ferrite_media_session_select_audio_track(
 }
 
 #[no_mangle]
+pub unsafe extern "C" fn ferrite_media_session_subtitle_tracks_json(
+    handle: *const FerriteMediaSessionHandle,
+) -> *mut c_char {
+    if handle.is_null() {
+        return into_c_string("{\"selectedIndex\":-1,\"tracks\":[]}".to_string());
+    }
+    catch_unwind(AssertUnwindSafe(|| {
+        let s = &(*handle).session;
+        let tracks = s.subtitle_tracks();
+        into_c_string(serialize_subtitle_tracks_json(
+            s.selected_subtitle_track(),
+            &tracks,
+        ))
+    }))
+    .unwrap_or_else(|_| json_error("panic_in_subtitle_tracks"))
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn ferrite_media_session_select_subtitle_track(
+    handle: *mut FerriteMediaSessionHandle,
+    track_index: i32,
+) -> i32 {
+    if handle.is_null() {
+        return -1;
+    }
+    catch_unwind(AssertUnwindSafe(|| {
+        let sel = if track_index < 0 {
+            None
+        } else {
+            Some(track_index as usize)
+        };
+        if (*handle).session.select_subtitle_track(sel) {
+            0
+        } else {
+            -1
+        }
+    }))
+    .unwrap_or(-2)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn ferrite_media_session_register_external_subtitle(
+    handle: *mut FerriteMediaSessionHandle,
+    label: *const c_char,
+    language: *const c_char,
+    format_code: *const c_char,
+) -> i32 {
+    if handle.is_null() {
+        return -1;
+    }
+    catch_unwind(AssertUnwindSafe(|| {
+        let lbl = opt_cstr(label).unwrap_or("Subtitles");
+        let lang = opt_cstr(language).filter(|s| !s.is_empty());
+        let fmt = opt_cstr(format_code)
+            .map(parse_subtitle_format_code)
+            .unwrap_or(SubtitleFormat::WebVtt);
+        (*handle)
+            .session
+            .register_external_subtitle_track(lbl, lang, fmt) as i32
+    }))
+    .unwrap_or(-2)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn ferrite_media_session_push_subtitle_text(
+    handle: *mut FerriteMediaSessionHandle,
+    raw_utf8: *const c_char,
+    base_pts_90k: i64,
+) -> i32 {
+    if handle.is_null() {
+        return -1;
+    }
+    catch_unwind(AssertUnwindSafe(|| {
+        let Some(txt) = opt_cstr(raw_utf8) else {
+            return 0;
+        };
+        (*handle).session.push_subtitle_text(txt, base_pts_90k) as i32
+    }))
+    .unwrap_or(-2)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn ferrite_media_session_poll_subtitles_json(
+    handle: *mut FerriteMediaSessionHandle,
+) -> *mut c_char {
+    if handle.is_null() {
+        return into_c_string("[]".to_string());
+    }
+    catch_unwind(AssertUnwindSafe(|| {
+        let cues = (*handle).session.drain_subtitles();
+        into_c_string(serialize_subtitle_cues_json(&cues))
+    }))
+    .unwrap_or_else(|_| into_c_string("[]".to_string()))
+}
+
+#[no_mangle]
 pub unsafe extern "C" fn ferrite_media_session_free(handle: *mut FerriteMediaSessionHandle) {
     if !handle.is_null() {
         let _ = catch_unwind(AssertUnwindSafe(|| {
@@ -445,7 +815,7 @@ fn snapshot_session_stats(session: &TsMediaSession) -> FerriteDemuxStats {
     }
 }
 
-// MARK: - Native UDP / RTP Multicast & Unicast Socket Worker
+// MARK: - Native UDP / RTP Multicast & Unicast Socket Worker (IPv4 & IPv6)
 
 #[no_mangle]
 pub unsafe extern "C" fn ferrite_udp_session_start(
@@ -453,20 +823,40 @@ pub unsafe extern "C" fn ferrite_udp_session_start(
     target_buffer_ms: f64,
     callbacks: FerriteMediaCallbacks,
 ) -> *mut FerriteUdpSessionHandle {
+    ferrite_udp_session_start_with_ip_stack(udp_or_rtp_url, target_buffer_ms, ptr::null(), callbacks)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn ferrite_udp_session_start_with_ip_stack(
+    udp_or_rtp_url: *const c_char,
+    target_buffer_ms: f64,
+    ip_stack_mode: *const c_char,
+    callbacks: FerriteMediaCallbacks,
+) -> *mut FerriteUdpSessionHandle {
     catch_unwind(AssertUnwindSafe(|| {
         let url_str = opt_cstr(udp_or_rtp_url)?.to_string();
-        let endpoint = UdpEndpoint::parse(&url_str).ok()?;
+        let family = opt_cstr(ip_stack_mode)
+            .map(IpFamilyPreference::from_code)
+            .unwrap_or(IpFamilyPreference::Auto);
+        let endpoint = UdpEndpoint::parse_with_family(&url_str, family).ok()?;
         let sock = endpoint.bind_socket().ok()?;
 
         let stop_flag = Arc::new(AtomicBool::new(false));
         let shared_stats = Arc::new(Mutex::new(FerriteDemuxStats::default()));
         let shared_tracks = Arc::new(Mutex::new((0usize, Vec::<AudioTrackInfo>::new())));
         let pending_track_select = Arc::new(Mutex::new(None::<usize>));
+        let shared_sub_tracks =
+            Arc::new(Mutex::new((Some(0usize), Vec::<SubtitleTrackInfo>::new())));
+        let pending_sub_select = Arc::new(Mutex::new(None::<Option<usize>>));
+        let shared_sub_cues = Arc::new(Mutex::new(Vec::<SubtitleCue>::new()));
 
         let worker_stop = Arc::clone(&stop_flag);
         let worker_stats = Arc::clone(&shared_stats);
         let worker_tracks = Arc::clone(&shared_tracks);
         let worker_select = Arc::clone(&pending_track_select);
+        let worker_sub_tracks = Arc::clone(&shared_sub_tracks);
+        let worker_sub_select = Arc::clone(&pending_sub_select);
+        let worker_sub_cues = Arc::clone(&shared_sub_cues);
         let cbs = callbacks;
 
         let worker = thread::Builder::new()
@@ -479,6 +869,11 @@ pub unsafe extern "C" fn ferrite_udp_session_start(
                     if let Ok(mut pending) = worker_select.lock() {
                         if let Some(idx) = pending.take() {
                             let _ = session.select_audio_track(idx);
+                        }
+                    }
+                    if let Ok(mut pending_sub) = worker_sub_select.lock() {
+                        if let Some(sel) = pending_sub.take() {
+                            let _ = session.select_subtitle_track(sel);
                         }
                     }
                     match sock.recv(&mut recv_buf) {
@@ -494,6 +889,22 @@ pub unsafe extern "C" fn ferrite_udp_session_start(
                                 tr.0 = session.selected_audio_track();
                                 if tr.1.len() != session.audio_tracks().len() {
                                     tr.1 = session.audio_tracks().to_vec();
+                                }
+                            }
+                            let subs = session.subtitle_tracks();
+                            if let Ok(mut stracks) = worker_sub_tracks.lock() {
+                                stracks.0 = session.selected_subtitle_track();
+                                if stracks.1.len() != subs.len() {
+                                    stracks.1 = subs;
+                                }
+                            }
+                            let cues = session.drain_subtitles();
+                            if !cues.is_empty() {
+                                if let Ok(mut sc) = worker_sub_cues.lock() {
+                                    if sc.len() > 256 {
+                                        sc.drain(..128);
+                                    }
+                                    sc.extend(cues);
                                 }
                             }
                         }
@@ -517,6 +928,9 @@ pub unsafe extern "C" fn ferrite_udp_session_start(
             shared_stats,
             shared_tracks,
             pending_track_select,
+            shared_sub_tracks,
+            pending_sub_select,
+            shared_sub_cues,
             rate_ctrl: Mutex::new(LiveRateController::new(target_buffer_ms)),
             worker: Some(worker),
         })))
@@ -596,6 +1010,68 @@ pub unsafe extern "C" fn ferrite_udp_session_select_audio_track(
         }
     }))
     .unwrap_or(-2)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn ferrite_udp_session_subtitle_tracks_json(
+    handle: *const FerriteUdpSessionHandle,
+) -> *mut c_char {
+    if handle.is_null() {
+        return into_c_string("{\"selectedIndex\":-1,\"tracks\":[]}".to_string());
+    }
+    catch_unwind(AssertUnwindSafe(|| {
+        if let Ok(g) = (*handle).shared_sub_tracks.lock() {
+            into_c_string(serialize_subtitle_tracks_json(g.0, &g.1))
+        } else {
+            into_c_string("{\"selectedIndex\":-1,\"tracks\":[]}".to_string())
+        }
+    }))
+    .unwrap_or_else(|_| json_error("panic_in_udp_subtitle_tracks"))
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn ferrite_udp_session_select_subtitle_track(
+    handle: *mut FerriteUdpSessionHandle,
+    track_index: i32,
+) -> i32 {
+    if handle.is_null() {
+        return -1;
+    }
+    catch_unwind(AssertUnwindSafe(|| {
+        let sel = if track_index < 0 {
+            None
+        } else {
+            Some(track_index as usize)
+        };
+        if let Ok(mut g) = (*handle).pending_sub_select.lock() {
+            *g = Some(sel);
+            0
+        } else {
+            -1
+        }
+    }))
+    .unwrap_or(-2)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn ferrite_udp_session_poll_subtitles_json(
+    handle: *mut FerriteUdpSessionHandle,
+) -> *mut c_char {
+    if handle.is_null() {
+        return into_c_string("[]".to_string());
+    }
+    catch_unwind(AssertUnwindSafe(|| {
+        if let Ok(mut g) = (*handle).shared_sub_cues.lock() {
+            if g.is_empty() {
+                return into_c_string("[]".to_string());
+            }
+            let drained: Vec<SubtitleCue> = g.drain(..).collect();
+            into_c_string(serialize_subtitle_cues_json(&drained))
+        } else {
+            into_c_string("[]".to_string())
+        }
+    }))
+    .unwrap_or_else(|_| into_c_string("[]".to_string()))
 }
 
 #[no_mangle]
@@ -798,6 +1274,21 @@ pub unsafe extern "C" fn ferrite_hls_session_ingest_with_hdr_json(
 }
 
 #[no_mangle]
+pub unsafe extern "C" fn ferrite_hls_parse_subtitles_json(
+    manifest_url: *const c_char,
+    manifest_text: *const c_char,
+) -> *mut c_char {
+    catch_unwind(|| {
+        let base_url = opt_cstr(manifest_url).unwrap_or("");
+        let Some(body) = opt_cstr(manifest_text) else {
+            return into_c_string("[]".to_string());
+        };
+        into_c_string(serialize_hls_subtitles_json(base_url, body))
+    })
+    .unwrap_or_else(|_| into_c_string("[]".to_string()))
+}
+
+#[no_mangle]
 pub unsafe extern "C" fn ferrite_hls_session_free(handle: *mut FerriteHlsSessionHandle) {
     if !handle.is_null() {
         let _ = catch_unwind(AssertUnwindSafe(|| {
@@ -842,6 +1333,8 @@ pub unsafe extern "C" fn ferrite_store_open(db_path: *const c_char) -> *mut Ferr
         let store = CatalogStore::open(Path::new(path_str)).ok()?;
         Some(Box::into_raw(Box::new(FerriteStoreHandle {
             store: Arc::new(Mutex::new(store)),
+            router: SmartRouter::new(),
+            cast: CastManager::new(),
         })))
     })
     .ok()
@@ -855,6 +1348,8 @@ pub unsafe extern "C" fn ferrite_store_open_in_memory() -> *mut FerriteStoreHand
         let store = CatalogStore::open_in_memory().ok()?;
         Some(Box::into_raw(Box::new(FerriteStoreHandle {
             store: Arc::new(Mutex::new(store)),
+            router: SmartRouter::new(),
+            cast: CastManager::new(),
         })))
     })
     .ok()
@@ -1567,7 +2062,9 @@ pub unsafe extern "C" fn ferrite_mcp_server_start(
     }
     catch_unwind(AssertUnwindSafe(|| {
         let shared = Arc::clone(&(*store).store);
-        let server = McpServer::start_with_shared_store(shared, port, allow_lan).ok()?;
+        let cast = (*store).cast.clone();
+        let server =
+            McpServer::start_with_shared_store_and_cast(shared, cast, port, allow_lan).ok()?;
         Some(Box::into_raw(Box::new(FerriteMcpServerHandle { server })))
     }))
     .ok()
@@ -1632,6 +2129,167 @@ pub unsafe extern "C" fn ferrite_mcp_server_update_status_json(
             (*mcp).server.update_player_status_json(raw);
         }
     }));
+}
+
+// MARK: - Smart Routing & AirPlay / DLNA / Google Cast C-ABI
+
+#[no_mangle]
+pub unsafe extern "C" fn ferrite_smart_route_select_json(
+    store: *mut FerriteStoreHandle,
+    channel_id: i64,
+    preferred_idx: i32,
+    timeout_ms: u32,
+) -> *mut c_char {
+    if store.is_null() {
+        return json_error("null_store");
+    }
+    catch_unwind(AssertUnwindSafe(|| {
+        let h = &*store;
+        match smart_route_select_json_str(&h.store, &h.router, channel_id, preferred_idx, timeout_ms)
+        {
+            Ok(json) => into_c_string(json),
+            Err(e) => json_error(&e),
+        }
+    }))
+    .unwrap_or_else(|_| json_error("panic_in_smart_route_select"))
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn ferrite_smart_route_report(
+    store: *mut FerriteStoreHandle,
+    url: *const c_char,
+    success: bool,
+    latency_ms: u64,
+    used_proxy: bool,
+) {
+    if store.is_null() {
+        return;
+    }
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        if let Some(u) = opt_cstr(url) {
+            (*store)
+                .router
+                .record_route_result(u, success, latency_ms, used_proxy, "—");
+        }
+    }));
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn ferrite_smart_route_failover_json(
+    store: *mut FerriteStoreHandle,
+    channel_id: i64,
+    failed_idx: i32,
+) -> *mut c_char {
+    if store.is_null() {
+        return json_error("null_store");
+    }
+    catch_unwind(AssertUnwindSafe(|| {
+        let h = &*store;
+        match smart_route_failover_json_str(&h.store, &h.router, channel_id, failed_idx) {
+            Ok(json) => into_c_string(json),
+            Err(e) => json_error(&e),
+        }
+    }))
+    .unwrap_or_else(|_| json_error("panic_in_smart_route_failover"))
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn ferrite_cast_discover_json(
+    store: *mut FerriteStoreHandle,
+    timeout_ms: u32,
+) -> *mut c_char {
+    if store.is_null() {
+        return json_error("null_store");
+    }
+    catch_unwind(AssertUnwindSafe(|| {
+        let h = &*store;
+        into_c_string(cast_discover_json_str(&h.store, &h.cast, timeout_ms))
+    }))
+    .unwrap_or_else(|_| json_error("panic_in_cast_discover"))
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn ferrite_cast_add_manual_json(
+    store: *mut FerriteStoreHandle,
+    name: *const c_char,
+    protocol: *const c_char,
+    endpoint: *const c_char,
+) -> *mut c_char {
+    if store.is_null() {
+        return json_error("null_store");
+    }
+    catch_unwind(AssertUnwindSafe(|| {
+        let nm = opt_cstr(name).unwrap_or("");
+        let proto = CastProtocol::from_code(opt_cstr(protocol).unwrap_or("dlna"));
+        let Some(ep) = opt_cstr(endpoint).filter(|s| !s.trim().is_empty()) else {
+            return json_error("empty_cast_endpoint");
+        };
+        match (*store).cast.add_manual_device(nm, proto, ep, 0) {
+            Ok(dev) => {
+                let mut out = String::new();
+                dev.to_json(&mut out);
+                into_c_string(out)
+            }
+            Err(e) => json_error(&e),
+        }
+    }))
+    .unwrap_or_else(|_| json_error("panic_in_cast_add_manual"))
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn ferrite_cast_start_json(
+    store: *mut FerriteStoreHandle,
+    device_id: *const c_char,
+    stream_url: *const c_char,
+    title: *const c_char,
+    logo_url: *const c_char,
+) -> *mut c_char {
+    if store.is_null() {
+        return json_error("null_store");
+    }
+    catch_unwind(AssertUnwindSafe(|| {
+        let Some(dev_id) = opt_cstr(device_id).filter(|s| !s.trim().is_empty()) else {
+            return json_error("empty_device_id");
+        };
+        let Some(url) = opt_cstr(stream_url).filter(|s| !s.trim().is_empty()) else {
+            return json_error("empty_stream_url");
+        };
+        let ttl = opt_cstr(title).unwrap_or("Ferrite Live Stream");
+        let logo = opt_cstr(logo_url).filter(|s| !s.is_empty());
+        match (*store).cast.cast_stream(dev_id, url, ttl, logo) {
+            Ok(st) => {
+                let mut out = String::new();
+                st.to_json(&mut out);
+                into_c_string(out)
+            }
+            Err(e) => json_error(&e),
+        }
+    }))
+    .unwrap_or_else(|_| json_error("panic_in_cast_start"))
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn ferrite_cast_control_json(
+    store: *mut FerriteStoreHandle,
+    action: *const c_char,
+    volume: f32,
+) -> *mut c_char {
+    if store.is_null() {
+        return json_error("null_store");
+    }
+    catch_unwind(AssertUnwindSafe(|| {
+        let act = opt_cstr(action).unwrap_or("status");
+        let vol_opt = if volume >= 0.0 { Some(volume) } else { None };
+        match (*store).cast.control(act, vol_opt) {
+            Ok(st) => {
+                let mut out = String::new();
+                st.to_json(&mut out);
+                into_c_string(out)
+            }
+            Err(e) => json_error(&e),
+        }
+    }))
+    .unwrap_or_else(|_| json_error("panic_in_cast_control"))
 }
 
 #[cfg(test)]

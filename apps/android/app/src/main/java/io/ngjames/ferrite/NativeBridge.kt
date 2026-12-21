@@ -49,6 +49,7 @@ object NativeBridge {
     const val EVENT_AUDIO_FORMAT = 3
     const val EVENT_AUDIO_SAMPLE = 4
     const val EVENT_FALLBACK = 5
+    const val EVENT_SUBTITLE = 6
 
     @JvmStatic external fun nativeProbeStream(url: String, contentType: String?, initialBytes: ByteArray?): Int
 
@@ -136,10 +137,19 @@ object NativeBridge {
         maxBandwidthBps: Long,
         hdrPreference: String?
     ): String
+    @JvmStatic external fun nativeHlsParseSubtitlesJson(
+        manifestUrl: String,
+        manifestText: String
+    ): String
     @JvmStatic external fun nativeHlsDestroy(hlsHandle: Long)
 
     @JvmStatic external fun nativeSessionCreate(url: String, targetBufferMs: Double): Long
     @JvmStatic external fun nativeSessionStartUdp(udpOrRtpUrl: String, targetBufferMs: Double): Long
+    @JvmStatic external fun nativeSessionStartUdpWithIpStack(
+        udpOrRtpUrl: String,
+        targetBufferMs: Double,
+        ipStackMode: String?
+    ): Long
     @JvmStatic external fun nativeSessionNotifySegment(sessionHandle: Long, discontinuity: Boolean)
     @JvmStatic external fun nativeSessionPush(sessionHandle: Long, chunk: ByteArray, offset: Int, length: Int): Int
     @JvmStatic external fun nativeSessionFlush(sessionHandle: Long): Int
@@ -152,6 +162,19 @@ object NativeBridge {
     @JvmStatic external fun nativeSessionStatsJson(sessionHandle: Long): String
     @JvmStatic external fun nativeSessionGetAudioTracksJson(sessionHandle: Long): String
     @JvmStatic external fun nativeSessionSelectAudioTrack(sessionHandle: Long, trackIndex: Int): Int
+    @JvmStatic external fun nativeSessionGetSubtitleTracksJson(sessionHandle: Long): String
+    @JvmStatic external fun nativeSessionSelectSubtitleTrack(sessionHandle: Long, trackIndex: Int): Int
+    @JvmStatic external fun nativeSessionRegisterExternalSubtitle(
+        sessionHandle: Long,
+        label: String,
+        language: String?,
+        formatCode: String
+    ): Int
+    @JvmStatic external fun nativeSessionPushSubtitleText(
+        sessionHandle: Long,
+        rawUtf8: String,
+        basePts90k: Long
+    ): Int
     @JvmStatic external fun nativeSessionDestroy(sessionHandle: Long)
 
     @JvmStatic external fun nativeStoreGetSettingsJson(storeHandle: Long): String
@@ -162,4 +185,43 @@ object NativeBridge {
     @JvmStatic external fun nativeMcpEndpointUrl(mcpHandle: Long): String
     @JvmStatic external fun nativeMcpPollCommandsJson(mcpHandle: Long): String
     @JvmStatic external fun nativeMcpUpdateStatusJson(mcpHandle: Long, statusJson: String)
+
+    @JvmStatic external fun nativeSmartRouteSelectJson(
+        storeHandle: Long,
+        channelId: Long,
+        preferredIdx: Int,
+        timeoutMs: Int
+    ): String
+    @JvmStatic external fun nativeSmartRouteReport(
+        storeHandle: Long,
+        url: String,
+        success: Boolean,
+        latencyMs: Long,
+        usedProxy: Boolean
+    )
+    @JvmStatic external fun nativeSmartRouteFailoverJson(
+        storeHandle: Long,
+        channelId: Long,
+        failedIdx: Int
+    ): String
+
+    @JvmStatic external fun nativeCastDiscoverJson(storeHandle: Long, timeoutMs: Int): String
+    @JvmStatic external fun nativeCastAddManualJson(
+        storeHandle: Long,
+        name: String,
+        protocol: String,
+        endpoint: String
+    ): String
+    @JvmStatic external fun nativeCastStartJson(
+        storeHandle: Long,
+        deviceId: String,
+        streamUrl: String,
+        title: String,
+        logoUrl: String?
+    ): String
+    @JvmStatic external fun nativeCastControlJson(
+        storeHandle: Long,
+        action: String,
+        volume: Float
+    ): String
 }

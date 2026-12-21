@@ -11,9 +11,28 @@ public final class HybridPlayerCoordinator: Identifiable {
     public let id = UUID()
     public let rustEngine = RustSampleBufferEngine()
     public let avEngine = AVPlayerFallbackEngine()
+    public weak var catalogRef: RustCatalogBridge?
 
     public var enginePreference: EnginePreference = .autoHybrid
     public var hdrPreference: HdrModePreference = .auto
+    public var decodePreference: DecodeModePreference = .auto
+    public var ipStackPreference: IpStackPreference = .auto
+    public var proxyMode: ProxyModePreference = .off
+    public var proxyURL: String = ""
+    public var smartRoutingEnabled: Bool = true
+    public var backgroundPlayOffscreen: Bool = true {
+        didSet { avEngine.setBackgroundPlayAllowed(backgroundPlayOffscreen) }
+    }
+
+    public var subtitlesEnabled: Bool = true
+    public var preferredSubtitleLanguage: String = ""
+    public var subtitleDelayMs: Int = 0
+    public var subtitleScale: Float = 1.0
+    public var subtitleBgOpacity: Float = 0.68
+    public var availableSubtitleTracks: [SubtitleTrackItem] = []
+    public var selectedSubtitleTrackIndex: Int = -1
+    public var activeSubtitleText: String = ""
+
     public var currentChannel: ChannelRecord?
     public var availableRoutes: [StreamRoute] = []
     public var activeRouteIndex: Int = 0
@@ -36,9 +55,13 @@ public final class HybridPlayerCoordinator: Identifiable {
     public var onCatchupFinished: ((ChannelRecord, CatchupPlaybackContext) -> Void)?
 
     private var watchdogTask: Task<Void, Never>?
+    private var smartRouteTask: Task<Void, Never>?
     private var activeAttemptURL: URL?
     private var activeUserAgent: String?
     private var activeReferer: String?
+    private var activeViaProxy: Bool = false
+    private var attemptedRouteIndices = Set<Int>()
+    private var pausedDueToOffscreen: Bool = false
 
     public init() {
         rustEngine.delegate = self
@@ -61,16 +84,57 @@ public final class HybridPlayerCoordinator: Identifiable {
         routes: [StreamRoute],
         routeIndex: Int? = nil
     ) {
+        smartRouteTask?.cancel()
         currentChannel = channel
         availableRoutes = routes
         activeCatchup = nil
+        attemptedRouteIndices.removeAll()
+
         let chosenIdx = min(
             max(0, routeIndex ?? channel.preferredStreamIdx),
             max(0, routes.count - 1)
         )
         activeRouteIndex = chosenIdx
 
+        if routeIndex == nil,
+           smartRoutingEnabled,
+           routes.count > 1,
+           let catalog = catalogRef
+        {
+            isLoading = true
+            let chId = channel.id
+            smartRouteTask = Task.detached(priority: .userInitiated) { [weak self] in
+                let sel = try? catalog.selectSmartRoute(
+                    channelId: chId,
+                    preferredIndex: chosenIdx,
+                    timeoutMs: 850
+                )
+                await MainActor.run {
+                    guard let self, self.currentChannel?.id == chId else { return }
+                    if let sel, self.availableRoutes.indices.contains(sel.selectedIndex) {
+                        self.activeRouteIndex = sel.selectedIndex
+                        self.attemptedRouteIndices.insert(sel.selectedIndex)
+                        let r = self.availableRoutes[sel.selectedIndex]
+                        let badge = "\(sel.ipFamily)\(sel.viaProxy ? " · Proxy" : "")\(sel.latencyMs > 0 ? " · \(sel.latencyMs)ms" : "")"
+                        self.startRoute(
+                            urlStr: r.url,
+                            userAgent: r.userAgent,
+                            referer: r.referer,
+                            networkBadge: badge,
+                            overrideProxyURL: sel.viaProxy ? (sel.proxyUrl ?? self.proxyURL) : (self.proxyMode == .all ? self.proxyURL : "")
+                        )
+                    } else if self.availableRoutes.indices.contains(chosenIdx) {
+                        let r = self.availableRoutes[chosenIdx]
+                        self.attemptedRouteIndices.insert(chosenIdx)
+                        self.startRoute(urlStr: r.url, userAgent: r.userAgent, referer: r.referer)
+                    }
+                }
+            }
+            return
+        }
+
         if routes.indices.contains(chosenIdx) {
+            attemptedRouteIndices.insert(chosenIdx)
             let route = routes[chosenIdx]
             startRoute(urlStr: route.url, userAgent: route.userAgent, referer: route.referer)
         } else {
@@ -87,6 +151,7 @@ public final class HybridPlayerCoordinator: Identifiable {
         routes: [StreamRoute],
         context: CatchupPlaybackContext
     ) {
+        smartRouteTask?.cancel()
         currentChannel = channel
         availableRoutes = routes
         let chosenIdx = min(max(0, channel.preferredStreamIdx), max(0, routes.count - 1))
@@ -110,8 +175,10 @@ public final class HybridPlayerCoordinator: Identifiable {
 
     public func switchRoute(to index: Int, persistIn catalog: RustCatalogBridge?) {
         guard let ch = currentChannel, availableRoutes.indices.contains(index) else { return }
+        smartRouteTask?.cancel()
         activeRouteIndex = index
         activeCatchup = nil
+        attemptedRouteIndices = [index]
         catalog?.setPreferredStream(channelId: ch.id, streamIndex: index)
         let route = availableRoutes[index]
         startRoute(urlStr: route.url, userAgent: route.userAgent, referer: route.referer)
@@ -119,13 +186,7 @@ public final class HybridPlayerCoordinator: Identifiable {
 
     public func setEnginePreference(_ pref: EnginePreference) {
         enginePreference = pref
-        if let ch = currentChannel {
-            if let catchup = activeCatchup {
-                playCatchup(channel: ch, routes: availableRoutes, context: catchup)
-            } else {
-                play(channel: ch, routes: availableRoutes, routeIndex: activeRouteIndex)
-            }
-        }
+        restartActiveStreamIfPlaying()
     }
 
     public func setHdrPreference(_ pref: HdrModePreference, persistIn catalog: RustCatalogBridge? = nil) {
@@ -134,11 +195,39 @@ public final class HybridPlayerCoordinator: Identifiable {
         if let catalog {
             _ = try? catalog.updateSettings(patchJSON: "{\"hdrPreference\":\"\(pref.code)\"}")
         }
-        if let ch = currentChannel {
-            if let catchup = activeCatchup {
-                playCatchup(channel: ch, routes: availableRoutes, context: catchup)
-            } else {
-                play(channel: ch, routes: availableRoutes, routeIndex: activeRouteIndex)
+        restartActiveStreamIfPlaying()
+    }
+
+    public func setDecodePreference(_ pref: DecodeModePreference, persistIn catalog: RustCatalogBridge? = nil) {
+        guard decodePreference != pref else { return }
+        decodePreference = pref
+        if let catalog {
+            _ = try? catalog.updateSettings(patchJSON: "{\"decodeMode\":\"\(pref.code)\"}")
+        }
+        restartActiveStreamIfPlaying()
+    }
+
+    public func setBackgroundPlayOffscreen(_ enabled: Bool, persistIn catalog: RustCatalogBridge? = nil) {
+        backgroundPlayOffscreen = enabled
+        if let catalog {
+            _ = try? catalog.updateSettings(patchJSON: "{\"backgroundPlayOffscreen\":\(enabled ? "true" : "false")}")
+        }
+    }
+
+    public func handleOffscreenTransition(isOffscreen: Bool) {
+        guard diagnostics.activeEngine != .idle else { return }
+        if isOffscreen {
+            if backgroundPlayOffscreen {
+                rustEngine.setOffscreenVideoSuspended(true)
+            } else if isPlaying {
+                pausedDueToOffscreen = true
+                togglePlayPause()
+            }
+        } else {
+            rustEngine.setOffscreenVideoSuspended(false)
+            if pausedDueToOffscreen && !isPlaying {
+                pausedDueToOffscreen = false
+                togglePlayPause()
             }
         }
     }
@@ -148,6 +237,59 @@ public final class HybridPlayerCoordinator: Identifiable {
         selectedAudioTrackIndex = index
         if diagnostics.activeEngine == .rustSampleBuffer {
             rustEngine.selectAudioTrack(index)
+        }
+    }
+
+    public func selectSubtitleTrack(_ index: Int, persistIn catalog: RustCatalogBridge? = nil) {
+        selectedSubtitleTrackIndex = index
+        subtitlesEnabled = (index >= 0)
+        if index < 0 {
+            activeSubtitleText = ""
+        }
+        if let catalog {
+            _ = try? catalog.updateSettings(patchJSON: "{\"subtitlesEnabled\":\(subtitlesEnabled ? "true" : "false")}")
+        }
+        if diagnostics.activeEngine == .rustSampleBuffer {
+            rustEngine.selectSubtitleTrack(index)
+        } else if diagnostics.activeEngine == .avPlayer {
+            avEngine.setSubtitlesEnabled(subtitlesEnabled, preferredLanguage: preferredSubtitleLanguage)
+        }
+    }
+
+    public func setSubtitlesEnabled(_ enabled: Bool, persistIn catalog: RustCatalogBridge? = nil) {
+        if enabled {
+            let targetIdx = availableSubtitleTracks.first?.index ?? 0
+            selectSubtitleTrack(targetIdx, persistIn: catalog)
+        } else {
+            selectSubtitleTrack(-1, persistIn: catalog)
+        }
+    }
+
+    public func adjustSubtitleDelay(deltaMs: Int, reset: Bool = false, persistIn catalog: RustCatalogBridge? = nil) {
+        if reset {
+            subtitleDelayMs = 0
+        } else {
+            subtitleDelayMs = max(-15_000, min(15_000, subtitleDelayMs + deltaMs))
+        }
+        rustEngine.setSubtitleDelayMs(subtitleDelayMs)
+        if let catalog {
+            _ = try? catalog.updateSettings(patchJSON: "{\"subtitleDelayMs\":\(subtitleDelayMs)}")
+        }
+    }
+
+    public func setSubtitleScale(_ scale: Float, persistIn catalog: RustCatalogBridge? = nil) {
+        subtitleScale = max(0.6, min(2.2, scale))
+        if let catalog {
+            _ = try? catalog.updateSettings(patchJSON: String(format: "{\"subtitleScale\":%.2f}", subtitleScale))
+        }
+    }
+
+    private func restartActiveStreamIfPlaying() {
+        guard let ch = currentChannel else { return }
+        if let catchup = activeCatchup {
+            playCatchup(channel: ch, routes: availableRoutes, context: catchup)
+        } else {
+            play(channel: ch, routes: availableRoutes, routeIndex: activeRouteIndex)
         }
     }
 
@@ -173,11 +315,16 @@ public final class HybridPlayerCoordinator: Identifiable {
     public func stop() {
         watchdogTask?.cancel()
         watchdogTask = nil
+        smartRouteTask?.cancel()
+        smartRouteTask = nil
         rustEngine.stop()
         avEngine.stop()
         activeCatchup = nil
         availableAudioTracks = []
         selectedAudioTrackIndex = 0
+        availableSubtitleTracks = []
+        selectedSubtitleTrackIndex = -1
+        activeSubtitleText = ""
         isPlaying = false
         isLoading = false
         diagnostics = PlaybackDiagnostics()
@@ -185,7 +332,13 @@ public final class HybridPlayerCoordinator: Identifiable {
 
     // MARK: - Hybrid Routing & Circuit-Breaker Fallback
 
-    private func startRoute(urlStr: String, userAgent: String?, referer: String?) {
+    private func startRoute(
+        urlStr: String,
+        userAgent: String?,
+        referer: String?,
+        networkBadge: String? = nil,
+        overrideProxyURL: String? = nil
+    ) {
         watchdogTask?.cancel()
         rustEngine.stop()
         avEngine.stop()
@@ -201,11 +354,23 @@ public final class HybridPlayerCoordinator: Identifiable {
         activeAttemptURL = url
         activeUserAgent = userAgent
         activeReferer = referer
+        let effectiveProxyURL = overrideProxyURL ?? proxyURL
+        let effectiveProxyMode: ProxyModePreference = (overrideProxyURL != nil && !(overrideProxyURL!.isEmpty))
+            ? .all
+            : (overrideProxyURL == "" ? .off : proxyMode)
+        activeViaProxy = (effectiveProxyMode != .off && !effectiveProxyURL.isEmpty)
+
         availableAudioTracks = []
         selectedAudioTrackIndex = 0
+        availableSubtitleTracks = []
+        selectedSubtitleTrackIndex = subtitlesEnabled ? 0 : -1
+        activeSubtitleText = ""
         isLoading = true
         isPlaying = true
-        diagnostics = PlaybackDiagnostics()
+        var freshDiag = PlaybackDiagnostics()
+        freshDiag.decodeBackendBadge = decodePreference.shortBadge
+        freshDiag.networkBadge = networkBadge ?? "\(ipStackPreference.code.uppercased())\(activeViaProxy ? " · Proxy" : "")"
+        diagnostics = freshDiag
         applyEffectiveVolume()
 
         let probeCode = urlStr.withCString { uCStr in
@@ -225,7 +390,14 @@ public final class HybridPlayerCoordinator: Identifiable {
              FERRITE_ROUTE_RUST_MPEG_TS,
              FERRITE_ROUTE_RUST_FLV,
              FERRITE_ROUTE_RUST_UDP_RTP:
-            launchRustEngine(url: url, mode: probeCode, userAgent: userAgent, referer: referer)
+            launchRustEngine(
+                url: url,
+                mode: probeCode,
+                userAgent: userAgent,
+                referer: referer,
+                effectiveProxyMode: effectiveProxyMode,
+                effectiveProxyURL: effectiveProxyURL
+            )
         default:
             let pathLower = url.path.lowercased()
             if enginePreference == .autoHybrid
@@ -233,12 +405,26 @@ public final class HybridPlayerCoordinator: Identifiable {
             {
                 launchAVPlayer(url: url, userAgent: userAgent, referer: referer, reason: "mp4_vod_direct")
             } else {
-                launchRustEngine(url: url, mode: FERRITE_ROUTE_RUST_MPEG_TS, userAgent: userAgent, referer: referer)
+                launchRustEngine(
+                    url: url,
+                    mode: FERRITE_ROUTE_RUST_MPEG_TS,
+                    userAgent: userAgent,
+                    referer: referer,
+                    effectiveProxyMode: effectiveProxyMode,
+                    effectiveProxyURL: effectiveProxyURL
+                )
             }
         }
     }
 
-    private func launchRustEngine(url: URL, mode: Int32, userAgent: String?, referer: String?) {
+    private func launchRustEngine(
+        url: URL,
+        mode: Int32,
+        userAgent: String?,
+        referer: String?,
+        effectiveProxyMode: ProxyModePreference,
+        effectiveProxyURL: String
+    ) {
         diagnostics.activeEngine = .rustSampleBuffer
         diagnostics.fallbackReason = nil
         rustEngine.start(
@@ -246,7 +432,13 @@ public final class HybridPlayerCoordinator: Identifiable {
             mode: mode,
             userAgent: userAgent,
             referer: referer,
-            hdrPreference: hdrPreference
+            hdrPreference: hdrPreference,
+            decodePreference: decodePreference,
+            ipStackPreference: ipStackPreference,
+            proxyMode: effectiveProxyMode,
+            proxyURL: effectiveProxyURL,
+            subtitlesEnabled: subtitlesEnabled,
+            subtitleDelayMs: subtitleDelayMs
         )
 
         let canFallbackToAVPlayer = enginePreference == .autoHybrid
@@ -269,8 +461,15 @@ public final class HybridPlayerCoordinator: Identifiable {
         diagnostics.activeEngine = .avPlayer
         diagnostics.fallbackReason = reason
         diagnostics.videoCodec = "Apple AVPlayer"
+        diagnostics.decodeBackendBadge = "HW AV"
         diagnostics.playbackRate = 1.0
-        avEngine.start(url: url, userAgent: userAgent, referer: referer)
+        avEngine.start(
+            url: url,
+            userAgent: userAgent,
+            referer: referer,
+            subtitlesEnabled: subtitlesEnabled,
+            preferredSubtitleLanguage: preferredSubtitleLanguage
+        )
     }
 
     fileprivate func fallbackFromRustToAVPlayer(reason: String) {
@@ -285,11 +484,37 @@ public final class HybridPlayerCoordinator: Identifiable {
     }
 
     fileprivate func handleTerminalStreamFailure(_ message: String) {
-        if activeCatchup == nil {
-            let nextIdx = activeRouteIndex + 1
-            if availableRoutes.indices.contains(nextIdx) {
+        if let failedURL = activeAttemptURL?.absoluteString {
+            catalogRef?.reportSmartRouteResult(
+                url: failedURL,
+                success: false,
+                latencyMs: 3_000,
+                usedProxy: activeViaProxy
+            )
+        }
+        if activeCatchup == nil, let ch = currentChannel, availableRoutes.count > 1 {
+            if let failover = catalogRef?.selectFailoverRoute(channelId: ch.id, failedIndex: activeRouteIndex),
+               failover.selectedIndex >= 0,
+               !attemptedRouteIndices.contains(failover.selectedIndex),
+               availableRoutes.indices.contains(failover.selectedIndex)
+            {
+                let nextIdx = failover.selectedIndex
                 activeRouteIndex = nextIdx
+                attemptedRouteIndices.insert(nextIdx)
                 let next = availableRoutes[nextIdx]
+                startRoute(
+                    urlStr: next.url,
+                    userAgent: next.userAgent,
+                    referer: next.referer,
+                    networkBadge: "Failover #\(nextIdx + 1)"
+                )
+                return
+            }
+            let seqIdx = activeRouteIndex + 1
+            if availableRoutes.indices.contains(seqIdx), !attemptedRouteIndices.contains(seqIdx) {
+                activeRouteIndex = seqIdx
+                attemptedRouteIndices.insert(seqIdx)
+                let next = availableRoutes[seqIdx]
                 startRoute(urlStr: next.url, userAgent: next.userAgent, referer: next.referer)
                 return
             }
@@ -310,11 +535,20 @@ extension HybridPlayerCoordinator: RustSampleBufferEngineDelegate {
             self.isLoading = false
             self.diagnostics.startupLatencyMs = startupMs
             self.diagnostics.usingMetalDeinterlacer = usingMetalDeinterlacer
+            if let okURL = self.activeAttemptURL?.absoluteString {
+                self.catalogRef?.reportSmartRouteResult(
+                    url: okURL,
+                    success: true,
+                    latencyMs: UInt64(max(1.0, startupMs)),
+                    usedProxy: self.activeViaProxy
+                )
+            }
         }
     }
 
     nonisolated public func rustEngineDidUpdateMetrics(
         videoCodec: String,
+        decodeBackendBadge: String,
         width: UInt32,
         height: UInt32,
         bitDepth: UInt8,
@@ -324,6 +558,9 @@ extension HybridPlayerCoordinator: RustSampleBufferEngineDelegate {
         audioSummary: String,
         audioTracks: [AudioTrackItem],
         selectedAudioTrackIndex: Int,
+        subtitleTracks: [SubtitleTrackItem],
+        selectedSubtitleTrackIndex: Int,
+        activeSubtitleText: String,
         rate: Float,
         bufferedMs: Double,
         bitrateMbps: Double,
@@ -332,6 +569,7 @@ extension HybridPlayerCoordinator: RustSampleBufferEngineDelegate {
         Task { @MainActor in
             guard self.diagnostics.activeEngine == .rustSampleBuffer else { return }
             self.diagnostics.videoCodec = videoCodec
+            self.diagnostics.decodeBackendBadge = decodeBackendBadge
             self.diagnostics.width = width
             self.diagnostics.height = height
             self.diagnostics.bitDepth = bitDepth
@@ -343,6 +581,13 @@ extension HybridPlayerCoordinator: RustSampleBufferEngineDelegate {
                 self.availableAudioTracks = audioTracks
             }
             self.selectedAudioTrackIndex = selectedAudioTrackIndex
+            if self.availableSubtitleTracks != subtitleTracks {
+                self.availableSubtitleTracks = subtitleTracks
+            }
+            self.selectedSubtitleTrackIndex = selectedSubtitleTrackIndex
+            if self.activeSubtitleText != activeSubtitleText {
+                self.activeSubtitleText = activeSubtitleText
+            }
             self.diagnostics.playbackRate = rate
             self.diagnostics.bufferedMs = bufferedMs
             self.diagnostics.bitrateMbps = bitrateMbps
@@ -379,6 +624,14 @@ extension HybridPlayerCoordinator: AVPlayerFallbackEngineDelegate {
             self.diagnostics.startupLatencyMs = startupMs
             self.diagnostics.width = width
             self.diagnostics.height = height
+            if let okURL = self.activeAttemptURL?.absoluteString {
+                self.catalogRef?.reportSmartRouteResult(
+                    url: okURL,
+                    success: true,
+                    latencyMs: UInt64(max(1.0, startupMs)),
+                    usedProxy: self.activeViaProxy
+                )
+            }
         }
     }
 

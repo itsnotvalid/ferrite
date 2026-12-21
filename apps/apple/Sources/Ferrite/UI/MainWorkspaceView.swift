@@ -5,6 +5,7 @@ import SwiftUI
 
 public struct MainWorkspaceView: View {
     @Bindable public var viewModel: AppViewModel
+    @Environment(\.scenePhase) private var scenePhase
     #if os(iOS)
     @Environment(\.horizontalSizeClass) private var horizontalSizeClass
     #endif
@@ -38,8 +39,17 @@ public struct MainWorkspaceView: View {
                 splitDesktopAndTabletWorkspace
             }
         }
+        .onChange(of: scenePhase) { _, newPhase in
+            viewModel.handleSceneActivityChange(isActive: newPhase == .active)
+        }
         .sheet(isPresented: $viewModel.isShowingImportSheet) {
             ImportPlaylistSheet(viewModel: viewModel)
+        }
+        .sheet(isPresented: $viewModel.isShowingCastSheet) {
+            CastControlSheet(viewModel: viewModel)
+        }
+        .sheet(isPresented: $viewModel.isShowingNetworkSheet) {
+            NetworkProxySheet(viewModel: viewModel)
         }
         .alert(
             "Ferrite Notice",
@@ -107,6 +117,18 @@ public struct MainWorkspaceView: View {
                     .padding(8)
                 }
 
+                if viewModel.player.subtitlesEnabled && !viewModel.player.activeSubtitleText.isEmpty && !viewModel.isMultiViewEnabled {
+                    VStack {
+                        Spacer()
+                        SubtitleOverlayView(
+                            text: viewModel.player.activeSubtitleText,
+                            scale: viewModel.player.subtitleScale * 0.85,
+                            bgOpacity: viewModel.player.subtitleBgOpacity
+                        )
+                        .padding(.bottom, showMobileControlsOverlay ? 50 : 12)
+                    }
+                }
+
                 if showMobileControlsOverlay, let current = viewModel.player.currentChannel {
                     VStack {
                         Spacer()
@@ -171,7 +193,7 @@ public struct MainWorkspaceView: View {
     }
 
     private func compactPhoneControlBar(for channel: ChannelRecord) -> some View {
-        HStack(spacing: 12) {
+        HStack(spacing: 11) {
             Button {
                 viewModel.player.togglePlayPause()
             } label: {
@@ -190,6 +212,18 @@ public struct MainWorkspaceView: View {
                 }
                 .font(.caption.bold())
                 .foregroundStyle(.red)
+            }
+
+            Button {
+                viewModel.player.setSubtitlesEnabled(!viewModel.player.subtitlesEnabled, persistIn: viewModel.catalog)
+            } label: {
+                Image(systemName: viewModel.player.subtitlesEnabled ? "captions.bubble.fill" : "captions.bubble")
+            }
+
+            Button {
+                viewModel.isShowingCastSheet = true
+            } label: {
+                Image(systemName: "airplayvideo")
             }
 
             Button {
@@ -245,6 +279,16 @@ public struct MainWorkspaceView: View {
 
             Section("Preferences") {
                 Toggle(
+                    "Off-Screen Background Play",
+                    isOn: Binding(
+                        get: { viewModel.primaryPlayer.backgroundPlayOffscreen },
+                        set: { viewModel.primaryPlayer.setBackgroundPlayOffscreen($0, persistIn: viewModel.catalog) }
+                    )
+                )
+                .font(.caption)
+                .help("Continues live audio playback while suspending GPU video presentation when minimized or off-screen.")
+
+                Toggle(
                     "Live Channel Snapshots",
                     isOn: Binding(
                         get: { viewModel.snapshots.isEnabled },
@@ -253,6 +297,30 @@ public struct MainWorkspaceView: View {
                 )
                 .font(.caption)
                 .help("Captures 1 hardware-decoded keyframe for visible channels (respects 1-connection limits).")
+
+                Button {
+                    viewModel.isShowingNetworkSheet = true
+                } label: {
+                    Label(
+                        "Network & Proxy (\(viewModel.ipStackPreference.code.uppercased()))",
+                        systemImage: "network"
+                    )
+                    .font(.caption)
+                }
+                .buttonStyle(.plain)
+
+                Button {
+                    viewModel.isShowingCastSheet = true
+                } label: {
+                    Label(
+                        viewModel.castSession.active
+                            ? "Casting: \(viewModel.castSession.deviceName ?? "Active")"
+                            : "Cast / AirPlay / DLNA",
+                        systemImage: "airplayvideo"
+                    )
+                    .font(.caption)
+                }
+                .buttonStyle(.plain)
 
                 Toggle(
                     "MCP Server (:\(viewModel.mcpPort))",
@@ -564,6 +632,18 @@ public struct MainWorkspaceView: View {
                 .padding(16)
             }
 
+            if viewModel.player.subtitlesEnabled && !viewModel.player.activeSubtitleText.isEmpty && !viewModel.isMultiViewEnabled {
+                VStack {
+                    Spacer()
+                    SubtitleOverlayView(
+                        text: viewModel.player.activeSubtitleText,
+                        scale: viewModel.player.subtitleScale,
+                        bgOpacity: viewModel.player.subtitleBgOpacity
+                    )
+                    .padding(.bottom, 76)
+                }
+            }
+
             if let current = viewModel.player.currentChannel {
                 VStack {
                     Spacer()
@@ -596,7 +676,7 @@ public struct MainWorkspaceView: View {
                 Text("Select a channel to start playback")
                     .font(.headline)
                     .foregroundStyle(.white.opacity(0.6))
-                Text("HTTP-TS · HLS · HTTP-FLV · UDP/RTP → CoreMedia EDR / Metal 1080i → AVPlayer Fallback")
+                Text("HTTP-TS · HLS · HTTP-FLV · IPv4/IPv6 UDP/RTP → HW/SW CoreMedia EDR / Metal 1080i → AirPlay / DLNA / Cast")
                     .font(.caption)
                     .foregroundStyle(.white.opacity(0.38))
                     .multilineTextAlignment(.center)
@@ -607,7 +687,7 @@ public struct MainWorkspaceView: View {
 
     private func controlBar(for channel: ChannelRecord) -> some View {
         let nowItem = viewModel.nowPlayingByChannel[channel.id]
-        return HStack(spacing: 14) {
+        return HStack(spacing: 12) {
             Button {
                 viewModel.player.togglePlayPause()
             } label: {
@@ -736,15 +816,112 @@ public struct MainWorkspaceView: View {
                 .fixedSize()
             }
 
+            // Subtitles & Closed Captions Menu (Tracks, Delay, Font Scale)
             Menu {
-                ForEach(HdrModePreference.allCases) { hdrPref in
+                Button {
+                    viewModel.player.selectSubtitleTrack(-1, persistIn: viewModel.catalog)
+                } label: {
+                    HStack {
+                        Text("Off")
+                        if !viewModel.player.subtitlesEnabled || viewModel.player.selectedSubtitleTrackIndex < 0 {
+                            Image(systemName: "checkmark")
+                        }
+                    }
+                }
+
+                if viewModel.player.availableSubtitleTracks.isEmpty {
                     Button {
-                        viewModel.player.setHdrPreference(hdrPref, persistIn: viewModel.catalog)
+                        viewModel.player.setSubtitlesEnabled(true, persistIn: viewModel.catalog)
                     } label: {
                         HStack {
-                            Text(hdrPref.rawValue)
-                            if hdrPref == viewModel.player.hdrPreference {
+                            Text("Auto (CC / Teletext / WebVTT)")
+                            if viewModel.player.subtitlesEnabled {
                                 Image(systemName: "checkmark")
+                            }
+                        }
+                    }
+                } else {
+                    ForEach(viewModel.player.availableSubtitleTracks) { sub in
+                        Button {
+                            viewModel.player.selectSubtitleTrack(sub.index, persistIn: viewModel.catalog)
+                        } label: {
+                            HStack {
+                                Text(sub.displayTitle)
+                                if viewModel.player.subtitlesEnabled && sub.index == viewModel.player.selectedSubtitleTrackIndex {
+                                    Image(systemName: "checkmark")
+                                }
+                            }
+                        }
+                    }
+                }
+
+                Divider()
+                Button("Delay −250 ms (\(viewModel.player.subtitleDelayMs) ms)") {
+                    viewModel.player.adjustSubtitleDelay(deltaMs: -250, persistIn: viewModel.catalog)
+                }
+                Button("Delay +250 ms") {
+                    viewModel.player.adjustSubtitleDelay(deltaMs: 250, persistIn: viewModel.catalog)
+                }
+                Button("Reset Subtitle Delay") {
+                    viewModel.player.adjustSubtitleDelay(deltaMs: 0, reset: true, persistIn: viewModel.catalog)
+                }
+                Divider()
+                Button("Font Size: Small (0.85×)") {
+                    viewModel.player.setSubtitleScale(0.85, persistIn: viewModel.catalog)
+                }
+                Button("Font Size: Standard (1.0×)") {
+                    viewModel.player.setSubtitleScale(1.0, persistIn: viewModel.catalog)
+                }
+                Button("Font Size: Large (1.3×)") {
+                    viewModel.player.setSubtitleScale(1.3, persistIn: viewModel.catalog)
+                }
+            } label: {
+                Label("CC", systemImage: viewModel.player.subtitlesEnabled ? "captions.bubble.fill" : "captions.bubble")
+                    .font(.caption)
+            }
+            .ferriteCompactMenu()
+            .fixedSize()
+
+            // Hardware / Software Decode Mode & HDR Menu
+            Menu {
+                Section("Video Decoder") {
+                    ForEach(DecodeModePreference.allCases) { dec in
+                        Button {
+                            viewModel.player.setDecodePreference(dec, persistIn: viewModel.catalog)
+                        } label: {
+                            HStack {
+                                Text(dec.rawValue)
+                                if dec == viewModel.player.decodePreference {
+                                    Image(systemName: "checkmark")
+                                }
+                            }
+                        }
+                    }
+                }
+                Section("HDR & Dynamic Range") {
+                    ForEach(HdrModePreference.allCases) { hdrPref in
+                        Button {
+                            viewModel.player.setHdrPreference(hdrPref, persistIn: viewModel.catalog)
+                        } label: {
+                            HStack {
+                                Text(hdrPref.rawValue)
+                                if hdrPref == viewModel.player.hdrPreference {
+                                    Image(systemName: "checkmark")
+                                }
+                            }
+                        }
+                    }
+                }
+                Section("Pipeline Engine") {
+                    ForEach(EnginePreference.allCases) { pref in
+                        Button {
+                            viewModel.player.setEnginePreference(pref)
+                        } label: {
+                            HStack {
+                                Text(pref.rawValue)
+                                if pref == viewModel.player.enginePreference {
+                                    Image(systemName: "checkmark")
+                                }
                             }
                         }
                     }
@@ -752,31 +929,11 @@ public struct MainWorkspaceView: View {
             } label: {
                 Label(
                     !viewModel.player.diagnostics.hdrBadge.isEmpty
-                        ? viewModel.player.diagnostics.hdrBadge
-                        : viewModel.player.hdrPreference.rawValue,
-                    systemImage: "sparkles.tv"
+                        ? "\(viewModel.player.decodePreference.shortBadge) · \(viewModel.player.diagnostics.hdrBadge)"
+                        : viewModel.player.decodePreference.shortBadge,
+                    systemImage: "cpu"
                 )
                 .font(.caption)
-            }
-            .ferriteCompactMenu()
-            .fixedSize()
-
-            Menu {
-                ForEach(EnginePreference.allCases) { pref in
-                    Button {
-                        viewModel.player.setEnginePreference(pref)
-                    } label: {
-                        HStack {
-                            Text(pref.rawValue)
-                            if pref == viewModel.player.enginePreference {
-                                Image(systemName: "checkmark")
-                            }
-                        }
-                    }
-                }
-            } label: {
-                Label(viewModel.player.enginePreference.rawValue, systemImage: "cpu")
-                    .font(.caption)
             }
             .ferriteCompactMenu()
             .fixedSize()
@@ -789,8 +946,30 @@ public struct MainWorkspaceView: View {
                 ),
                 in: 0...1
             )
-            .frame(width: 80)
+            .frame(width: 72)
             #endif
+
+            AirPlayRoutePickerButton()
+                .frame(width: 24, height: 24)
+                .help("AirPlay 2 Route Picker")
+
+            Button {
+                viewModel.isShowingCastSheet = true
+            } label: {
+                Image(systemName: viewModel.castSession.active ? "tv.and.mediabox.fill" : "tv.and.mediabox")
+                    .foregroundStyle(viewModel.castSession.active ? Color.accentColor : .primary)
+            }
+            .buttonStyle(.plain)
+            .help("Cast via DLNA / AirPlay / Google Cast")
+
+            Button {
+                viewModel.isShowingNetworkSheet = true
+            } label: {
+                Image(systemName: "network")
+                    .foregroundStyle(viewModel.proxyMode != .off ? Color.accentColor : .primary)
+            }
+            .buttonStyle(.plain)
+            .help("IPv4/IPv6 Stack, Smart Routing & Proxy")
 
             Button {
                 viewModel.toggleMultiView()

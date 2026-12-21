@@ -1,6 +1,6 @@
 # Ferrite — Clean-Room Cross-Platform Architecture
 
-> **100% Clean-Room & Zero External Rust Crates**: Every Rust crate in **Ferrite** (`ferrite-core`, `ferrite-media`, `ferrite-ffi`, `ferrite-windows`, `ferrite-linux`) is implemented from public broadcast, container, colorimetry, and protocol specifications (`ISO/IEC 13818-1` MPEG-TS, `ISO/IEC 14496-3/10/15` AAC/AVC/HEVC, `AOMedia AV1`, `SMPTE ST 2084/2086/2094-40`, `ITU-R BT.2100`, `ATSC A/52`, `ETSI TS 103 190` AC-4, `RFC 7845` Opus, `RFC 8216bis` HLS, `RFC 3550` RTP, `RFC 1951/1952` GZIP/DEFLATE, and `MCP 2025-03-26`) using **zero third-party Cargo dependencies** (`std` + native OS system frameworks only).
+> **100% Clean-Room & Zero External Rust Crates**: Every Rust crate in **Ferrite** (`ferrite-core`, `ferrite-media`, `ferrite-ffi`, `ferrite-windows`, `ferrite-linux`) is implemented from public broadcast, container, colorimetry, subtitle, casting, and network specifications (`ISO/IEC 13818-1` MPEG-TS, `ISO/IEC 14496-3/10/15` AAC/AVC/HEVC, `AOMedia AV1`, `SMPTE ST 2084/2086/2094-40`, `ITU-R BT.2100`, `ATSC A/52` & `A/53` CEA-608, `ETS 300 706` Teletext, `ETSI EN 300 743` DVB Subtitles, `W3C WebVTT`, `ETSI TS 103 190` AC-4, `RFC 7845` Opus, `RFC 8216bis` HLS, `RFC 3550` RTP, `RFC 8305` Happy Eyeballs Dual-Stack IPv6/IPv4, `RFC 1928/1929` SOCKS5/SOCKS5h, `UPnP AVTransport:1`, `RFC 6762/6763` mDNS/DNS-SD, `RFC 1951/1952` GZIP/DEFLATE, and `MCP 2025-03-26`) using **zero third-party Cargo dependencies** (`std` + native OS system frameworks only).
 
 ---
 
@@ -12,19 +12,22 @@ ferrite/
 ├── LICENSE                           # MIT + NO CLAUDE License (MITNC-1.0)
 ├── README.md                         # Feature & build reference
 ├── docs/
-│   └── ARCHITECTURE.md               # Cross-platform system & media pipeline architecture
+│   └── ARCHITECTURE.md               # Cross-platform system, media, cast & network architecture
 ├── crates/
 │   ├── ferrite-core/                 # M3U/TXT/Xtream parsers, streaming .xml/.xml.gz EPG,
-│   │                                 # 6-mode catch-up resolver, SQLite WAL+FTS5 store, MCP server
-│   ├── ferrite-media/                # Stream prober, HLS HDR variant selector, RTP/UDP reorder,
+│   │                                 # 6-mode catch-up resolver, SQLite WAL+FTS5 store,
+│   │                                 # Dual-Stack IPv4/IPv6 + SOCKS5/HTTP Proxy + SmartRouter,
+│   │                                 # DLNA / AirPlay / Google Cast manager, 21-tool MCP server
+│   ├── ferrite-media/                # Stream prober, HLS HDR & SUBTITLES selector, IPv4/IPv6 UDP/RTP,
 │   │                                 # MPEG-TS & Enhanced FLV demuxers, H.264/HEVC/AV1 + 7-HDR
-│   │                                 # normalizer, 15-codec audio framers, PI rate controller
+│   │                                 # normalizer, 15-codec audio framers, CEA-608/Teletext/WebVTT/SRT
+│   │                                 # subtitle decoders, PI rate controller
 │   └── ferrite-ffi/                  # Panic-safe C-ABI (`ferrite.h`) + zero-GC Android JNI bridge
 ├── apps/
-│   ├── apple/                        # SwiftUI + CoreMedia/VideoToolbox/Metal (macOS 14+, iOS 17+, tvOS 17+)
-│   ├── android/                      # Kotlin + Hardware MediaCodec/AudioTrack/ExoPlayer (Phone, Tablet & Android TV)
-│   ├── windows/                      # Pure-Rust Win32 GUI + WinHTTP + Direct3D 11 (`D3D11VA`) / Media Foundation
-│   └── linux/                        # Pure-Rust runtime-bound GTK 4 + libcurl + GStreamer VA-API/NVDEC/V4L2
+│   ├── apple/                        # SwiftUI + CoreMedia/VideoToolbox/Metal/AirPlay 2 (macOS, iOS, tvOS)
+│   ├── android/                      # Kotlin + HW/SW MediaCodec/AudioTrack/ExoPlayer (Phone, Tablet & TV)
+│   ├── windows/                      # Pure-Rust Win32 GUI + WinHTTP/SOCKS5 + D3D11VA / Software MFTs
+│   └── linux/                        # Pure-Rust runtime-bound GTK 4 + libcurl + GStreamer HW/SW
 ├── scripts/
 │   ├── build-apple.sh                # macOS arm64/x86_64/Universal DMGs, XCFramework, iOS & tvOS IPAs
 │   ├── build-android.sh              # NDK JNI cross-build + split ABI & Universal signed APKs
@@ -41,32 +44,32 @@ ferrite/
 ```mermaid
 flowchart TB
     subgraph Core["Shared Zero-Crate-Dependency Rust Engine (crates/)"]
-        FC["ferrite-core<br/>M3U/TXT · Xtream API · Streaming XMLTV (.gz)<br/>6-Mode Catch-up · SQLite WAL + Dual FTS5<br/>Embedded MCP Server (:9876 / --mcp-stdio)"]
-        FM["ferrite-media<br/>Byte Probe · HLS VIDEO-RANGE Selector · UDP/RTP Reorder<br/>MPEG-TS (188/192/204B) & Enhanced FLV Demuxers<br/>H.264 / HEVC / AV1 + 7 HDR Formats · 15 Audio Codecs<br/>Multi-Track PMT Switcher · PI Clock Controller"]
+        FC["ferrite-core<br/>M3U/TXT · Xtream API · Streaming XMLTV (.gz)<br/>6-Mode Catch-up · SQLite WAL + Dual FTS5<br/>IPv4/IPv6 Happy Eyeballs · HTTP/SOCKS5/SOCKS5h Proxy · SmartRouter<br/>DLNA SOAP / AirPlay / Google Cast mDNS+DIAL<br/>Embedded 21-Tool MCP Server (:9876 / --mcp-stdio)"]
+        FM["ferrite-media<br/>Byte Probe · HLS HDR & SUBTITLES Selector · IPv4/IPv6 UDP/RTP<br/>MPEG-TS (188/192/204B) & Enhanced FLV Demuxers<br/>H.264 / HEVC / AV1 + 7 HDR Formats · 15 Audio Codecs<br/>CEA-608 · DVB Teletext · WebVTT · SRT Subtitles<br/>Multi-Track PMT Switcher · PI Clock Controller"]
         FFI["ferrite-ffi<br/>C-ABI (ferrite.h) + DirectByteBuffer Android JNI"]
         FC --> FFI
         FM --> FFI
     end
 
     subgraph Apple["Apple Native Clients (macOS 14+, iOS/iPadOS 17+, tvOS 17+)"]
-        ASW["SwiftUI Adaptive Views<br/>Split Workspace · Siri Remote 10-Foot UI · 2x2 Multi-View · LAN Drop"]
-        ASBDL["AVSampleBufferDisplayLayer (EDR PQ/HLG/DV)<br/>+ Metal .rgba16Float 1080i Deinterlacer<br/>+ AVSampleBufferAudioRenderer (12 CoreAudio Codecs)"]
+        ASW["SwiftUI Adaptive Views · Siri Remote 10-Foot UI<br/>2x2 Multi-View · Subtitle Overlay · AirPlay 2 Picker · LAN Drop"]
+        ASBDL["AVSampleBufferDisplayLayer (EDR PQ/HLG/DV)<br/>+ HW/SW VideoToolbox Switch + Metal .rgba16Float 1080i<br/>+ Off-Screen Audio Mode + AVSampleBufferAudioRenderer"]
         AAVP["AVPlayer / AVPlayerViewController Fallback"]
         ASW --> ASBDL
         ASBDL -.->|"DRM / Encrypted HLS / Unsupported"| AAVP
     end
 
     subgraph Android["Android & Android TV (API 26..35)"]
-        AKT["Adaptive Touch + 10-Foot Leanback D-Pad UI<br/>0-9 Numeric Zap · PiP · LAN Drop"]
-        AMC["Hardware-Only MediaCodec (Surface + CTA-861.3 HDR / DV)<br/>+ AudioTrack / IEC 61937 HDMI Passthrough (Atmos/AC-4/DTS-HD/TrueHD)"]
+        AKT["Adaptive Touch + 10-Foot Leanback D-Pad UI<br/>0-9 Numeric Zap · Subtitle Overlay · Cast & Net Dialogs · PiP"]
+        AMC["HW / SW MediaCodec Switch (Surface + CTA-861.3 HDR / DV)<br/>+ Off-Screen Surface Detach + AudioTrack / IEC 61937 Passthrough"]
         AEXO["AndroidX Media3 ExoPlayer Fallback"]
         AKT --> AMC
-        AMC -.->|"DRM / Software-Only Codec / fMP4"| AEXO
+        AMC -.->|"DRM / Encrypted HLS / fMP4"| AEXO
     end
 
     subgraph Desktop["Native Rust Desktop Clients"]
-        WIN["ferrite-windows (x86_64 & ARM64)<br/>Win32 Dark-Cinema GUI + WinHTTP + winsqlite3.dll<br/>D3D11VA Hardware MFTs -> MF Fallback"]
-        LIN["ferrite-linux (x86_64 & arm64)<br/>GTK 4 (Wayland/X11) + libcurl + libsqlite3<br/>GStreamer appsrc + VA-API/NVDEC/V4L2 -> playbin3 Fallback"]
+        WIN["ferrite-windows (x86_64 & ARM64)<br/>Win32 Dark-Cinema GUI + WinHTTP/SOCKS5 + winsqlite3.dll<br/>D3D11VA HW / SW MFTs + Off-Screen Audio + Subtitle Overlay"]
+        LIN["ferrite-linux (x86_64 & arm64)<br/>GTK 4 (Wayland/X11) + libcurl + libsqlite3<br/>GStreamer VA-API/NVDEC HW or avdec/dav1d SW + GtkOverlay Subtitles"]
     end
 
     FFI -->|"Static XCFramework"| Apple
@@ -79,56 +82,62 @@ flowchart TB
 
 ---
 
-## 3. Hybrid Media, 7-HDR & 15-Codec Audio Pipeline
+## 3. Hybrid Media, 7-HDR, 15-Audio, Subtitle & Decode Switch Pipeline
 
 ```mermaid
 flowchart LR
-    In["Live Stream Bytes<br/>HTTP-TS · HLS · HTTP-FLV · UDP/RTP"] --> Probe["probe_stream()<br/>Stride & Magic Lock<br/>(Handles Disguised PNG/JPEG TS)"]
-    Probe --> Demux["MpegTsDemuxer / FlvDemuxer<br/>PAT/PMT Multi-Audio Discovery<br/>33-bit PTS Unwrapper (26.5h Rollover)"]
+    In["Dual-Stack IPv4/IPv6 Stream<br/>HTTP-TS · HLS · HTTP-FLV · UDP/RTP<br/>(Direct or HTTP/SOCKS5/SOCKS5h Proxy)"] --> Probe["probe_stream()<br/>Stride & Magic Lock<br/>(Handles Disguised PNG/JPEG TS)"]
+    Probe --> Demux["MpegTsDemuxer / FlvDemuxer<br/>PAT/PMT Multi-Audio & Teletext/DVB Discovery<br/>33-bit PTS Unwrapper (26.5h Rollover)"]
 
-    Demux -->|"Video PES / Tag"| VNorm["VideoBitstreamNormalizer<br/>H.264 · HEVC · AV1"]
+    Demux -->|"Video PES / Tag"| VNorm["VideoBitstreamNormalizer<br/>H.264 · HEVC · AV1 + 7 HDR Formats"]
     Demux -->|"Selected Audio PID / Tag"| ANorm["BroadcastAudioFramer<br/>15 Audio Formats"]
+    Demux -->|"PES 0x06 Teletext / HLS WebVTT / SRT"| SubDec["Subtitle Decoders<br/>Teletext Page 888 · WebVTT · SRT"]
+    VNorm -->|"ITU-T T.35 GA94 SEI / OBU"| SubDec
 
-    VNorm --> HDR["HDR & Colorimetry Classifier<br/>VUI / AV1 color_config (BT.2020, PQ, HLG)<br/>SEI 137/144 ST 2086 + CTA-861.3<br/>SEI 147 DVB HLG · PMT 0xB0 / NAL 62 DOVI<br/>ITU-T T.35 HDR10+ / HDR Vivid / SL-HDR"]
-    ANorm --> AudOut["NormalizedAudioFrame<br/>AAC-LC · HE-AAC v1/v2 (ADTS & LOAS/LATM)<br/>AC-3 · E-AC-3 · Dolby Atmos JOC · AC-4<br/>DTS · DTS-HD · TrueHD · FLAC · Opus · LPCM · MP2/MP3"]
+    VNorm --> DecSw{"Decode Mode Switch<br/>(Auto / HW / SW)<br/>& Off-Screen Gate"}
+    DecSw -->|"Hardware"| HW["VideoToolbox HW · MediaCodec HW<br/>VA-API/NVDEC/V4L2 · D3D11VA MFT"]
+    DecSw -->|"Software"| SW["VideoToolbox SW · c2.android/OMX SW<br/>avdec_*/dav1ddec · Software MFT"]
+    DecSw -->|"Off-Screen Audio"| Off["Suspend GPU Video Decode<br/>Resume on Next Keyframe"]
 
-    HDR --> HW["OS Hardware Video Plane + EDR/HDR Compositor"]
-    AudOut --> AHW["OS Hardware Audio Decoder / HDMI Bitstream Passthrough"]
-    HW <--> PI["LiveRateController (PI Loop)<br/>0.94x Cushion Fill -> 1.00x -> 1.03x Catch-Up"]
-    AHW <--> PI
+    ANorm --> AHW["CoreAudio · AudioTrack / IEC 61937 · GStreamer · WASAPI"]
+    SubDec -->|"90 kHz PTS - DelayOffset"| SubUI["Native Caption Overlay"]
 ```
 
-### Key Media Engine Design Decisions
+### Key Media, Subtitle, Cast & Network Design Decisions
 
-1. **Zero-Copy Compressed Hardware Display Planes**:
-   - On Apple platforms, progressive H.264, HEVC, Dolby Vision, and AV1 frames are wrapped directly into `CMSampleBuffer`s with `CMFormatDescription` colorimetry (`ITU_R_2020`, `SMPTE_ST_2084_PQ`, `ITU_R_2100_HLG`), 24-byte `MasteringDisplayColorVolume`, and 4-byte `ContentLightLevelInfo` extensions and enqueued onto `AVSampleBufferDisplayLayer` (`wantsExtendedDynamicRangeContent = true`).
-   - Only `1080i` interlaced broadcast streams enter `VTDecompressionSession` → `CVMetalTextureCache` → `MetalDeinterlaceEngine`, which upgrades its pipeline to `.rgba16Float` with `.itur_2100_HLG` / `.itur_2100_PQ` colorspaces when decoding 10-bit HDR interlaced feeds.
-2. **Zero-Allocation Android JNI Ring**:
-   - [`jni_bridge.rs`](../crates/ferrite-ffi/src/jni_bridge.rs) packs video access units (Annex-B for H.264/HEVC/Dolby Vision, raw OBUs for AV1), packed CICP + 25-byte `CTA-861.3` `KEY_HDR_STATIC_INFO` descriptors, and audio frames + codec magic cookies into a single pre-allocated `2 MiB` `DirectByteBuffer` shared between Rust and Kotlin, avoiding per-packet byte-array allocations or GC pauses on budget TV sticks.
-3. **Live Multi-Track PMT Switching Without Re-Buffering**:
-   - [`MpegTsDemuxer`](../crates/ferrite-media/src/ts.rs) records every audio elementary stream in the PMT along with its ISO 639-2 language descriptor (`0x0A`) and registration/DVB audio descriptors (`AC-3`, `E-AC-3`, `AC-4`, `DTS`, `DTS-HD`, `Opus`, `fLaC`, `BSSD`). Calling `select_audio_track(idx)` atomically switches the active audio PID and resets `BroadcastAudioFramer` so the new `AudioFormat` event reconfigures downstream OS audio renderers mid-stream.
+1. **Hardware / Software Decode Switch & Off-Screen Video Suspension**:
+   - Every platform exposes `decode_mode` (`"auto"`, `"hardware"`, `"software"`). On Apple, `"software"` routes progressive and interlaced frames through a CPU `VTDecompressionSession` (`kVTVideoDecoderSpecification_EnableHardwareAcceleratedVideoDecoder = false`) with a progressive passthrough flag in `MetalDeinterlaceEngine`. On Android, `MediaCodecList` partitions silicon-vendor `isHardwareAccelerated` codecs from `c2.android.*` / `OMX.google.*` software decoders. On Linux and Windows, GStreamer and Media Foundation switch between `VA-API`/`NVDEC`/`D3D11VA` hardware elements and `avdec_*`/`dav1ddec`/software MFTs.
+   - When `background_play_offscreen` is enabled and a window/scene transitions off-screen (`ScenePhase` on Apple, `SurfaceHolder.surfaceDestroyed` on Android, `!gtk_widget_get_mapped` on Linux, `SIZE_MINIMIZED` on Windows), GPU video presentation is suspended while the audio clock continues uninterrupted, re-synchronizing cleanly on the next video keyframe upon foregrounding.
+2. **Unified `90 kHz` Subtitle Timeline (`CEA-608`, `Teletext`, `DVB`, `WebVTT`, `SRT`)**:
+   - [`subtitles.rs`](../crates/ferrite-media/src/subtitles.rs) normalizes embedded `ATSC A/53 GA94` CEA-608 SEI/OBU closed captions, `ETS 300 706` Hamming-decoded EBU Teletext subtitle pages, HLS `#EXT-X-MEDIA:TYPE=SUBTITLES` WebVTT segments (honoring `X-TIMESTAMP-MAP=MPEGTS:<ticks>,LOCAL:<clock>`), and external `.srt` files onto the same unwrapped `90 kHz` PTS clock, delivered over C-ABI JSON or zero-GC `JNI_EVENT_SUBTITLE = 6` `DirectByteBuffer` packets with user-adjustable millisecond lip-sync offset (`subtitle_delay_ms`).
+3. **Dual-Stack IPv4/IPv6 Happy Eyeballs, SOCKS5/SOCKS5h & Smart Split-Proxy Routing**:
+   - [`network.rs`](../crates/ferrite-core/src/network.rs) implements RFC 8305 Happy Eyeballs dual-stack connection racing (`180 ms` IPv6 head start), strict `ipv4_only` / `ipv6_only` socket policies (including multicast/SSM `UdpEndpoint::parse_with_family`), and RFC 1928/1929 `socks5://` + `socks5h://` (remote DNS) and HTTP `CONNECT` proxies.
+   - `SmartRouter` probes candidate channel routes in parallel, tracks EWMA latency and failure penalties, automatically fails over across backup M3U/Xtream lines, and in `"smart"` proxy mode routes healthy CDNs directly while tunneling timed-out or geo-fenced (`HTTP 401/403/451`) upstreams through the proxy.
+4. **Zero-Dependency AirPlay 2, DLNA `AVTransport:1` & Google Cast**:
+   - [`cast.rs`](../crates/ferrite-core/src/cast.rs) combines IPv4/IPv6 SSDP `M-SEARCH` (DLNA `MediaRenderer:1` & DIAL `multiscreen-org:service:dial:1`) with multicast DNS-SD (`_googlecast._tcp.local.` & `_airplay._tcp.local.`), driving remote TVs via DLNA SOAP `AVTransport:1`/`RenderingControl:1`, AirPlay HTTP `/play`·`/rate`·`/stop`, Google Cast DIAL launch, and native Apple `AVRoutePickerView` AirPlay 2.
 
 ---
 
-## 4. SQLite WAL + Dual FTS5 Catalog & Embedded MCP Bus
+## 4. SQLite WAL + Dual FTS5 Catalog & 21-Tool Embedded MCP Bus
 
 ```mermaid
 sequenceDiagram
     participant Agent as MCP Client (HTTP /mcp, /sse, or --mcp-stdio)
     participant MCP as ferrite-core::McpServer (Background Thread)
+    participant Cast as Shared CastManager (DLNA / AirPlay / Google Cast)
     participant DB as SQLite WAL + FTS5 (CatalogStore)
     participant UI as Native OS UI & Hybrid Player (250ms Tick / Main RunLoop)
 
-    Agent->>MCP: tools/call (e.g. sources_add_m3u / channels_list / settings_update)
-    MCP->>DB: Direct transactional SQL / FTS5 query
-    MCP-->>UI: Enqueue McpUiCommand (e.g. ReloadCatalog, SetOptions, PlayChannel)
+    Agent->>MCP: tools/call (playback_set_options / cast_control / settings_update)
+    MCP->>DB: Transactional SQL / FTS5 query & settings persistence
+    MCP->>Cast: Optional LAN SSDP/mDNS discovery or SOAP/AirPlay/DIAL cast action
+    MCP-->>UI: Enqueue McpUiCommand (DecodeMode, Subtitles, NetworkPolicy, PlayChannel)
     MCP-->>Agent: JSON-RPC 2.0 CallToolResult
 
     loop Continuous Sync
-        UI->>MCP:poll_commands_json() -> Apply playback, HDR, audio track, or catalog update
+        UI->>MCP: poll_commands_json() -> Apply decode, HDR, subtitle, route, or catalog update
         UI->>MCP: update_player_status_json(McpPlayerSnapshot)
     end
 ```
 
-- **Database Concurrency**: `CatalogStore` opens SQLite in `WAL` (`Write-Ahead Logging`) mode with `NORMAL` synchronous durability and foreign-key enforcement, enabling concurrent instant FTS5 reads from the UI thread while background threads stream XMLTV guides or execute MCP catalog mutations.
-- **Bidirectional MCP Control**: Catalog, EPG, channel CRUD, and persistent settings tools mutate SQLite directly and notify the UI to refresh, while live playback commands (`play_channel`, `playback_control`, `set_audio`, `set_options` including `hdrPreference` and `audioTrackIndex`, and `play_catchup`) dispatch through a lock-protected command queue drained every `250 ms` by the active native OS player.
+- **Shared GUI & MCP State**: `CatalogStore` (`WAL` mode + `FTS5`) and `CastManager` are shared directly between the native GUI and `McpServer`, allowing AI agents and CLI scripts to inspect/control live playback, switch hardware/software decoding, toggle subtitles, configure IPv6/SOCKS5 proxies, or cast channels to LAN TVs in real time.

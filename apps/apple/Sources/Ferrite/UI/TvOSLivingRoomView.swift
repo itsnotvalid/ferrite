@@ -10,6 +10,7 @@ import SwiftUI
 /// - Siri Remote `Play/Pause` button binding & one-click LAN Web Drop playlist importer
 public struct TvOSLivingRoomView: View {
     @Bindable public var viewModel: AppViewModel
+    @Environment(\.scenePhase) private var scenePhase
     @State private var isGuideOverlayVisible: Bool = true
 
     public init(viewModel: AppViewModel) {
@@ -26,6 +27,18 @@ public struct TvOSLivingRoomView: View {
                     .ignoresSafeArea()
             } else {
                 tvVideoStage
+            }
+
+            if viewModel.player.subtitlesEnabled && !viewModel.player.activeSubtitleText.isEmpty && !viewModel.isMultiViewEnabled {
+                VStack {
+                    Spacer()
+                    SubtitleOverlayView(
+                        text: viewModel.player.activeSubtitleText,
+                        scale: viewModel.player.subtitleScale * 1.25,
+                        bgOpacity: viewModel.player.subtitleBgOpacity
+                    )
+                    .padding(.bottom, 120)
+                }
             }
 
             // Top-right Diagnostics HUD
@@ -66,6 +79,9 @@ public struct TvOSLivingRoomView: View {
                 }
             }
         }
+        .onChange(of: scenePhase) { _, newPhase in
+            viewModel.handleSceneActivityChange(isActive: newPhase == .active)
+        }
         .onPlayPauseCommand {
             viewModel.player.togglePlayPause()
         }
@@ -79,6 +95,12 @@ public struct TvOSLivingRoomView: View {
         }
         .sheet(isPresented: $viewModel.isShowingEPGInspector) {
             EPGInspectorView(viewModel: viewModel)
+        }
+        .sheet(isPresented: $viewModel.isShowingCastSheet) {
+            CastControlSheet(viewModel: viewModel)
+        }
+        .sheet(isPresented: $viewModel.isShowingNetworkSheet) {
+            NetworkProxySheet(viewModel: viewModel)
         }
     }
 
@@ -104,7 +126,7 @@ public struct TvOSLivingRoomView: View {
     private var guideDrawerOverlay: some View {
         HStack(spacing: 24) {
             // Left Rail: Groups & Quick Actions
-            VStack(alignment: .leading, spacing: 14) {
+            VStack(alignment: .leading, spacing: 12) {
                 Text("Ferrite TV")
                     .font(.title2.bold())
 
@@ -130,9 +152,12 @@ public struct TvOSLivingRoomView: View {
                 }
 
                 Button {
-                    viewModel.player.showDiagnosticsHUD.toggle()
+                    let cases = DecodeModePreference.allCases
+                    let idx = cases.firstIndex(of: viewModel.player.decodePreference) ?? 0
+                    let next = cases[(idx + 1) % cases.count]
+                    viewModel.player.setDecodePreference(next, persistIn: viewModel.catalog)
                 } label: {
-                    Label("Stats HUD", systemImage: "waveform.path.ecg.rectangle")
+                    Label("Decode: \(viewModel.player.decodePreference.shortBadge)", systemImage: "cpu")
                 }
 
                 Button {
@@ -142,6 +167,15 @@ public struct TvOSLivingRoomView: View {
                     viewModel.player.setHdrPreference(next, persistIn: viewModel.catalog)
                 } label: {
                     Label("HDR: \(viewModel.player.hdrPreference.rawValue)", systemImage: "sparkles.tv")
+                }
+
+                Button {
+                    viewModel.player.setSubtitlesEnabled(!viewModel.player.subtitlesEnabled, persistIn: viewModel.catalog)
+                } label: {
+                    Label(
+                        viewModel.player.subtitlesEnabled ? "Subtitles: ON" : "Subtitles: OFF",
+                        systemImage: viewModel.player.subtitlesEnabled ? "captions.bubble.fill" : "captions.bubble"
+                    )
                 }
 
                 if viewModel.player.availableAudioTracks.count > 1 {
@@ -155,6 +189,24 @@ public struct TvOSLivingRoomView: View {
                             .displayTitle ?? "Audio"
                         Label("Audio: \(curTitle)", systemImage: "waveform")
                     }
+                }
+
+                Button {
+                    viewModel.isShowingCastSheet = true
+                } label: {
+                    Label("Cast / AirPlay", systemImage: "airplayvideo")
+                }
+
+                Button {
+                    viewModel.isShowingNetworkSheet = true
+                } label: {
+                    Label("Network / IPv6 / Proxy", systemImage: "network")
+                }
+
+                Button {
+                    viewModel.player.showDiagnosticsHUD.toggle()
+                } label: {
+                    Label("Stats HUD", systemImage: "waveform.path.ecg.rectangle")
                 }
 
                 Button {

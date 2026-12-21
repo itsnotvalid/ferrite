@@ -6,8 +6,8 @@ use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use ferrite_core::{
-    CatalogStore, ChannelProgrammeRecord, ChannelRecord, GroupSummary, NowPlayingItem,
-    PlaylistSummary, StreamRoute,
+    CastDevice, CastManager, CatalogStore, ChannelProgrammeRecord, ChannelRecord, GroupSummary,
+    NetworkPolicy, NowPlayingItem, PlaylistSummary, SmartRouter, StreamRoute,
 };
 use ferrite_media::{probe_stream, EngineRoute};
 
@@ -57,10 +57,10 @@ pub fn compute_workspace_layout(
             },
             epg_panel: None,
             hud_box: RectI32 {
-                x: (w - 336).max(16),
+                x: (w - 350).max(16),
                 y: 16,
-                w: 320,
-                h: 118,
+                w: 334,
+                h: 136,
             },
         };
     }
@@ -109,16 +109,16 @@ pub fn compute_workspace_layout(
             None
         },
         hud_box: RectI32 {
-            x: stage_x + (stage_w - 326).max(12),
+            x: stage_x + (stage_w - 340).max(12),
             y: 12,
-            w: 314,
-            h: 114,
+            w: 328,
+            h: 134,
         },
     }
 }
 
 /// Converts 4-byte big-endian AVCC/HVCC length-prefixed NAL units emitted by `ferrite-media`
-/// into Annex-B (`00 00 00 01`) access units expected by Windows Media Foundation hardware MFTs.
+/// into Annex-B (`00 00 00 01`) access units expected by Windows Media Foundation MFTs.
 pub fn avcc_to_annex_b(parameter_sets: &[Vec<u8>], avcc_hvcc: &[u8], prepend_ps: bool) -> Vec<u8> {
     let ps_bytes: usize = if prepend_ps {
         parameter_sets.iter().map(|p| 4 + p.len()).sum()
@@ -164,6 +164,12 @@ pub struct WinPlaybackHud {
     pub video_summary: String,
     pub audio_summary: String,
     pub hdr_format: String,
+    pub decode_badge: String,
+    pub network_badge: String,
+    pub active_subtitle: String,
+    pub subtitle_track_index: Option<usize>,
+    pub subtitle_tracks_count: usize,
+    pub active_route_index: usize,
     pub audio_codec_name: String,
     pub audio_track_index: usize,
     pub rate: f32,
@@ -177,12 +183,27 @@ pub struct WinPlaybackHud {
 
 pub struct WinAppState {
     pub store: std::sync::Arc<std::sync::Mutex<CatalogStore>>,
+    pub cast_manager: CastManager,
+    pub discovered_cast_devices: Vec<CastDevice>,
+    pub cast_cursor: usize,
+    pub smart_router: SmartRouter,
     pub mcp_server: Option<ferrite_core::McpServer>,
     pub mcp_enabled: bool,
     pub mcp_allow_lan: bool,
     pub mcp_port: u16,
     pub mcp_endpoint: String,
     pub hdr_preference: String,
+    pub decode_mode: String,
+    pub background_play_offscreen: bool,
+    pub paused_for_offscreen: bool,
+    pub subtitles_enabled: bool,
+    pub subtitle_delay_ms: i32,
+    pub subtitle_scale: f32,
+    pub ip_stack_mode: String,
+    pub smart_routing_enabled: bool,
+    pub proxy_mode: String,
+    pub proxy_url: String,
+    pub no_proxy: String,
 
     pub playlists: Vec<PlaylistSummary>,
     pub selected_playlist_id: Option<i64>,
@@ -209,11 +230,20 @@ pub struct WinAppState {
 
 #[derive(Debug, Clone)]
 pub enum WinMcpEffect {
+    StartRoutes {
+        routes: Vec<StreamRoute>,
+        preferred_idx: usize,
+        smart_probe: bool,
+    },
     StartStream(StreamRoute),
     SetPaused(bool),
     StopStream,
     SelectAudioTrack(usize),
+    SelectSubtitleTrack(Option<usize>),
+    SetSubtitleDelayMs(i32),
     SetHdrPreference(String),
+    SetDecodeMode(String),
+    SetNetworkPolicy(NetworkPolicy),
     ImportM3uUrl {
         name: String,
         url: String,
@@ -239,12 +269,27 @@ impl WinAppState {
 
         let mut s = Self {
             store,
+            cast_manager: CastManager::new(),
+            discovered_cast_devices: Vec::new(),
+            cast_cursor: 0,
+            smart_router: SmartRouter::new(),
             mcp_server: None,
             mcp_enabled: false,
             mcp_allow_lan: settings.mcp_allow_lan,
             mcp_port: settings.mcp_port,
             mcp_endpoint: format!("http://127.0.0.1:{}/mcp", settings.mcp_port),
             hdr_preference: settings.hdr_preference,
+            decode_mode: settings.decode_mode,
+            background_play_offscreen: settings.background_play_offscreen,
+            paused_for_offscreen: false,
+            subtitles_enabled: settings.subtitles_enabled,
+            subtitle_delay_ms: settings.subtitle_delay_ms as i32,
+            subtitle_scale: settings.subtitle_scale,
+            ip_stack_mode: settings.ip_stack_mode,
+            smart_routing_enabled: settings.smart_routing_enabled,
+            proxy_mode: settings.proxy_mode,
+            proxy_url: settings.proxy_url.unwrap_or_default(),
+            no_proxy: settings.no_proxy,
             playlists: Vec::new(),
             selected_playlist_id: None,
             groups: Vec::new(),
@@ -275,6 +320,16 @@ impl WinAppState {
             s.set_mcp_enabled(true);
         }
         Ok(s)
+    }
+
+    pub fn network_policy(&self) -> NetworkPolicy {
+        NetworkPolicy::from_settings_fields(
+            &self.ip_stack_mode,
+            self.smart_routing_enabled,
+            &self.proxy_mode,
+            &self.proxy_url,
+            &self.no_proxy,
+        )
     }
 
     pub fn unix_now() -> i64 {
@@ -308,8 +363,9 @@ impl WinAppState {
         if let Some(mut prev) = self.mcp_server.take() {
             prev.stop();
         }
-        match ferrite_core::McpServer::start_with_shared_store(
+        match ferrite_core::McpServer::start_with_shared_store_and_cast(
             std::sync::Arc::clone(&self.store),
+            self.cast_manager.clone(),
             self.mcp_port,
             self.mcp_allow_lan,
         ) {
@@ -321,7 +377,8 @@ impl WinAppState {
                 if let Ok(guard) = self.store.lock() {
                     let _ = guard.set_setting("mcp_enabled", "true");
                 }
-                self.hud.status_banner = Some(format!("MCP Server active at {}", self.mcp_endpoint));
+                self.hud.status_banner =
+                    Some(format!("MCP Server active at {}", self.mcp_endpoint));
             }
             Err(err) => {
                 self.mcp_enabled = false;
@@ -440,6 +497,14 @@ impl WinAppState {
             .ok()
             .and_then(|g| g.get_channel_streams(ch.id).ok())
             .unwrap_or_default();
+        if self.active_routes.is_empty() {
+            self.active_routes.push(StreamRoute {
+                url: ch.active_url.clone(),
+                label: None,
+                user_agent: ch.active_user_agent.clone(),
+                referer: ch.active_referer.clone(),
+            });
+        }
         let r_idx = route_override
             .unwrap_or(ch.preferred_stream_idx)
             .min(self.active_routes.len().saturating_sub(1));
@@ -447,12 +512,7 @@ impl WinAppState {
         self.is_playing = true;
         self.reload_schedule();
 
-        let route = self.active_routes.get(r_idx).cloned().unwrap_or(StreamRoute {
-            url: ch.active_url.clone(),
-            label: None,
-            user_agent: ch.active_user_agent.clone(),
-            referer: ch.active_referer.clone(),
-        });
+        let route = self.active_routes[r_idx].clone();
         Some((ch, route))
     }
 
@@ -515,9 +575,12 @@ impl WinAppState {
                                         .get("routeIndex")
                                         .and_then(|v| v.as_flexible_i64())
                                         .map(|i| i.max(0) as usize);
-                                    if let Some((_, route)) = self.select_channel_by_id(cid, r_idx)
-                                    {
-                                        effects.push(WinMcpEffect::StartStream(route));
+                                    if self.select_channel_by_id(cid, r_idx).is_some() {
+                                        effects.push(WinMcpEffect::StartRoutes {
+                                            routes: self.active_routes.clone(),
+                                            preferred_idx: self.active_route_idx,
+                                            smart_probe: r_idx.is_none(),
+                                        });
                                     }
                                 }
                             }
@@ -540,21 +603,34 @@ impl WinAppState {
                                         effects.push(WinMcpEffect::StopStream);
                                     }
                                     Some("next_channel") => {
-                                        if let Some((_, route)) = self.zap_relative(1) {
-                                            effects.push(WinMcpEffect::StartStream(route));
+                                        if self.zap_relative(1).is_some() {
+                                            effects.push(WinMcpEffect::StartRoutes {
+                                                routes: self.active_routes.clone(),
+                                                preferred_idx: self.active_route_idx,
+                                                smart_probe: true,
+                                            });
                                         }
                                     }
                                     Some("previous_channel") => {
-                                        if let Some((_, route)) = self.zap_relative(-1) {
-                                            effects.push(WinMcpEffect::StartStream(route));
+                                        if self.zap_relative(-1).is_some() {
+                                            effects.push(WinMcpEffect::StartRoutes {
+                                                routes: self.active_routes.clone(),
+                                                preferred_idx: self.active_route_idx,
+                                                smart_probe: true,
+                                            });
                                         }
                                     }
                                     Some("return_to_live") => {
                                         if let Some(cid) = self.selected_channel_id {
-                                            if let Some((_, route)) =
-                                                self.select_channel_by_id(cid, Some(self.active_route_idx))
+                                            if self
+                                                .select_channel_by_id(cid, Some(self.active_route_idx))
+                                                .is_some()
                                             {
-                                                effects.push(WinMcpEffect::StartStream(route));
+                                                effects.push(WinMcpEffect::StartRoutes {
+                                                    routes: self.active_routes.clone(),
+                                                    preferred_idx: self.active_route_idx,
+                                                    smart_probe: false,
+                                                });
                                             }
                                         }
                                     }
@@ -562,6 +638,7 @@ impl WinAppState {
                                 }
                             }
                             "set_options" => {
+                                let mut restart_needed = false;
                                 if let Some(mv) =
                                     obj.get("multiViewEnabled").and_then(|v| v.as_bool())
                                 {
@@ -590,6 +667,61 @@ impl WinAppState {
                                     effects.push(WinMcpEffect::SetHdrPreference(
                                         hdr_p.to_string(),
                                     ));
+                                    restart_needed = true;
+                                }
+                                if let Some(dec_m) =
+                                    obj.get("decodeMode").and_then(|v| v.as_str())
+                                {
+                                    self.decode_mode = dec_m.to_ascii_lowercase();
+                                    if let Ok(guard) = self.store.lock() {
+                                        let _ = guard.set_setting("decode_mode", &self.decode_mode);
+                                    }
+                                    effects.push(WinMcpEffect::SetDecodeMode(
+                                        self.decode_mode.clone(),
+                                    ));
+                                    restart_needed = true;
+                                }
+                                if let Some(bg) = obj
+                                    .get("backgroundPlayOffscreen")
+                                    .and_then(|v| v.as_bool())
+                                {
+                                    self.background_play_offscreen = bg;
+                                    if let Ok(guard) = self.store.lock() {
+                                        let _ = guard.set_setting(
+                                            "background_play_offscreen",
+                                            if bg { "true" } else { "false" },
+                                        );
+                                    }
+                                }
+                                if let Some(sub_on) =
+                                    obj.get("subtitlesEnabled").and_then(|v| v.as_bool())
+                                {
+                                    self.subtitles_enabled = sub_on;
+                                    effects.push(WinMcpEffect::SelectSubtitleTrack(if sub_on {
+                                        Some(0)
+                                    } else {
+                                        None
+                                    }));
+                                }
+                                if let Some(sub_idx) = obj
+                                    .get("subtitleTrackIndex")
+                                    .and_then(|v| v.as_flexible_i64())
+                                {
+                                    let sel = if sub_idx < 0 {
+                                        None
+                                    } else {
+                                        Some(sub_idx as usize)
+                                    };
+                                    self.subtitles_enabled = sel.is_some();
+                                    effects.push(WinMcpEffect::SelectSubtitleTrack(sel));
+                                }
+                                if let Some(sub_d) =
+                                    obj.get("subtitleDelayMs").and_then(|v| v.as_flexible_i64())
+                                {
+                                    self.subtitle_delay_ms = sub_d as i32;
+                                    effects.push(WinMcpEffect::SetSubtitleDelayMs(
+                                        self.subtitle_delay_ms,
+                                    ));
                                 }
                                 if let Some(t_idx) =
                                     obj.get("audioTrackIndex").and_then(|v| v.as_flexible_i64())
@@ -602,12 +734,26 @@ impl WinAppState {
                                     obj.get("routeIndex").and_then(|v| v.as_flexible_i64())
                                 {
                                     if let Some(cid) = self.selected_channel_id {
-                                        if let Some((_, route)) =
-                                            self.select_channel_by_id(cid, Some(r_idx.max(0) as usize))
+                                        if self
+                                            .select_channel_by_id(cid, Some(r_idx.max(0) as usize))
+                                            .is_some()
                                         {
-                                            effects.push(WinMcpEffect::StartStream(route));
+                                            effects.push(WinMcpEffect::StartRoutes {
+                                                routes: self.active_routes.clone(),
+                                                preferred_idx: self.active_route_idx,
+                                                smart_probe: false,
+                                            });
                                         }
                                     }
+                                    restart_needed = false;
+                                }
+                                if restart_needed && self.is_playing && !self.active_routes.is_empty()
+                                {
+                                    effects.push(WinMcpEffect::StartRoutes {
+                                        routes: self.active_routes.clone(),
+                                        preferred_idx: self.active_route_idx,
+                                        smart_probe: false,
+                                    });
                                 }
                             }
                             "play_catchup" => {
@@ -686,6 +832,66 @@ impl WinAppState {
                                             hdr_p.to_string(),
                                         ));
                                     }
+                                    if let Some(dec_m) =
+                                        st.get("decodeMode").and_then(|v| v.as_str())
+                                    {
+                                        self.decode_mode = dec_m.to_ascii_lowercase();
+                                        effects.push(WinMcpEffect::SetDecodeMode(
+                                            self.decode_mode.clone(),
+                                        ));
+                                    }
+                                    if let Some(bg) = st
+                                        .get("backgroundPlayOffscreen")
+                                        .and_then(|v| v.as_bool())
+                                    {
+                                        self.background_play_offscreen = bg;
+                                    }
+                                    if let Some(sub_on) =
+                                        st.get("subtitlesEnabled").and_then(|v| v.as_bool())
+                                    {
+                                        self.subtitles_enabled = sub_on;
+                                        effects.push(WinMcpEffect::SelectSubtitleTrack(if sub_on {
+                                            Some(0)
+                                        } else {
+                                            None
+                                        }));
+                                    }
+                                    if let Some(sub_d) = st
+                                        .get("subtitleDelayMs")
+                                        .and_then(|v| v.as_flexible_i64())
+                                    {
+                                        self.subtitle_delay_ms = sub_d as i32;
+                                        effects.push(WinMcpEffect::SetSubtitleDelayMs(
+                                            self.subtitle_delay_ms,
+                                        ));
+                                    }
+                                    if let Some(sub_sc) =
+                                        st.get("subtitleScale").and_then(|v| v.as_f64())
+                                    {
+                                        self.subtitle_scale = (sub_sc as f32).clamp(0.6, 2.2);
+                                    }
+                                    if let Some(ip_m) =
+                                        st.get("ipStackMode").and_then(|v| v.as_str())
+                                    {
+                                        self.ip_stack_mode = ip_m.to_string();
+                                    }
+                                    if let Some(sr) =
+                                        st.get("smartRoutingEnabled").and_then(|v| v.as_bool())
+                                    {
+                                        self.smart_routing_enabled = sr;
+                                    }
+                                    if let Some(pm) = st.get("proxyMode").and_then(|v| v.as_str()) {
+                                        self.proxy_mode = pm.to_string();
+                                    }
+                                    if let Some(pu) = st.get("proxyUrl").and_then(|v| v.as_str()) {
+                                        self.proxy_url = pu.to_string();
+                                    }
+                                    if let Some(np) = st.get("noProxy").and_then(|v| v.as_str()) {
+                                        self.no_proxy = np.to_string();
+                                    }
+                                    effects.push(WinMcpEffect::SetNetworkPolicy(
+                                        self.network_policy(),
+                                    ));
                                 }
                             }
                             _ => {}
@@ -767,7 +973,7 @@ mod tests {
 
         // AVCC -> Annex-B conversion for Media Foundation MFTs
         let sps = vec![0x67, 0x64, 0x00, 0x1F];
-        let pps = vec![0x68, 0xEB, 0xE3, 0xCB];
+        let pps = vec![0x68, 0xEB, 0xE3, CB_TEST];
         let avcc = [0x00, 0x00, 0x00, 0x03, 0x65, 0x88, 0x84];
         let annex_b = avcc_to_annex_b(&[sps, pps], &avcc, true);
         assert_eq!(
@@ -780,6 +986,18 @@ mod tests {
         );
 
         let mut app = WinAppState::open(None).expect("in-memory WinAppState");
+        assert_eq!(app.decode_mode, "auto");
+        assert!(!app.background_play_offscreen);
+        assert!(!app.subtitles_enabled);
+        assert_eq!(app.ip_stack_mode, "auto");
+        assert!(app.smart_routing_enabled);
+
+        app.proxy_mode = "smart".to_string();
+        app.proxy_url = "socks5h://127.0.0.1:1080".to_string();
+        let pol = app.network_policy();
+        assert_eq!(pol.proxy_mode.as_code(), "smart");
+        assert!(pol.proxy.is_some());
+
         app.store
             .lock()
             .unwrap()
@@ -803,12 +1021,24 @@ mod tests {
         let (c_wrap, _) = app.zap_relative(1).unwrap();
         assert_eq!(c_wrap.name, "Channel A");
 
-        // Verify MCP toggle on WinAppState
+        // Verify MCP toggle + shared CastManager on WinAppState
         app.mcp_port = 0; // ephemeral port for test
         app.set_mcp_enabled(true);
         assert!(app.mcp_enabled);
         assert!(app.mcp_port > 0);
+        let added = app
+            .cast_manager
+            .add_manual_device(
+                "Living Room TV",
+                ferrite_core::CastProtocol::Dlna,
+                "192.168.1.44:1400",
+                1400,
+            )
+            .unwrap();
+        assert_eq!(added.port, 1400);
         app.set_mcp_enabled(false);
         assert!(!app.mcp_enabled);
     }
+
+    const CB_TEST: u8 = 0xCB;
 }

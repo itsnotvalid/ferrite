@@ -90,6 +90,20 @@ struct FerriteApp: App {
 
                 Divider()
 
+                Menu("Video Decoder (HW / SW)") {
+                    ForEach(DecodeModePreference.allCases) { dec in
+                        Button {
+                            viewModel.player.setDecodePreference(dec, persistIn: viewModel.catalog)
+                        } label: {
+                            if dec == viewModel.player.decodePreference {
+                                Text("✓ \(dec.rawValue)")
+                            } else {
+                                Text(dec.rawValue)
+                            }
+                        }
+                    }
+                }
+
                 Menu("HDR & Dynamic Range") {
                     ForEach(HdrModePreference.allCases) { hdrPref in
                         Button {
@@ -101,6 +115,40 @@ struct FerriteApp: App {
                                 Text(hdrPref.rawValue)
                             }
                         }
+                    }
+                }
+
+                Menu("Subtitles & Captions") {
+                    Toggle(
+                        "Enable Subtitles / Closed Captions",
+                        isOn: Binding(
+                            get: { viewModel.player.subtitlesEnabled },
+                            set: { viewModel.player.setSubtitlesEnabled($0, persistIn: viewModel.catalog) }
+                        )
+                    )
+                    if !viewModel.player.availableSubtitleTracks.isEmpty {
+                        Divider()
+                        ForEach(viewModel.player.availableSubtitleTracks) { sub in
+                            Button {
+                                viewModel.player.selectSubtitleTrack(sub.index, persistIn: viewModel.catalog)
+                            } label: {
+                                if viewModel.player.subtitlesEnabled && sub.index == viewModel.player.selectedSubtitleTrackIndex {
+                                    Text("✓ \(sub.displayTitle)")
+                                } else {
+                                    Text(sub.displayTitle)
+                                }
+                            }
+                        }
+                    }
+                    Divider()
+                    Button("Subtitle Delay −250 ms (\(viewModel.player.subtitleDelayMs) ms)") {
+                        viewModel.player.adjustSubtitleDelay(deltaMs: -250, persistIn: viewModel.catalog)
+                    }
+                    Button("Subtitle Delay +250 ms") {
+                        viewModel.player.adjustSubtitleDelay(deltaMs: 250, persistIn: viewModel.catalog)
+                    }
+                    Button("Reset Subtitle Delay") {
+                        viewModel.player.adjustSubtitleDelay(deltaMs: 0, reset: true, persistIn: viewModel.catalog)
                     }
                 }
 
@@ -119,6 +167,26 @@ struct FerriteApp: App {
                         }
                     }
                 }
+
+                Divider()
+
+                Toggle(
+                    "Off-Screen Background Playback",
+                    isOn: Binding(
+                        get: { viewModel.primaryPlayer.backgroundPlayOffscreen },
+                        set: { viewModel.primaryPlayer.setBackgroundPlayOffscreen($0, persistIn: viewModel.catalog) }
+                    )
+                )
+
+                Button("Cast / AirPlay / DLNA / Google Cast…") {
+                    viewModel.isShowingCastSheet = true
+                }
+                .keyboardShortcut("k", modifiers: [.command])
+
+                Button("Network, IPv6, Smart Routing & Proxy…") {
+                    viewModel.isShowingNetworkSheet = true
+                }
+                .keyboardShortcut(",", modifiers: [.command, .shift])
             }
 
             CommandMenu("MCP Server") {

@@ -8,6 +8,7 @@ pub mod hls;
 pub mod pipeline;
 pub mod probe;
 pub mod rtp_udp;
+pub mod subtitles;
 pub mod ts;
 pub mod video;
 
@@ -16,12 +17,19 @@ pub use audio::{
 };
 pub use flv::FlvDemuxer;
 pub use hls::{
-    parse_hls_manifest, resolve_relative_url, select_best_variant, select_best_variant_with_hdr,
-    HdrPreference, HlsLiveTracker, HlsManifest, HlsMediaPlaylist, HlsSegment, HlsVariant,
+    parse_hls_manifest, parse_hls_subtitle_renditions, resolve_relative_url, select_best_variant,
+    select_best_variant_with_hdr, HdrPreference, HlsLiveTracker, HlsManifest, HlsMediaPlaylist,
+    HlsSegment, HlsSubtitleRendition, HlsVariant,
 };
 pub use pipeline::{LiveRateController, PipelineEvent, TsMediaSession};
 pub use probe::{detect_mpeg_ts_sync, probe_stream, ContainerFormat, EngineRoute, FallbackReason};
-pub use rtp_udp::{unpack_rtp_payload, RtpReorderBuffer, RtpReorderStats, UdpEndpoint};
+pub use rtp_udp::{
+    unpack_rtp_payload, IpFamilyPreference, RtpReorderBuffer, RtpReorderStats, UdpEndpoint,
+};
+pub use subtitles::{
+    parse_srt, parse_subtitles_auto, parse_webvtt, Cea608Decoder, SubtitleCue, SubtitleFormat,
+    SubtitleTrackInfo, TeletextSubtitleDecoder,
+};
 pub use ts::{AudioTrackInfo, DemuxPacket, MpegTsDemuxer, PtsUnwrapper, TsDemuxStats};
 pub use video::{
     classify_itu_t_t35_hdr, split_annex_b_nals, HdrFormat, HdrStaticMetadata,

@@ -63,7 +63,7 @@ targets:
         UILaunchScreen: {}
         UIBackgroundModes:
           - audio
-        NSLocalNetworkUsageDescription: "Ferrite uses your local network for UDP/RTP multicast streams and LAN playlist import."
+        NSLocalNetworkUsageDescription: "Ferrite uses your local network for IPv4/IPv6 UDP/RTP multicast streams, AirPlay/DLNA/Google Cast discovery, and LAN playlist import."
         NSAppTransportSecurity:
           NSAllowsArbitraryLoads: true
         UISupportedInterfaceOrientations:
@@ -104,7 +104,7 @@ targets:
         UILaunchScreen: {}
         UIBackgroundModes:
           - audio
-        NSLocalNetworkUsageDescription: "Ferrite uses your local network for UDP/RTP multicast streams and the Apple TV LAN playlist importer."
+        NSLocalNetworkUsageDescription: "Ferrite uses your local network for IPv4/IPv6 UDP/RTP multicast streams, AirPlay/DLNA/Google Cast discovery, and the Apple TV LAN playlist importer."
         NSAppTransportSecurity:
           NSAllowsArbitraryLoads: true
     settings:
