@@ -20,18 +20,19 @@ use ferrite_core::{
     push_payload_to_tv, scan_local_directory, scan_share_into_store, CastDevice, CastManager,
     CastProtocol, CatalogStore, ChannelProgrammeRecord, ChannelRecord, GroupSummary, IpStackMode,
     McpPlayerSnapshot, McpServer, MediaItemRecord, MediaShareRecord, NetworkPolicy, NowPlayingItem,
-    PluginRecord, SendToTvServer, StreamRoute, TvGuideChannelRow,
+    PluginRecord, SendToTvServer, StreamRoute, SystemMetricsSampler, TvGuideChannelRow,
 };
 
 use crate::curl_net::http_get_bytes_with_policy;
 use crate::dl::SharedLib;
-use crate::gst_media::{GstApi, LinuxHybridPlayer};
+use crate::gst_media::{GstApi, LinuxHybridPlayer, LinuxSubtitleAppearance};
 
 type GtkWidget = c_void;
 type GtkApplication = c_void;
 
 const GTK_ORIENTATION_HORIZONTAL: c_int = 0;
 const GTK_ORIENTATION_VERTICAL: c_int = 1;
+const GTK_ALIGN_START: c_int = 1;
 const GTK_ALIGN_END: c_int = 2;
 const GTK_ALIGN_CENTER: c_int = 3;
 const GTK_STYLE_PROVIDER_PRIORITY_APPLICATION: c_uint = 600;
@@ -59,6 +60,8 @@ pub struct GtkApi {
     pub gtk_window_set_default_size: unsafe extern "C" fn(*mut GtkWidget, c_int, c_int),
     pub gtk_window_set_child: unsafe extern "C" fn(*mut GtkWidget, *mut GtkWidget),
     pub gtk_window_present: unsafe extern "C" fn(*mut GtkWidget),
+    pub gtk_window_fullscreen: unsafe extern "C" fn(*mut GtkWidget),
+    pub gtk_window_unfullscreen: unsafe extern "C" fn(*mut GtkWidget),
 
     pub gdk_display_get_default: unsafe extern "C" fn() -> *mut c_void,
     pub gtk_css_provider_new: unsafe extern "C" fn() -> *mut c_void,
@@ -75,6 +78,7 @@ pub struct GtkApi {
     pub gtk_widget_set_vexpand: unsafe extern "C" fn(*mut GtkWidget, c_int),
     pub gtk_widget_set_halign: unsafe extern "C" fn(*mut GtkWidget, c_int),
     pub gtk_widget_set_valign: unsafe extern "C" fn(*mut GtkWidget, c_int),
+    pub gtk_widget_set_margin_top: unsafe extern "C" fn(*mut GtkWidget, c_int),
     pub gtk_widget_set_margin_bottom: unsafe extern "C" fn(*mut GtkWidget, c_int),
     pub gtk_widget_set_visible: unsafe extern "C" fn(*mut GtkWidget, c_int),
     pub gtk_widget_get_mapped: unsafe extern "C" fn(*mut GtkWidget) -> c_int,
@@ -102,6 +106,8 @@ pub struct GtkApi {
     pub gtk_button_set_label: unsafe extern "C" fn(*mut GtkWidget, *const c_char),
     pub gtk_picture_new: unsafe extern "C" fn() -> *mut GtkWidget,
     pub gtk_picture_set_paintable: unsafe extern "C" fn(*mut GtkWidget, *mut c_void),
+    pub gtk_picture_set_can_shrink: unsafe extern "C" fn(*mut GtkWidget, c_int),
+    pub gtk_picture_set_content_fit: Option<unsafe extern "C" fn(*mut GtkWidget, c_int)>,
 }
 
 static GTK_API: OnceLock<Result<GtkApi, String>> = OnceLock::new();
@@ -127,6 +133,8 @@ impl GtkApi {
                     gtk_window_set_default_size: gtk.sym("gtk_window_set_default_size")?,
                     gtk_window_set_child: gtk.sym("gtk_window_set_child")?,
                     gtk_window_present: gtk.sym("gtk_window_present")?,
+                    gtk_window_fullscreen: gtk.sym("gtk_window_fullscreen")?,
+                    gtk_window_unfullscreen: gtk.sym("gtk_window_unfullscreen")?,
 
                     gdk_display_get_default: gtk.sym("gdk_display_get_default")?,
                     gtk_css_provider_new: gtk.sym("gtk_css_provider_new")?,
@@ -143,6 +151,7 @@ impl GtkApi {
                     gtk_widget_set_vexpand: gtk.sym("gtk_widget_set_vexpand")?,
                     gtk_widget_set_halign: gtk.sym("gtk_widget_set_halign")?,
                     gtk_widget_set_valign: gtk.sym("gtk_widget_set_valign")?,
+                    gtk_widget_set_margin_top: gtk.sym("gtk_widget_set_margin_top")?,
                     gtk_widget_set_margin_bottom: gtk.sym("gtk_widget_set_margin_bottom")?,
                     gtk_widget_set_visible: gtk.sym("gtk_widget_set_visible")?,
                     gtk_widget_get_mapped: gtk.sym("gtk_widget_get_mapped")?,
@@ -170,6 +179,8 @@ impl GtkApi {
                     gtk_button_set_label: gtk.sym("gtk_button_set_label")?,
                     gtk_picture_new: gtk.sym("gtk_picture_new")?,
                     gtk_picture_set_paintable: gtk.sym("gtk_picture_set_paintable")?,
+                    gtk_picture_set_can_shrink: gtk.sym("gtk_picture_set_can_shrink")?,
+                    gtk_picture_set_content_fit: gtk.sym("gtk_picture_set_content_fit").ok(),
 
                     _glib: glib,
                     _gobj: gobj,
@@ -190,7 +201,6 @@ window { background-color: #090b11; color: #f1f5f9; }
 .epgpanel { background-color: #0f172a; padding: 12px; }
 .videostage { background-color: #000000; }
 .hudlabel { background-color: #111827; color: #86efac; font-family: monospace; font-size: 11px; padding: 8px 12px; border-radius: 8px; }
-.subtitlelabel { background-color: rgba(8, 12, 20, 0.78); color: #ffffff; font-weight: bold; font-size: 17px; padding: 8px 16px; border-radius: 8px; }
 .controlbar { background-color: #0f172a; padding: 8px 12px; }
 ";
 
@@ -202,7 +212,6 @@ window { background-color: #000000; color: #f8fafc; }
 .epgpanel { background-color: #050507; padding: 12px; }
 .videostage { background-color: #000000; }
 .hudlabel { background-color: #09090b; color: #f59e0b; font-family: monospace; font-size: 11px; padding: 8px 12px; border-radius: 8px; }
-.subtitlelabel { background-color: rgba(0, 0, 0, 0.85); color: #ffffff; font-weight: bold; font-size: 17px; padding: 8px 16px; border-radius: 8px; }
 .controlbar { background-color: #050507; padding: 8px 12px; }
 ";
 
@@ -214,16 +223,50 @@ window { background-color: #f8fafc; color: #0f172a; }
 .epgpanel { background-color: #f1f5f9; padding: 12px; }
 .videostage { background-color: #000000; }
 .hudlabel { background-color: #1e293b; color: #86efac; font-family: monospace; font-size: 11px; padding: 8px 12px; border-radius: 8px; }
-.subtitlelabel { background-color: rgba(15, 23, 42, 0.82); color: #ffffff; font-weight: bold; font-size: 17px; padding: 8px 16px; border-radius: 8px; }
 .controlbar { background-color: #e2e8f0; padding: 8px 12px; }
 ";
 
-fn css_for_theme(theme_mode: &str) -> &'static str {
-    match theme_mode {
+fn build_theme_and_subtitle_css(ctx: &LinuxGuiContext) -> String {
+    let base = match ctx.theme_mode.as_str() {
         "amoled_black" => AMOLED_BLACK_CSS,
         "light" => LIGHT_THEME_CSS,
         _ => DARK_CINEMA_CSS,
-    }
+    };
+    let font_px = (18.0 * ctx.subtitle_scale.clamp(0.6, 2.2)).round() as i32;
+    let weight = if ctx.subtitle_bold { "bold" } else { "normal" };
+    let font_fam = match ctx.subtitle_font_family.as_str() {
+        "serif" => "serif",
+        "mono" => "monospace",
+        "sans" => "sans-serif",
+        _ => "sans-serif",
+    };
+    let alpha = ctx.subtitle_bg_opacity.clamp(0.0, 1.0);
+    let (bg_css, shadow_css, pad_css) = match ctx.subtitle_style.as_str() {
+        "outline" => (
+            "background-color: transparent;".to_string(),
+            "text-shadow: -2px 0 #000, 2px 0 #000, 0 -2px #000, 0 2px #000;",
+            "padding: 4px 12px; border-radius: 0px;",
+        ),
+        "shadow" => (
+            "background-color: transparent;".to_string(),
+            "text-shadow: 2px 2px 4px rgba(0, 0, 0, 0.95);",
+            "padding: 4px 12px; border-radius: 0px;",
+        ),
+        "cinema" => (
+            format!("background-color: rgba(0, 0, 0, {:.2});", alpha.max(0.75)),
+            "text-shadow: 0 1px 2px rgba(0, 0, 0, 0.9);",
+            "padding: 10px 28px; border-radius: 4px;",
+        ),
+        _ => (
+            format!("background-color: rgba(8, 12, 20, {:.2});", alpha),
+            "text-shadow: 0 1px 2px rgba(0, 0, 0, 0.85);",
+            "padding: 8px 16px; border-radius: 8px;",
+        ),
+    };
+    format!(
+        "{base}\n.subtitlelabel {{ {bg_css} color: {col}; font-family: {font_fam}; font-weight: {weight}; font-size: {font_px}px; {shadow_css} {pad_css} }}\n",
+        col = ctx.subtitle_color
+    )
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -258,7 +301,9 @@ struct LinuxGuiContext {
     send_to_tv_enabled: bool,
     send_to_tv_port: u16,
     player: LinuxHybridPlayer,
+    sys_sampler: SystemMetricsSampler,
     is_playing: bool,
+    is_fullscreen: bool,
     background_play_offscreen: bool,
     paused_for_offscreen: bool,
     pip_enabled: bool,
@@ -268,6 +313,13 @@ struct LinuxGuiContext {
     skip_intro_mode: String,
     parental_controls_enabled: bool,
     parental_max_rating: String,
+    subtitle_color: String,
+    subtitle_style: String,
+    subtitle_font_family: String,
+    subtitle_bold: bool,
+    subtitle_scale: f32,
+    subtitle_bg_opacity: f32,
+    subtitle_position: String,
     ip_stack_mode: String,
     smart_routing_enabled: bool,
     proxy_mode: String,
@@ -293,8 +345,11 @@ struct LinuxGuiContext {
     // GTK widgets
     main_window: *mut GtkWidget,
     css_provider: *mut c_void,
+    tab_bar_box: *mut GtkWidget,
     sidebar_box: *mut GtkWidget,
+    chan_col_box: *mut GtkWidget,
     epg_box: *mut GtkWidget,
+    fullscreen_btn: *mut GtkWidget,
     import_entry: *mut GtkWidget,
     search_entry: *mut GtkWidget,
     pane_title_label: *mut GtkWidget,
@@ -321,6 +376,18 @@ impl LinuxGuiContext {
     fn sync_player_network_policy(&self) {
         self.player
             .set_network_policy(self.current_network_policy());
+    }
+
+    fn sync_player_subtitle_appearance(&self) {
+        self.player.set_subtitle_appearance(LinuxSubtitleAppearance {
+            color: self.subtitle_color.clone(),
+            style: self.subtitle_style.clone(),
+            font_family: self.subtitle_font_family.clone(),
+            bold: self.subtitle_bold,
+            scale: self.subtitle_scale,
+            bg_opacity: self.subtitle_bg_opacity,
+            position: self.subtitle_position.clone(),
+        });
     }
 }
 
@@ -356,11 +423,21 @@ fn default_linux_inbox_dir() -> PathBuf {
 }
 
 unsafe fn apply_linux_theme(gtk: &GtkApi, ctx: &LinuxGuiContext) {
-    if ctx.css_provider.is_null() {
-        return;
+    if !ctx.css_provider.is_null() {
+        let css = build_theme_and_subtitle_css(ctx);
+        if let Ok(cs) = CString::new(css) {
+            (gtk.gtk_css_provider_load_from_string)(ctx.css_provider, cs.as_ptr());
+        }
     }
-    if let Ok(cs) = CString::new(css_for_theme(&ctx.theme_mode)) {
-        (gtk.gtk_css_provider_load_from_string)(ctx.css_provider, cs.as_ptr());
+    if !ctx.subtitle_label.is_null() {
+        let (valign, mtop, mbot) = match ctx.subtitle_position.as_str() {
+            "top" => (GTK_ALIGN_START, 24, 0),
+            "middle" => (GTK_ALIGN_CENTER, 0, 0),
+            _ => (GTK_ALIGN_END, 0, 28),
+        };
+        (gtk.gtk_widget_set_valign)(ctx.subtitle_label, valign);
+        (gtk.gtk_widget_set_margin_top)(ctx.subtitle_label, mtop);
+        (gtk.gtk_widget_set_margin_bottom)(ctx.subtitle_label, mbot);
     }
 }
 
@@ -464,7 +541,9 @@ pub fn run_linux_desktop_app() -> Result<(), String> {
         send_to_tv_enabled: false,
         send_to_tv_port: settings.send_to_tv_port,
         player: LinuxHybridPlayer::new(),
+        sys_sampler: SystemMetricsSampler::new(),
         is_playing: false,
+        is_fullscreen: false,
         background_play_offscreen: settings.background_play_offscreen,
         paused_for_offscreen: false,
         pip_enabled: settings.pip_enabled,
@@ -474,6 +553,13 @@ pub fn run_linux_desktop_app() -> Result<(), String> {
         skip_intro_mode: settings.skip_intro_mode.clone(),
         parental_controls_enabled: settings.parental_controls_enabled,
         parental_max_rating: settings.parental_max_rating.clone(),
+        subtitle_color: settings.subtitle_color.clone(),
+        subtitle_style: settings.subtitle_style.clone(),
+        subtitle_font_family: settings.subtitle_font_family.clone(),
+        subtitle_bold: settings.subtitle_bold,
+        subtitle_scale: settings.subtitle_scale,
+        subtitle_bg_opacity: settings.subtitle_bg_opacity,
+        subtitle_position: settings.subtitle_position.clone(),
         ip_stack_mode: settings.ip_stack_mode.clone(),
         smart_routing_enabled: settings.smart_routing_enabled,
         proxy_mode: settings.proxy_mode.clone(),
@@ -497,8 +583,11 @@ pub fn run_linux_desktop_app() -> Result<(), String> {
         show_hud: settings.show_diagnostics_hud,
         main_window: ptr::null_mut(),
         css_provider: ptr::null_mut(),
+        tab_bar_box: ptr::null_mut(),
         sidebar_box: ptr::null_mut(),
+        chan_col_box: ptr::null_mut(),
         epg_box: ptr::null_mut(),
+        fullscreen_btn: ptr::null_mut(),
         import_entry: ptr::null_mut(),
         search_entry: ptr::null_mut(),
         pane_title_label: ptr::null_mut(),
@@ -518,6 +607,7 @@ pub fn run_linux_desktop_app() -> Result<(), String> {
     ctx.player.set_subtitles_enabled(settings.subtitles_enabled);
     ctx.player
         .set_subtitle_delay_ms(settings.subtitle_delay_ms as i32);
+    ctx.sync_player_subtitle_appearance();
     ctx.sync_player_network_policy();
 
     if settings.mcp_enabled {
@@ -605,6 +695,7 @@ unsafe extern "C" fn on_app_activate(app: *mut GtkApplication, user_data: *mut c
     // 0. Top Workspace Mode Bar (Infuse + IINA-style cross-platform navigation)
     let tab_bar = (gtk.gtk_box_new)(GTK_ORIENTATION_HORIZONTAL, 6);
     add_class(gtk, tab_bar, "tabbar");
+    ctx.tab_bar_box = tab_bar;
     (gtk.gtk_box_append)(tab_bar, make_btn(gtk, "Library", on_tab_library_clicked, user_data));
     (gtk.gtk_box_append)(tab_bar, make_btn(gtk, "Live TV", on_tab_livetv_clicked, user_data));
     (gtk.gtk_box_append)(tab_bar, make_btn(gtk, "TV Guide", on_tab_guide_clicked, user_data));
@@ -659,6 +750,7 @@ unsafe extern "C" fn on_app_activate(app: *mut GtkApplication, user_data: *mut c
     let chan_col = (gtk.gtk_box_new)(GTK_ORIENTATION_VERTICAL, 8);
     (gtk.gtk_widget_set_size_request)(chan_col, 340, -1);
     add_class(gtk, chan_col, "channellist");
+    ctx.chan_col_box = chan_col;
 
     let pane_hdr = (gtk.gtk_label_new)(CString::new("Live TV Channels").unwrap().as_ptr());
     (gtk.gtk_label_set_xalign)(pane_hdr, 0.0);
@@ -709,6 +801,7 @@ unsafe extern "C" fn on_app_activate(app: *mut GtkApplication, user_data: *mut c
     );
     (gtk.gtk_label_set_xalign)(hud_lbl, 0.0);
     add_class(gtk, hud_lbl, "hudlabel");
+    (gtk.gtk_widget_set_visible)(hud_lbl, if ctx.show_hud { 1 } else { 0 });
     ctx.hud_label = hud_lbl;
     (gtk.gtk_box_append)(stage_col, hud_lbl);
 
@@ -717,6 +810,10 @@ unsafe extern "C" fn on_app_activate(app: *mut GtkApplication, user_data: *mut c
     (gtk.gtk_widget_set_vexpand)(overlay, 1);
 
     let picture = (gtk.gtk_picture_new)();
+    (gtk.gtk_picture_set_can_shrink)(picture, 1);
+    if let Some(set_fit) = gtk.gtk_picture_set_content_fit {
+        set_fit(picture, 0); // GTK_CONTENT_FIT_CONTAIN
+    }
     (gtk.gtk_widget_set_hexpand)(picture, 1);
     (gtk.gtk_widget_set_vexpand)(picture, 1);
     ctx.video_picture = picture;
@@ -729,6 +826,7 @@ unsafe extern "C" fn on_app_activate(app: *mut GtkApplication, user_data: *mut c
     (gtk.gtk_widget_set_margin_bottom)(sub_lbl, 28);
     (gtk.gtk_widget_set_visible)(sub_lbl, 0);
     ctx.subtitle_label = sub_lbl;
+    apply_linux_theme(gtk, ctx);
     (gtk.gtk_overlay_add_overlay)(overlay, sub_lbl);
 
     (gtk.gtk_box_append)(stage_col, overlay);
@@ -744,6 +842,10 @@ unsafe extern "C" fn on_app_activate(app: *mut GtkApplication, user_data: *mut c
     (gtk.gtk_box_append)(ctrl_bar, make_btn(gtk, "Audio", on_audio_track_clicked, user_data));
     (gtk.gtk_box_append)(ctrl_bar, make_btn(gtk, "Sub", on_subtitle_track_clicked, user_data));
     (gtk.gtk_box_append)(ctrl_bar, make_btn(gtk, "Cast", on_cast_clicked, user_data));
+    (gtk.gtk_box_append)(ctrl_bar, make_btn(gtk, "HUD", on_hud_toggle_clicked, user_data));
+    let fs_btn = make_btn(gtk, "Full Screen", on_fullscreen_toggle_clicked, user_data);
+    ctx.fullscreen_btn = fs_btn;
+    (gtk.gtk_box_append)(ctrl_bar, fs_btn);
 
     let now_lbl = (gtk.gtk_label_new)(
         CString::new("Select a channel or media item to play")
@@ -1170,6 +1272,21 @@ unsafe fn refresh_channels_list(gtk: &GtkApi, ctx: &mut LinuxGuiContext) {
                 ),
                 "27. Engine Core : Rust SIMD (memchr/Symphonia/quick-xml/flate2/serde_json) + libmpv/FFmpeg".to_string(),
                 "28. Privacy : 100% Free & Open Source · Zero Telemetry".to_string(),
+                format!("29. Subtitle Color : {}", ctx.subtitle_color),
+                format!("30. Subtitle Style : {}", ctx.subtitle_style.to_uppercase()),
+                format!("31. Subtitle Font : {}", ctx.subtitle_font_family.to_uppercase()),
+                format!(
+                    "32. Subtitle Bold : {}",
+                    if ctx.subtitle_bold { "ON" } else { "OFF" }
+                ),
+                format!(
+                    "33. Subtitle Size : {:.0}%",
+                    ctx.subtitle_scale * 100.0
+                ),
+                format!(
+                    "34. Subtitle Position : {}",
+                    ctx.subtitle_position.to_uppercase()
+                ),
             ];
             for r in rows {
                 append_pane_row(gtk, ctx, &r);
@@ -1724,9 +1841,132 @@ unsafe fn handle_settings_row_click(gtk: &GtkApi, ctx: &mut LinuxGuiContext, idx
             }
         }
         24 => on_subtitle_delay_clicked(ptr::null_mut(), ctx as *mut LinuxGuiContext as *mut c_void),
+        28 => {
+            let colors = ["#FFFFFF", "#FFE042", "#66E8FF", "#7DFF8C", "#FFAD42", "#FF85E8"];
+            let cur = colors.iter().position(|c| *c == ctx.subtitle_color).unwrap_or(0);
+            ctx.subtitle_color = colors[(cur + 1) % colors.len()].to_string();
+            if let Ok(g) = ctx.store.lock() {
+                let _ = g.set_setting("subtitle_color", &ctx.subtitle_color);
+            }
+            apply_linux_theme(gtk, ctx);
+            ctx.sync_player_subtitle_appearance();
+            set_status_label(gtk, ctx, &format!("Subtitle Color: {}", ctx.subtitle_color));
+        }
+        29 => {
+            let styles = ["boxed", "outline", "shadow", "cinema"];
+            let cur = styles.iter().position(|s| *s == ctx.subtitle_style).unwrap_or(0);
+            ctx.subtitle_style = styles[(cur + 1) % styles.len()].to_string();
+            if let Ok(g) = ctx.store.lock() {
+                let _ = g.set_setting("subtitle_style", &ctx.subtitle_style);
+            }
+            apply_linux_theme(gtk, ctx);
+            ctx.sync_player_subtitle_appearance();
+            set_status_label(gtk, ctx, &format!("Subtitle Style: {}", ctx.subtitle_style.to_uppercase()));
+        }
+        30 => {
+            let fonts = ["system", "sans", "serif", "mono"];
+            let cur = fonts.iter().position(|f| *f == ctx.subtitle_font_family).unwrap_or(0);
+            ctx.subtitle_font_family = fonts[(cur + 1) % fonts.len()].to_string();
+            if let Ok(g) = ctx.store.lock() {
+                let _ = g.set_setting("subtitle_font_family", &ctx.subtitle_font_family);
+            }
+            apply_linux_theme(gtk, ctx);
+            ctx.sync_player_subtitle_appearance();
+            set_status_label(gtk, ctx, &format!("Subtitle Font: {}", ctx.subtitle_font_family.to_uppercase()));
+        }
+        31 => {
+            ctx.subtitle_bold = !ctx.subtitle_bold;
+            if let Ok(g) = ctx.store.lock() {
+                let _ = g.set_setting("subtitle_bold", if ctx.subtitle_bold { "true" } else { "false" });
+            }
+            apply_linux_theme(gtk, ctx);
+            ctx.sync_player_subtitle_appearance();
+            set_status_label(
+                gtk,
+                ctx,
+                if ctx.subtitle_bold { "Subtitle Bold: ON" } else { "Subtitle Bold: OFF" },
+            );
+        }
+        32 => {
+            let next = if ctx.subtitle_scale < 0.9 {
+                1.0
+            } else if ctx.subtitle_scale < 1.25 {
+                1.35
+            } else if ctx.subtitle_scale < 1.6 {
+                1.7
+            } else {
+                0.8
+            };
+            ctx.subtitle_scale = next;
+            if let Ok(g) = ctx.store.lock() {
+                let _ = g.set_setting("subtitle_scale", &format!("{:.2}", next));
+            }
+            apply_linux_theme(gtk, ctx);
+            ctx.sync_player_subtitle_appearance();
+            set_status_label(gtk, ctx, &format!("Subtitle Size: {:.0}%", next * 100.0));
+        }
+        33 => {
+            let positions = ["bottom", "middle", "top"];
+            let cur = positions.iter().position(|p| *p == ctx.subtitle_position).unwrap_or(0);
+            ctx.subtitle_position = positions[(cur + 1) % positions.len()].to_string();
+            if let Ok(g) = ctx.store.lock() {
+                let _ = g.set_setting("subtitle_position", &ctx.subtitle_position);
+            }
+            apply_linux_theme(gtk, ctx);
+            ctx.sync_player_subtitle_appearance();
+            set_status_label(
+                gtk,
+                ctx,
+                &format!("Subtitle Position: {}", ctx.subtitle_position.to_uppercase()),
+            );
+        }
         _ => {}
     }
     refresh_channels_list(gtk, ctx);
+}
+
+unsafe extern "C" fn on_hud_toggle_clicked(_btn: *mut GtkWidget, user_data: *mut c_void) {
+    let Ok(gtk) = GtkApi::get() else { return };
+    let ctx = &mut *(user_data as *mut LinuxGuiContext);
+    ctx.show_hud = !ctx.show_hud;
+    if !ctx.hud_label.is_null() {
+        (gtk.gtk_widget_set_visible)(ctx.hud_label, if ctx.show_hud { 1 } else { 0 });
+    }
+    if let Ok(g) = ctx.store.lock() {
+        let _ = g.set_setting("show_diagnostics_hud", if ctx.show_hud { "true" } else { "false" });
+    }
+}
+
+unsafe extern "C" fn on_fullscreen_toggle_clicked(_btn: *mut GtkWidget, user_data: *mut c_void) {
+    let Ok(gtk) = GtkApi::get() else { return };
+    let ctx = &mut *(user_data as *mut LinuxGuiContext);
+    ctx.is_fullscreen = !ctx.is_fullscreen;
+    let chrome_vis = if ctx.is_fullscreen { 0 } else { 1 };
+    if !ctx.tab_bar_box.is_null() {
+        (gtk.gtk_widget_set_visible)(ctx.tab_bar_box, chrome_vis);
+    }
+    if !ctx.sidebar_box.is_null() {
+        (gtk.gtk_widget_set_visible)(ctx.sidebar_box, chrome_vis);
+    }
+    if !ctx.chan_col_box.is_null() {
+        (gtk.gtk_widget_set_visible)(ctx.chan_col_box, chrome_vis);
+    }
+    if !ctx.epg_box.is_null() {
+        (gtk.gtk_widget_set_visible)(ctx.epg_box, chrome_vis);
+    }
+    if !ctx.fullscreen_btn.is_null() {
+        let lbl = if ctx.is_fullscreen { "Exit Full Screen" } else { "Full Screen" };
+        if let Ok(cs) = CString::new(lbl) {
+            (gtk.gtk_button_set_label)(ctx.fullscreen_btn, cs.as_ptr());
+        }
+    }
+    if !ctx.main_window.is_null() {
+        if ctx.is_fullscreen {
+            (gtk.gtk_window_fullscreen)(ctx.main_window);
+        } else {
+            (gtk.gtk_window_unfullscreen)(ctx.main_window);
+        }
+    }
 }
 
 unsafe extern "C" fn on_channel_row_activated(
@@ -2497,6 +2737,8 @@ unsafe extern "C" fn on_ui_tick(user_data: *mut c_void) -> c_int {
         }
     }
 
+    let sys = ctx.sys_sampler.sample();
+
     if let Ok(h) = ctx.player.hud.lock() {
         if !ctx.subtitle_label.is_null() {
             if ctx.player.subtitles_enabled()
@@ -2512,32 +2754,53 @@ unsafe extern "C" fn on_ui_tick(user_data: *mut c_void) -> c_int {
             }
         }
 
+        if !ctx.hud_label.is_null() {
+            (gtk.gtk_widget_set_visible)(ctx.hud_label, if ctx.show_hud { 1 } else { 0 });
+        }
         if ctx.show_hud && h.engine_label != "IDLE" {
             let zap = h
                 .startup_ms
                 .map(|ms| format!(" · Zap {}ms", ms))
                 .unwrap_or_default();
-            let dec = if h.decode_badge.is_empty() {
-                String::new()
-            } else {
+            let dec = if !h.decoder_name.is_empty() {
+                format!(" [{}]", h.decoder_name)
+            } else if !h.decode_badge.is_empty() {
                 format!(" [{}]", h.decode_badge)
+            } else {
+                String::new()
             };
             let net = if h.network_badge.is_empty() {
                 String::new()
             } else {
-                format!("   |   {}", h.network_badge)
+                format!("   |   NET: {}", h.network_badge)
+            };
+            let stream_part = if h.ts_packets > 0 {
+                format!(
+                    "{:.2} Mbps · {:.2}x · Buf {:.0}ms · {} TS · {} CC",
+                    h.bitrate_mbps, h.rate, h.buffered_ms, h.ts_packets, h.cc_errors
+                )
+            } else {
+                format!(
+                    "{:.2} Mbps · {:.2}x · Buf {:.0}ms · {} drops",
+                    h.bitrate_mbps, h.rate, h.buffered_ms, h.dropped_frames
+                )
+            };
+            let sys_part = match sys.vram_mb {
+                Some(vram) if vram > 0.1 => format!(
+                    "CPU {:.1}% · RAM {:.0} MB · VRAM {:.0} MB",
+                    sys.cpu_percent, sys.memory_mb, vram
+                ),
+                _ => format!("CPU {:.1}% · RAM {:.0} MB", sys.cpu_percent, sys.memory_mb),
             };
             let line = format!(
-                "{}{}{}   |   {}   |   {}   |   {:.2}x PI   |   {:.2} Mbps · {} TS · {} CC{}",
+                "{}{}{}   |   VIDEO: {}   |   AUDIO: {}\nSTREAM: {}   |   SYS: {}{}",
                 h.engine_label,
                 dec,
                 zap,
-                h.video_summary,
-                h.audio_summary,
-                h.rate,
-                h.bitrate_mbps,
-                h.ts_packets,
-                h.cc_errors,
+                if h.video_summary.is_empty() { "—" } else { &h.video_summary },
+                if h.audio_summary.is_empty() { "—" } else { &h.audio_summary },
+                stream_part,
+                sys_part,
                 net
             );
             if let Ok(cs) = CString::new(line) {

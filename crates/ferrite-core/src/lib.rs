@@ -18,6 +18,7 @@ pub mod send_to_tv;
 pub mod sha256;
 pub mod sqlite;
 pub mod store;
+pub mod sys_metrics;
 pub mod vfs;
 pub mod xtream;
 
@@ -69,6 +70,7 @@ pub use store::{
     AppSettings, CatalogStore, ChannelProgrammeRecord, ChannelRecord, EpgImportSummary,
     GroupSummary, NowPlayingItem, PlaylistSummary, ProgrammeSearchHit,
 };
+pub use sys_metrics::{normalize_subtitle_color, SystemMetrics, SystemMetricsSampler};
 pub use vfs::{
     build_item_from_path, is_supported_media_file, pull_cloud_sync, push_cloud_sync,
     scan_dlna_content_directory, scan_local_directory, scan_share_into_store, scan_webdav,

@@ -139,10 +139,10 @@ pub fn compute_workspace_layout(
             },
             epg_panel: None,
             hud_box: RectI32 {
-                x: (w - 350).max(16),
+                x: (w - 372).max(16),
                 y: 16,
-                w: 334,
-                h: 136,
+                w: 356,
+                h: 158,
             },
         };
     }
@@ -199,10 +199,10 @@ pub fn compute_workspace_layout(
             None
         },
         hud_box: RectI32 {
-            x: stage_x + (stage_w - 340).max(12),
-            y: tab_h + 12,
-            w: 328,
-            h: 134,
+            x: stage_x + (stage_w - 368).max(12),
+            y: tab_h + 10,
+            w: 356,
+            h: 158,
         },
     }
 }
@@ -256,18 +256,27 @@ pub struct WinPlaybackHud {
     pub audio_summary: String,
     pub hdr_format: String,
     pub decode_badge: String,
+    pub decoder_name: String,
     pub network_badge: String,
     pub active_subtitle: String,
     pub subtitle_track_index: Option<usize>,
     pub subtitle_tracks_count: usize,
     pub active_route_index: usize,
     pub audio_codec_name: String,
+    pub audio_channels: String,
+    pub audio_sample_rate: u32,
     pub audio_track_index: usize,
+    pub fps: f64,
+    pub bit_depth: u8,
     pub rate: f32,
     pub buffered_ms: f64,
     pub bitrate_mbps: f64,
     pub ts_packets: u64,
     pub cc_errors: u64,
+    pub dropped_frames: u64,
+    pub cpu_percent: f32,
+    pub memory_mb: f64,
+    pub vram_mb: Option<f64>,
     pub startup_ms: Option<u64>,
     pub status_banner: Option<String>,
 }
@@ -306,6 +315,12 @@ pub struct WinAppState {
     pub subtitles_enabled: bool,
     pub subtitle_delay_ms: i32,
     pub subtitle_scale: f32,
+    pub subtitle_bg_opacity: f32,
+    pub subtitle_color: String,
+    pub subtitle_style: String,
+    pub subtitle_font_family: String,
+    pub subtitle_bold: bool,
+    pub subtitle_position: String,
     pub ip_stack_mode: String,
     pub smart_routing_enabled: bool,
     pub proxy_mode: String,
@@ -420,6 +435,12 @@ impl WinAppState {
             subtitles_enabled: settings.subtitles_enabled,
             subtitle_delay_ms: settings.subtitle_delay_ms as i32,
             subtitle_scale: settings.subtitle_scale,
+            subtitle_bg_opacity: settings.subtitle_bg_opacity,
+            subtitle_color: settings.subtitle_color,
+            subtitle_style: settings.subtitle_style,
+            subtitle_font_family: settings.subtitle_font_family,
+            subtitle_bold: settings.subtitle_bold,
+            subtitle_position: settings.subtitle_position,
             ip_stack_mode: settings.ip_stack_mode,
             smart_routing_enabled: settings.smart_routing_enabled,
             proxy_mode: settings.proxy_mode,
@@ -751,6 +772,21 @@ impl WinAppState {
             ),
             "25. Engine Core : Rust SIMD (memchr/Symphonia/quick-xml/flate2/serde_json) + libmpv-2.dll".to_string(),
             "26. Privacy : Free & Open Source · Zero Telemetry".to_string(),
+            format!("27. Subtitle Color : {}", self.subtitle_color),
+            format!("28. Subtitle Style : {}", self.subtitle_style.to_uppercase()),
+            format!("29. Subtitle Font : {}", self.subtitle_font_family.to_uppercase()),
+            format!(
+                "30. Subtitle Bold : {}",
+                if self.subtitle_bold { "ON" } else { "OFF" }
+            ),
+            format!(
+                "31. Subtitle Size : {:.0}%",
+                self.subtitle_scale * 100.0
+            ),
+            format!(
+                "32. Subtitle Position : {}",
+                self.subtitle_position.to_uppercase()
+            ),
         ]
     }
 
@@ -1011,6 +1047,76 @@ impl WinAppState {
             22 => {
                 let tok = self.regenerate_mcp_auth_token();
                 format!("Rotated MCP Bearer token: {}", tok)
+            }
+            26 => {
+                let next = Self::cycle_str(
+                    &["#FFFFFF", "#FFE042", "#66E8FF", "#7DFF8C", "#FFAD42", "#FF85E8"],
+                    &self.subtitle_color,
+                );
+                self.subtitle_color = next.to_string();
+                if let Ok(g) = self.store.lock() {
+                    let _ = g.set_setting("subtitle_color", next);
+                }
+                format!("Subtitle Color: {}", next)
+            }
+            27 => {
+                let next = Self::cycle_str(
+                    &["boxed", "outline", "shadow", "cinema"],
+                    &self.subtitle_style,
+                );
+                self.subtitle_style = next.to_string();
+                if let Ok(g) = self.store.lock() {
+                    let _ = g.set_setting("subtitle_style", next);
+                }
+                format!("Subtitle Style: {}", next.to_uppercase())
+            }
+            28 => {
+                let next = Self::cycle_str(
+                    &["system", "sans", "serif", "mono"],
+                    &self.subtitle_font_family,
+                );
+                self.subtitle_font_family = next.to_string();
+                if let Ok(g) = self.store.lock() {
+                    let _ = g.set_setting("subtitle_font_family", next);
+                }
+                format!("Subtitle Font: {}", next.to_uppercase())
+            }
+            29 => {
+                self.subtitle_bold = !self.subtitle_bold;
+                if let Ok(g) = self.store.lock() {
+                    let _ = g.set_setting(
+                        "subtitle_bold",
+                        if self.subtitle_bold { "true" } else { "false" },
+                    );
+                }
+                format!(
+                    "Subtitle Bold: {}",
+                    if self.subtitle_bold { "ON" } else { "OFF" }
+                )
+            }
+            30 => {
+                let next = if self.subtitle_scale < 0.9 {
+                    1.0
+                } else if self.subtitle_scale < 1.25 {
+                    1.35
+                } else if self.subtitle_scale < 1.6 {
+                    1.7
+                } else {
+                    0.8
+                };
+                self.subtitle_scale = next;
+                if let Ok(g) = self.store.lock() {
+                    let _ = g.set_setting("subtitle_scale", &format!("{:.2}", next));
+                }
+                format!("Subtitle Size: {:.0}%", next * 100.0)
+            }
+            31 => {
+                let next = Self::cycle_str(&["bottom", "middle", "top"], &self.subtitle_position);
+                self.subtitle_position = next.to_string();
+                if let Ok(g) = self.store.lock() {
+                    let _ = g.set_setting("subtitle_position", next);
+                }
+                format!("Subtitle Position: {}", next.to_uppercase())
             }
             _ => return None,
         };
@@ -1711,7 +1817,15 @@ mod tests {
         let mut app = WinAppState::open(None).expect("in-memory WinAppState");
         assert_eq!(app.workspace_mode, WorkspaceMode::LiveTv);
         assert!(!app.send_to_tv_enabled);
-        assert_eq!(app.settings_rows(false, "backup.json").len(), 26);
+        assert_eq!(app.settings_rows(false, "backup.json").len(), 32);
+
+        // Subtitle customization rows (26..31)
+        app.activate_settings_row(26, Path::new("b.json"), Path::new("in"));
+        assert_eq!(app.subtitle_color, "#FFE042");
+        app.activate_settings_row(27, Path::new("b.json"), Path::new("in"));
+        assert_eq!(app.subtitle_style, "outline");
+        app.activate_settings_row(31, Path::new("b.json"), Path::new("in"));
+        assert_eq!(app.subtitle_position, "middle");
 
         // Opt-in MCP Bearer Auth toggle & token rotation
         assert!(!app.mcp_auth_enabled);

@@ -31,13 +31,23 @@ public struct TvOSLivingRoomView: View {
 
             if viewModel.player.subtitlesEnabled && !viewModel.player.activeSubtitleText.isEmpty && !viewModel.isMultiViewEnabled {
                 VStack {
-                    Spacer()
+                    if viewModel.player.subtitlePosition != "top" {
+                        Spacer()
+                    }
                     SubtitleOverlayView(
                         text: viewModel.player.activeSubtitleText,
                         scale: viewModel.player.subtitleScale * 1.25,
-                        bgOpacity: viewModel.player.subtitleBgOpacity
+                        bgOpacity: viewModel.player.subtitleBgOpacity,
+                        colorHex: viewModel.player.subtitleColor,
+                        style: viewModel.player.subtitleStyle,
+                        fontFamily: viewModel.player.subtitleFontFamily,
+                        bold: viewModel.player.subtitleBold
                     )
-                    .padding(.bottom, 120)
+                    .padding(.top, viewModel.player.subtitlePosition == "top" ? 80 : 0)
+                    .padding(.bottom, viewModel.player.subtitlePosition == "bottom" ? 120 : 0)
+                    if viewModel.player.subtitlePosition != "bottom" {
+                        Spacer()
+                    }
                 }
             }
 

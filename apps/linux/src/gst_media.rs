@@ -256,19 +256,48 @@ pub struct LinuxHudMetrics {
     pub audio_summary: String,
     pub hdr_format: String,
     pub decode_badge: String,
+    pub decoder_name: String,
     pub network_badge: String,
     pub active_subtitle: String,
     pub subtitle_track_index: Option<usize>,
     pub active_route_index: usize,
     pub audio_codec_name: String,
     pub audio_track_index: usize,
+    pub fps: f64,
+    pub bit_depth: u8,
     pub rate: f32,
     pub buffered_ms: f64,
     pub bitrate_mbps: f64,
     pub ts_packets: u64,
     pub cc_errors: u64,
+    pub dropped_frames: u64,
     pub startup_ms: Option<u64>,
     pub status_banner: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct LinuxSubtitleAppearance {
+    pub color: String,
+    pub style: String,
+    pub font_family: String,
+    pub bold: bool,
+    pub scale: f32,
+    pub bg_opacity: f32,
+    pub position: String,
+}
+
+impl Default for LinuxSubtitleAppearance {
+    fn default() -> Self {
+        Self {
+            color: "#FFFFFF".to_string(),
+            style: "boxed".to_string(),
+            font_family: "system".to_string(),
+            bold: true,
+            scale: 1.0,
+            bg_opacity: 0.78,
+            position: "bottom".to_string(),
+        }
+    }
 }
 
 struct ActiveGstGraph {
@@ -310,6 +339,7 @@ pub struct LinuxHybridPlayer {
     audio_output_mode: Arc<Mutex<String>>,
     upscaling_mode: Arc<Mutex<String>>,
     subtitle_delay_ms: Arc<Mutex<i32>>,
+    subtitle_appearance: Arc<Mutex<LinuxSubtitleAppearance>>,
     network_policy: Arc<Mutex<NetworkPolicy>>,
     smart_router: SmartRouter,
     pending_audio_track: Arc<Mutex<Option<usize>>>,
@@ -335,6 +365,7 @@ impl LinuxHybridPlayer {
             audio_output_mode: Arc::new(Mutex::new("auto".to_string())),
             upscaling_mode: Arc::new(Mutex::new("off".to_string())),
             subtitle_delay_ms: Arc::new(Mutex::new(0)),
+            subtitle_appearance: Arc::new(Mutex::new(LinuxSubtitleAppearance::default())),
             network_policy: Arc::new(Mutex::new(NetworkPolicy::default())),
             smart_router: SmartRouter::new(),
             pending_audio_track: Arc::new(Mutex::new(None)),
@@ -434,6 +465,7 @@ impl LinuxHybridPlayer {
         if let Ok(mut slot) = self.pending_subtitle_track.lock() {
             *slot = Some(if enabled { Some(0) } else { None });
         }
+        self.apply_mpv_subtitle_style_now();
         if !enabled {
             if let Ok(mut h) = self.hud.lock() {
                 h.active_subtitle.clear();
@@ -450,10 +482,43 @@ impl LinuxHybridPlayer {
         if let Ok(mut d) = self.subtitle_delay_ms.lock() {
             *d = delay_ms;
         }
+        self.apply_mpv_subtitle_style_now();
     }
 
     pub fn subtitle_delay_ms(&self) -> i32 {
         self.subtitle_delay_ms.lock().map(|d| *d).unwrap_or(0)
+    }
+
+    pub fn set_subtitle_appearance(&self, appearance: LinuxSubtitleAppearance) {
+        if let Ok(mut a) = self.subtitle_appearance.lock() {
+            *a = appearance;
+        }
+        self.apply_mpv_subtitle_style_now();
+    }
+
+    fn apply_mpv_subtitle_style_now(&self) {
+        if let Ok(guard) = self.mpv_engine.lock() {
+            if let Some(mpv) = guard.as_ref() {
+                let enabled = self.subtitles_enabled.load(Ordering::Relaxed);
+                let delay = self.subtitle_delay_ms.lock().map(|d| *d as i64).unwrap_or(0);
+                let style = self
+                    .subtitle_appearance
+                    .lock()
+                    .map(|s| s.clone())
+                    .unwrap_or_default();
+                mpv.apply_subtitle_style(
+                    enabled,
+                    &style.color,
+                    &style.style,
+                    &style.font_family,
+                    style.bold,
+                    style.scale,
+                    style.bg_opacity,
+                    &style.position,
+                    delay,
+                );
+            }
+        }
     }
 
     pub fn subtitle_tracks(&self) -> Vec<SubtitleTrackInfo> {
@@ -469,6 +534,7 @@ impl LinuxHybridPlayer {
         if let Ok(mut slot) = self.pending_subtitle_track.lock() {
             *slot = Some(index);
         }
+        self.apply_mpv_subtitle_style_now();
         if let Ok(mut h) = self.hud.lock() {
             h.subtitle_track_index = index;
             if index.is_none() {
@@ -602,6 +668,7 @@ impl LinuxHybridPlayer {
         let audio_out = Arc::clone(&self.audio_output_mode);
         let upscaling = Arc::clone(&self.upscaling_mode);
         let sub_delay = Arc::clone(&self.subtitle_delay_ms);
+        let sub_appearance = Arc::clone(&self.subtitle_appearance);
         let net_policy = Arc::clone(&self.network_policy);
         let router = self.smart_router.clone();
         let pending_track = Arc::clone(&self.pending_audio_track);
@@ -629,6 +696,7 @@ impl LinuxHybridPlayer {
                     audio_out,
                     upscaling,
                     sub_delay,
+                    sub_appearance,
                     net_policy,
                     router,
                     pending_track,
@@ -828,6 +896,7 @@ fn run_gst_hybrid_worker(
     audio_out_arc: Arc<Mutex<String>>,
     upscaling_arc: Arc<Mutex<String>>,
     sub_delay_arc: Arc<Mutex<i32>>,
+    sub_appearance_arc: Arc<Mutex<LinuxSubtitleAppearance>>,
     net_policy_arc: Arc<Mutex<NetworkPolicy>>,
     router: SmartRouter,
     pending_audio_track: Arc<Mutex<Option<usize>>>,
@@ -896,6 +965,22 @@ fn run_gst_hybrid_worker(
         };
         if let Ok(mpv) = MpvRuntimeEngine::new(&cfg) {
             if mpv.load_file(&active_route.url).is_ok() {
+                let sub_style = sub_appearance_arc
+                    .lock()
+                    .map(|s| s.clone())
+                    .unwrap_or_default();
+                let sub_delay = sub_delay_arc.lock().map(|d| *d as i64).unwrap_or(0);
+                mpv.apply_subtitle_style(
+                    subs_enabled.load(Ordering::Relaxed),
+                    &sub_style.color,
+                    &sub_style.style,
+                    &sub_style.font_family,
+                    sub_style.bold,
+                    sub_style.scale,
+                    sub_style.bg_opacity,
+                    &sub_style.position,
+                    sub_delay,
+                );
                 if let Ok(mut slot) = mpv_slot.lock() {
                     *slot = Some(mpv);
                 }
@@ -908,6 +993,11 @@ fn run_gst_hybrid_worker(
                     h.video_summary = "Opening stream in libmpv…".to_string();
                     h.audio_summary = audio_out.to_uppercase();
                     h.decode_badge = if cfg.hwdec { "HW".to_string() } else { "SW".to_string() };
+                    h.decoder_name = if cfg.hwdec {
+                        "libmpv HW (VA-API/NVDEC)".to_string()
+                    } else {
+                        "libmpv SW (FFmpeg)".to_string()
+                    };
                     h.network_badge = format!(
                         "{} · R#{}",
                         policy.ip_stack.as_code().to_uppercase(),
@@ -918,8 +1008,9 @@ fn run_gst_hybrid_worker(
                 }
                 let mut started_playback = false;
                 let mut prev_pos: Option<f64> = None;
+                let mut last_telemetry = Instant::now();
                 while !stop.load(Ordering::Relaxed) {
-                    let (pos, eof, idle) = if let Ok(slot) = mpv_slot.lock() {
+                    let (pos, eof, idle, snap_opt) = if let Ok(slot) = mpv_slot.lock() {
                         if let Some(m) = slot.as_ref() {
                             let pos = m
                                 .get_property("time-pos")
@@ -927,12 +1018,17 @@ fn run_gst_hybrid_worker(
                                 .filter(|v| v.is_finite());
                             let eof = m.get_property("eof-reached").as_deref() == Some("yes");
                             let idle = m.get_property("idle-active").as_deref() == Some("yes");
-                            (pos, eof, idle)
+                            let snap = if started_playback && last_telemetry.elapsed() >= Duration::from_millis(500) {
+                                Some(m.read_telemetry())
+                            } else {
+                                None
+                            };
+                            (pos, eof, idle, snap)
                         } else {
-                            (None, true, true)
+                            (None, true, true, None)
                         }
                     } else {
-                        (None, false, false)
+                        (None, false, false, None)
                     };
 
                     if let Some(p) = pos {
@@ -940,11 +1036,28 @@ fn run_gst_hybrid_worker(
                         prev_pos = Some(p);
                         if advanced && !started_playback {
                             started_playback = true;
+                            let init_snap = mpv_slot
+                                .lock()
+                                .ok()
+                                .and_then(|s| s.as_ref().map(|m| m.read_telemetry()));
                             if let Ok(mut h) = hud_arc.lock() {
-                                h.video_summary = "libmpv / FFmpeg universal decoder".to_string();
                                 h.startup_ms = Some(mpv_start.elapsed().as_millis() as u64);
+                                if let Some(ref snap) = init_snap {
+                                    apply_mpv_telemetry_to_linux_hud(&mut h, snap, subs_enabled.load(Ordering::Relaxed));
+                                } else {
+                                    h.video_summary = "libmpv / FFmpeg universal decoder".to_string();
+                                }
                                 h.status_banner = None;
                             }
+                            last_telemetry = Instant::now();
+                        }
+                    }
+
+                    if let Some(snap) = snap_opt {
+                        last_telemetry = Instant::now();
+                        if let Ok(mut h) = hud_arc.lock() {
+                            h.rate = if paused.load(Ordering::Relaxed) { 0.0 } else { 1.0 };
+                            apply_mpv_telemetry_to_linux_hud(&mut h, &snap, subs_enabled.load(Ordering::Relaxed));
                         }
                     }
 
@@ -1919,6 +2032,79 @@ fn run_single_route_attempt(
     }
 
     stream_succeeded || first_keyframe
+}
+
+fn apply_mpv_telemetry_to_linux_hud(
+    h: &mut LinuxHudMetrics,
+    snap: &ferrite_media::MpvTelemetrySnapshot,
+    subs_enabled: bool,
+) {
+    let codec = if snap.video_codec.is_empty() {
+        "Video"
+    } else {
+        snap.video_codec.as_str()
+    };
+    let res = if snap.width > 0 && snap.height > 0 {
+        if snap.fps >= 1.0 {
+            format!("{}×{}@{:.0}fps", snap.width, snap.height, snap.fps)
+        } else {
+            format!("{}×{}", snap.width, snap.height)
+        }
+    } else {
+        String::new()
+    };
+    let depth = if snap.bit_depth > 0 {
+        format!("{}-bit", snap.bit_depth)
+    } else {
+        String::new()
+    };
+    let hdr = if !snap.hdr_label.is_empty() {
+        snap.hdr_label.as_str()
+    } else {
+        "SDR"
+    };
+    let mut v_parts: Vec<String> = vec![codec.to_string()];
+    if !res.is_empty() {
+        v_parts.push(res);
+    }
+    if !depth.is_empty() {
+        v_parts.push(depth);
+    }
+    v_parts.push(hdr.to_string());
+    h.video_summary = v_parts.join(" · ");
+    h.fps = snap.fps;
+    h.bit_depth = snap.bit_depth;
+    h.hdr_format = hdr.to_string();
+
+    if !snap.audio_codec.is_empty() {
+        let mut a_parts = vec![snap.audio_codec.to_uppercase()];
+        if !snap.audio_channels.is_empty() {
+            a_parts.push(snap.audio_channels.clone());
+        }
+        if snap.audio_sample_rate > 0 {
+            a_parts.push(format!("{:.1} kHz", snap.audio_sample_rate as f64 / 1000.0));
+        }
+        h.audio_summary = a_parts.join(" · ");
+        h.audio_codec_name = snap.audio_codec.clone();
+    }
+    if !snap.decoder_name.is_empty() {
+        h.decoder_name = snap.decoder_name.clone();
+        h.decode_badge = if snap.decoder_name.starts_with("HW") {
+            "HW".to_string()
+        } else {
+            "SW".to_string()
+        };
+    }
+    if snap.bitrate_kbps > 0 {
+        h.bitrate_mbps = snap.bitrate_kbps as f64 / 1000.0;
+    }
+    h.buffered_ms = snap.buffer_ms as f64;
+    h.dropped_frames = snap.dropped_frames;
+    if subs_enabled {
+        if let Some(sub) = snap.sub_text.as_deref() {
+            h.active_subtitle = sub.to_string();
+        }
+    }
 }
 
 #[cfg(test)]

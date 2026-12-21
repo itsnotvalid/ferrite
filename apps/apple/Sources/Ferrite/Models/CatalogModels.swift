@@ -431,29 +431,127 @@ public struct PlaybackDiagnostics: Sendable {
     public var fallbackReason: String?
     public var videoCodec: String = "—"
     public var decodeBackendBadge: String = "HW"
+    public var decoderName: String = "—"
     public var width: UInt32 = 0
     public var height: UInt32 = 0
+    public var fps: Double = 0
     public var bitDepth: UInt8 = 0
     public var isInterlaced: Bool = false
     public var usingMetalDeinterlacer: Bool = false
     public var hdrBadge: String = ""
     public var audioSummary: String = "—"
+    public var audioCodec: String = ""
+    public var audioChannels: String = ""
+    public var audioSampleRateHz: Int = 0
     public var networkBadge: String = ""
     public var playbackRate: Float = 1.0
     public var bufferedMs: Double = 0
     public var bitrateMbps: Double = 0
     public var tsPackets: UInt64 = 0
     public var ccDiscontinuities: UInt64 = 0
+    public var droppedFrames: Int = 0
+    public var cpuPercent: Double = 0
+    public var memoryMb: Double = 0
+    public var vramMb: Double?
     public var startupLatencyMs: Double?
 
     public var resolutionSummary: String {
         guard width > 0 && height > 0 else { return "—" }
         let scan = isInterlaced ? (usingMetalDeinterlacer ? "i→p Metal" : "i") : "p"
-        if !hdrBadge.isEmpty {
-            return "\(width)×\(height)\(scan) · \(bitDepth)-bit · \(hdrBadge)"
+        let fpsPart = fps >= 1.0 ? String(format: "@%.2ffps", fps).replacingOccurrences(of: ".00fps", with: "fps") : ""
+        let depthPart = bitDepth > 0 ? " · \(bitDepth)-bit" : ""
+        let hdrPart = !hdrBadge.isEmpty ? " · \(hdrBadge)" : " · SDR"
+        return "\(width)×\(height)\(scan)\(fpsPart)\(depthPart)\(hdrPart)"
+    }
+
+    public var formattedAudioSpec: String {
+        if !audioCodec.isEmpty {
+            var parts = [audioCodec]
+            if !audioChannels.isEmpty { parts.append(audioChannels) }
+            if audioSampleRateHz > 0 {
+                parts.append(String(format: "%.1f kHz", Double(audioSampleRateHz) / 1000.0))
+            }
+            return parts.joined(separator: " · ")
         }
-        let depth = bitDepth > 8 ? " · \(bitDepth)-bit" : ""
-        return "\(width)×\(height)\(scan)\(depth)"
+        return audioSummary
+    }
+
+    public var systemUsageSummary: String {
+        let base = String(format: "CPU %.1f%% · RAM %.0f MB", cpuPercent, memoryMb)
+        if let vram = vramMb, vram > 0.1 {
+            return String(format: "%@ · VRAM %.0f MB", base, vram)
+        }
+        return base
+    }
+}
+
+public enum SubtitleStylePreset: String, CaseIterable, Identifiable, Sendable {
+    case boxed
+    case outline
+    case shadow
+    case cinema
+
+    public var id: String { rawValue }
+    public var displayName: String {
+        switch self {
+        case .boxed: return "Boxed"
+        case .outline: return "Outline"
+        case .shadow: return "Drop Shadow"
+        case .cinema: return "Cinema Bar"
+        }
+    }
+}
+
+public enum SubtitleFontFamilyOption: String, CaseIterable, Identifiable, Sendable {
+    case system
+    case sans
+    case serif
+    case mono
+
+    public var id: String { rawValue }
+    public var displayName: String {
+        switch self {
+        case .system: return "System"
+        case .sans: return "Sans-Serif"
+        case .serif: return "Serif"
+        case .mono: return "Monospace"
+        }
+    }
+}
+
+public enum SubtitlePositionOption: String, CaseIterable, Identifiable, Sendable {
+    case bottom
+    case middle
+    case top
+
+    public var id: String { rawValue }
+    public var displayName: String {
+        switch self {
+        case .bottom: return "Bottom"
+        case .middle: return "Middle"
+        case .top: return "Top"
+        }
+    }
+}
+
+public enum SubtitleColorPreset: String, CaseIterable, Identifiable, Sendable {
+    case white = "#FFFFFF"
+    case yellow = "#FFE042"
+    case cyan = "#66E8FF"
+    case green = "#7DFF8C"
+    case orange = "#FFAD42"
+    case magenta = "#FF85E8"
+
+    public var id: String { rawValue }
+    public var displayName: String {
+        switch self {
+        case .white: return "White"
+        case .yellow: return "Yellow"
+        case .cyan: return "Cyan"
+        case .green: return "Green"
+        case .orange: return "Amber"
+        case .magenta: return "Magenta"
+        }
     }
 }
 
@@ -478,6 +576,11 @@ public struct AppSettingsRecord: Codable, Equatable, Sendable {
     public var subtitleDelayMs: Int?
     public var subtitleScale: Float?
     public var subtitleBgOpacity: Float?
+    public var subtitleColor: String?
+    public var subtitleStyle: String?
+    public var subtitleFontFamily: String?
+    public var subtitleBold: Bool?
+    public var subtitlePosition: String?
     public var ipStackMode: String?
     public var smartRoutingEnabled: Bool?
     public var proxyMode: String?

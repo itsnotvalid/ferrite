@@ -31,10 +31,12 @@ data class PlaybackTelemetry(
     val videoCodec: String = "—",
     val width: Int = 0,
     val height: Int = 0,
+    val fps: Float = 0f,
     val bitDepth: Int = 8,
     val isInterlaced: Boolean = false,
     val hdrBadge: String = "",
     val decodeBadge: String = "HW",
+    val decoderName: String = "",
     val networkBadge: String = "",
     val activeSubtitle: String = "",
     val audioSummary: String = "—",
@@ -43,6 +45,10 @@ data class PlaybackTelemetry(
     val bitrateMbps: Double = 0.0,
     val tsPackets: Long = 0L,
     val ccDiscontinuities: Long = 0L,
+    val droppedFrames: Long = 0L,
+    val cpuPercent: Float = 0f,
+    val memoryMb: Double = 0.0,
+    val vramMb: Double? = null,
     val startupMs: Long? = null
 )
 

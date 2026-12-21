@@ -33,7 +33,9 @@ pub use hls::{
     select_best_variant_with_hdr, HdrPreference, HlsLiveTracker, HlsManifest, HlsMediaPlaylist,
     HlsSegment, HlsSubtitleRendition, HlsVariant,
 };
-pub use mpv_backend::{requires_ffmpeg_fallback_for_path, MpvConfig, MpvRuntimeEngine};
+pub use mpv_backend::{
+    requires_ffmpeg_fallback_for_path, MpvConfig, MpvRuntimeEngine, MpvTelemetrySnapshot,
+};
 pub use pipeline::{LiveRateController, PipelineEvent, TsMediaSession};
 pub use probe::{detect_mpeg_ts_sync, probe_stream, ContainerFormat, EngineRoute, FallbackReason};
 pub use rtp_udp::{

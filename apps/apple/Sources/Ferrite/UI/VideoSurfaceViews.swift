@@ -49,6 +49,7 @@ public final class SampleBufferHostNSView: NSView {
     public init(sublayer: CALayer) {
         super.init(frame: .zero)
         wantsLayer = true
+        autoresizingMask = [.width, .height]
         layer?.backgroundColor = NSColor.black.cgColor
         attachIfNeeded(sublayer)
     }
@@ -59,16 +60,29 @@ public final class SampleBufferHostNSView: NSView {
     }
 
     public func attachIfNeeded(_ newLayer: CALayer) {
-        guard hostedLayer !== newLayer else { return }
-        hostedLayer?.removeFromSuperlayer()
-        newLayer.frame = bounds
-        newLayer.autoresizingMask = [.layerWidthSizable, .layerHeightSizable]
-        layer?.addSublayer(newLayer)
-        hostedLayer = newLayer
+        if let displayLayer = newLayer as? AVSampleBufferDisplayLayer {
+            displayLayer.videoGravity = .resizeAspect
+        }
+        if hostedLayer !== newLayer {
+            hostedLayer?.removeFromSuperlayer()
+            newLayer.autoresizingMask = [.layerWidthSizable, .layerHeightSizable]
+            layer?.addSublayer(newLayer)
+            hostedLayer = newLayer
+        }
+        syncHostedLayerFrame()
+    }
+
+    public override func setFrameSize(_ newSize: NSSize) {
+        super.setFrameSize(newSize)
+        syncHostedLayerFrame()
     }
 
     public override func layout() {
         super.layout()
+        syncHostedLayerFrame()
+    }
+
+    private func syncHostedLayerFrame() {
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         hostedLayer?.frame = bounds
@@ -89,6 +103,7 @@ public struct AVPlayerContainerView: NSViewRepresentable {
         view.controlsStyle = .none
         view.allowsPictureInPicturePlayback = true
         view.videoGravity = .resizeAspect
+        view.autoresizingMask = [.width, .height]
         view.player = player
         return view
     }
@@ -97,6 +112,7 @@ public struct AVPlayerContainerView: NSViewRepresentable {
         if nsView.player !== player {
             nsView.player = player
         }
+        nsView.videoGravity = .resizeAspect
     }
 }
 
@@ -143,6 +159,7 @@ public final class SampleBufferHostUIView: UIView {
     public init(sublayer: CALayer) {
         super.init(frame: .zero)
         backgroundColor = .black
+        autoresizingMask = [.flexibleWidth, .flexibleHeight]
         isUserInteractionEnabled = false
         attachIfNeeded(sublayer)
     }
@@ -153,11 +170,18 @@ public final class SampleBufferHostUIView: UIView {
     }
 
     public func attachIfNeeded(_ newLayer: CALayer) {
-        guard hostedLayer !== newLayer else { return }
-        hostedLayer?.removeFromSuperlayer()
-        newLayer.frame = bounds
-        layer.addSublayer(newLayer)
-        hostedLayer = newLayer
+        if let displayLayer = newLayer as? AVSampleBufferDisplayLayer {
+            displayLayer.videoGravity = .resizeAspect
+        }
+        if hostedLayer !== newLayer {
+            hostedLayer?.removeFromSuperlayer()
+            layer.addSublayer(newLayer)
+            hostedLayer = newLayer
+        }
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        hostedLayer?.frame = bounds
+        CATransaction.commit()
     }
 
     public override func layoutSubviews() {
@@ -192,6 +216,7 @@ public struct AVPlayerContainerView: UIViewControllerRepresentable {
         if uiViewController.player !== player {
             uiViewController.player = player
         }
+        uiViewController.videoGravity = .resizeAspect
     }
 }
 #endif
@@ -229,28 +254,96 @@ public struct SubtitleOverlayView: View {
     public let text: String
     public let scale: Float
     public let bgOpacity: Float
+    public let colorHex: String
+    public let style: String
+    public let fontFamily: String
+    public let bold: Bool
 
-    public init(text: String, scale: Float = 1.0, bgOpacity: Float = 0.68) {
+    public init(
+        text: String,
+        scale: Float = 1.0,
+        bgOpacity: Float = 0.68,
+        colorHex: String = "#FFFFFF",
+        style: String = "boxed",
+        fontFamily: String = "system",
+        bold: Bool = true
+    ) {
         self.text = text
         self.scale = scale
         self.bgOpacity = bgOpacity
+        self.colorHex = colorHex
+        self.style = style
+        self.fontFamily = fontFamily
+        self.bold = bold
+    }
+
+    private var fontDesign: Font.Design {
+        switch fontFamily.lowercased() {
+        case "serif": return .serif
+        case "mono": return .monospaced
+        case "sans": return .rounded
+        default: return .default
+        }
+    }
+
+    private var textColor: Color {
+        let hex = colorHex.trimmingCharacters(in: CharacterSet(charactersIn: "#"))
+        guard hex.count == 6, let rgb = UInt64(hex, radix: 16) else { return .white }
+        let r = Double((rgb >> 16) & 0xFF) / 255.0
+        let g = Double((rgb >> 8) & 0xFF) / 255.0
+        let b = Double(rgb & 0xFF) / 255.0
+        return Color(red: r, green: g, blue: b)
+    }
+
+    private var resolvedBackgroundOpacity: Double {
+        switch style.lowercased() {
+        case "outline", "shadow":
+            return 0.0
+        case "cinema":
+            return max(0.75, Double(max(0.0, min(1.0, bgOpacity))))
+        default:
+            return Double(max(0.0, min(1.0, bgOpacity)))
+        }
     }
 
     public var body: some View {
         if !text.isEmpty {
-            Text(text)
-                .font(.system(size: CGFloat(max(13, min(42, 19.0 * scale))), weight: .semibold))
-                .foregroundStyle(.white)
+            let fontSize = CGFloat(max(13, min(46, 19.5 * scale)))
+            let baseText = Text(text)
+                .font(.system(size: fontSize, weight: bold ? .bold : .medium, design: fontDesign))
+                .foregroundStyle(textColor)
                 .multilineTextAlignment(.center)
-                .shadow(color: .black.opacity(0.85), radius: 2, x: 0, y: 1)
-                .padding(.horizontal, 14)
-                .padding(.vertical, 7)
-                .background(
-                    Color.black.opacity(Double(max(0.0, min(1.0, bgOpacity)))),
-                    in: RoundedRectangle(cornerRadius: 8, style: .continuous)
-                )
-                .padding(.horizontal, 28)
-                .allowsHitTesting(false)
+
+            Group {
+                switch style.lowercased() {
+                case "outline":
+                    baseText
+                        .shadow(color: .black, radius: 1, x: -1.5, y: -1.5)
+                        .shadow(color: .black, radius: 1, x: 1.5, y: -1.5)
+                        .shadow(color: .black, radius: 1, x: -1.5, y: 1.5)
+                        .shadow(color: .black, radius: 1, x: 1.5, y: 1.5)
+                case "shadow":
+                    baseText
+                        .shadow(color: .black.opacity(0.95), radius: 3, x: 2, y: 2)
+                case "cinema":
+                    baseText
+                        .shadow(color: .black.opacity(0.8), radius: 1, x: 0, y: 1)
+                        .padding(.horizontal, 20)
+                        .padding(.vertical, 9)
+                        .background(Color.black.opacity(resolvedBackgroundOpacity), in: RoundedRectangle(cornerRadius: 4, style: .continuous))
+                default:
+                    baseText
+                        .shadow(color: .black.opacity(0.85), radius: 2, x: 0, y: 1)
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 7)
+                        .background(
+                            Color.black.opacity(resolvedBackgroundOpacity),
+                            in: RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        )
+                }
+            }
+            .padding(.horizontal, 28)
+            .allowsHitTesting(false)
         }
     }
 }

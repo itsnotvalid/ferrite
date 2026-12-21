@@ -67,37 +67,46 @@ public struct DiagnosticsHUDView: View {
                     hudLabel("VIDEO")
                     hudValue("\(diagnostics.videoCodec) · \(diagnostics.resolutionSummary)")
                 }
-                if diagnostics.activeEngine == .rustSampleBuffer {
-                    GridRow {
-                        hudLabel("AUDIO")
-                        hudValue(diagnostics.audioSummary)
-                    }
-                    GridRow {
-                        hudLabel("CLOCK")
+                GridRow {
+                    hudLabel("AUDIO")
+                    hudValue(diagnostics.formattedAudioSpec)
+                }
+                GridRow {
+                    hudLabel("DECODER")
+                    hudValue(
+                        diagnostics.decoderName.isEmpty || diagnostics.decoderName == "—"
+                            ? diagnostics.decodeBackendBadge
+                            : diagnostics.decoderName
+                    )
+                }
+                GridRow {
+                    hudLabel("STREAM")
+                    if diagnostics.tsPackets > 0 {
                         hudValue(
                             String(
-                                format: "%.2f× PI · Buffer %.0f ms",
-                                diagnostics.playbackRate,
-                                diagnostics.bufferedMs
-                            )
-                        )
-                    }
-                    GridRow {
-                        hudLabel("STREAM")
-                        hudValue(
-                            String(
-                                format: "%.2f Mbps · %llu TS · %llu CC loss",
+                                format: "%.2f Mbps · %.2f× · Buf %.0f ms · %llu TS · %llu CC",
                                 diagnostics.bitrateMbps,
+                                diagnostics.playbackRate,
+                                diagnostics.bufferedMs,
                                 diagnostics.tsPackets,
                                 diagnostics.ccDiscontinuities
                             )
                         )
+                    } else {
+                        hudValue(
+                            String(
+                                format: "%.2f Mbps · %.2f× · Buf %.0f ms · %d drops",
+                                diagnostics.bitrateMbps,
+                                diagnostics.playbackRate,
+                                diagnostics.bufferedMs,
+                                diagnostics.droppedFrames
+                            )
+                        )
                     }
-                } else {
-                    GridRow {
-                        hudLabel("STREAM")
-                        hudValue(String(format: "%.2f Mbps", diagnostics.bitrateMbps))
-                    }
+                }
+                GridRow {
+                    hudLabel("SYSTEM")
+                    hudValue(diagnostics.systemUsageSummary)
                 }
                 if !diagnostics.networkBadge.isEmpty {
                     GridRow {
@@ -108,7 +117,7 @@ public struct DiagnosticsHUDView: View {
             }
         }
         .padding(12)
-        .frame(minWidth: 280, alignment: .leading)
+        .frame(minWidth: 310, alignment: .leading)
         .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
         .overlay(
             RoundedRectangle(cornerRadius: 12, style: .continuous)

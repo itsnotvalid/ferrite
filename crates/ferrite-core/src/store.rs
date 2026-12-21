@@ -30,6 +30,11 @@ pub struct AppSettings {
     pub subtitle_delay_ms: i64,
     pub subtitle_scale: f32,
     pub subtitle_bg_opacity: f32,
+    pub subtitle_color: String,
+    pub subtitle_style: String,
+    pub subtitle_font_family: String,
+    pub subtitle_bold: bool,
+    pub subtitle_position: String,
     pub ip_stack_mode: String,
     pub smart_routing_enabled: bool,
     pub proxy_mode: String,
@@ -85,6 +90,11 @@ impl Default for AppSettings {
             subtitle_delay_ms: 0,
             subtitle_scale: 1.0,
             subtitle_bg_opacity: 0.75,
+            subtitle_color: "#FFFFFF".to_string(),
+            subtitle_style: "boxed".to_string(),
+            subtitle_font_family: "system".to_string(),
+            subtitle_bold: true,
+            subtitle_position: "bottom".to_string(),
             ip_stack_mode: "auto".to_string(),
             smart_routing_enabled: true,
             proxy_mode: "off".to_string(),
@@ -165,6 +175,16 @@ impl AppSettings {
         out.push_str(&format!("{:.2}", self.subtitle_scale.clamp(0.5, 2.5)));
         out.push_str(",\"subtitleBgOpacity\":");
         out.push_str(&format!("{:.2}", self.subtitle_bg_opacity.clamp(0.0, 1.0)));
+        out.push_str(",\"subtitleColor\":");
+        push_json_str(out, &self.subtitle_color);
+        out.push_str(",\"subtitleStyle\":");
+        push_json_str(out, &self.subtitle_style);
+        out.push_str(",\"subtitleFontFamily\":");
+        push_json_str(out, &self.subtitle_font_family);
+        out.push_str(",\"subtitleBold\":");
+        out.push_str(if self.subtitle_bold { "true" } else { "false" });
+        out.push_str(",\"subtitlePosition\":");
+        push_json_str(out, &self.subtitle_position);
         out.push_str(",\"ipStackMode\":");
         push_json_str(out, &self.ip_stack_mode);
         out.push_str(",\"smartRoutingEnabled\":");
@@ -1586,6 +1606,35 @@ impl CatalogStore {
                         out.subtitle_bg_opacity = op.clamp(0.0, 1.0);
                     }
                 }
+                "subtitle_color" => {
+                    out.subtitle_color = crate::sys_metrics::normalize_subtitle_color(&v);
+                }
+                "subtitle_style" => {
+                    out.subtitle_style = match v.trim().to_ascii_lowercase().as_str() {
+                        "outline" => "outline".to_string(),
+                        "shadow" => "shadow".to_string(),
+                        "cinema" => "cinema".to_string(),
+                        _ => "boxed".to_string(),
+                    };
+                }
+                "subtitle_font_family" => {
+                    out.subtitle_font_family = match v.trim().to_ascii_lowercase().as_str() {
+                        "sans" => "sans".to_string(),
+                        "serif" => "serif".to_string(),
+                        "mono" => "mono".to_string(),
+                        _ => "system".to_string(),
+                    };
+                }
+                "subtitle_bold" => {
+                    out.subtitle_bold = matches!(v.as_str(), "1" | "true" | "TRUE");
+                }
+                "subtitle_position" => {
+                    out.subtitle_position = match v.trim().to_ascii_lowercase().as_str() {
+                        "top" => "top".to_string(),
+                        "middle" => "middle".to_string(),
+                        _ => "bottom".to_string(),
+                    };
+                }
                 "ip_stack_mode" => out.ip_stack_mode = v,
                 "smart_routing_enabled" => {
                     out.smart_routing_enabled = matches!(v.as_str(), "1" | "true" | "TRUE")
@@ -1809,6 +1858,49 @@ impl CatalogStore {
                             "subtitle_bg_opacity",
                             &format!("{:.2}", (f as f32).clamp(0.0, 1.0)),
                         )?;
+                    }
+                }
+                "subtitleColor" | "subtitle_color" => {
+                    if let Some(s) = val.as_str() {
+                        let norm = crate::sys_metrics::normalize_subtitle_color(s);
+                        self.set_setting("subtitle_color", &norm)?;
+                    }
+                }
+                "subtitleStyle" | "subtitle_style" => {
+                    if let Some(s) = val.as_str() {
+                        let norm = match s.trim().to_ascii_lowercase().as_str() {
+                            "outline" => "outline",
+                            "shadow" => "shadow",
+                            "cinema" => "cinema",
+                            _ => "boxed",
+                        };
+                        self.set_setting("subtitle_style", norm)?;
+                    }
+                }
+                "subtitleFontFamily" | "subtitle_font_family" => {
+                    if let Some(s) = val.as_str() {
+                        let norm = match s.trim().to_ascii_lowercase().as_str() {
+                            "sans" => "sans",
+                            "serif" => "serif",
+                            "mono" => "mono",
+                            _ => "system",
+                        };
+                        self.set_setting("subtitle_font_family", norm)?;
+                    }
+                }
+                "subtitleBold" | "subtitle_bold" => {
+                    if let Some(b) = val.as_bool() {
+                        self.set_setting("subtitle_bold", if b { "true" } else { "false" })?;
+                    }
+                }
+                "subtitlePosition" | "subtitle_position" => {
+                    if let Some(s) = val.as_str() {
+                        let norm = match s.trim().to_ascii_lowercase().as_str() {
+                            "top" => "top",
+                            "middle" => "middle",
+                            _ => "bottom",
+                        };
+                        self.set_setting("subtitle_position", norm)?;
                     }
                 }
                 "ipStackMode" | "ip_stack_mode" => {

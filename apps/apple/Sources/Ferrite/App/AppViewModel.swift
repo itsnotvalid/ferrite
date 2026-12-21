@@ -73,6 +73,7 @@ public final class AppViewModel {
     public var isShowingImportSheet: Bool = false
     public var isShowingCastSheet: Bool = false
     public var isShowingNetworkSheet: Bool = false
+    public var isVideoFullscreen: Bool = false
     public var isDiscoveringCast: Bool = false
     public var castDevices: [CastDeviceItem] = []
     public var castSession = CastSessionRecord()
@@ -97,6 +98,55 @@ public final class AppViewModel {
         reloadAll()
         universal.loadFromCatalog(self.catalog)
         startLiveGuideClock()
+
+        #if os(macOS)
+        NotificationCenter.default.addObserver(
+            forName: NSWindow.didEnterFullScreenNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor in self?.isVideoFullscreen = true }
+        }
+        NotificationCenter.default.addObserver(
+            forName: NSWindow.didExitFullScreenNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor in self?.isVideoFullscreen = false }
+        }
+        #endif
+    }
+
+    public func toggleVideoFullscreen() {
+        #if os(macOS)
+        if let win = NSApp.keyWindow ?? NSApp.mainWindow ?? NSApp.windows.first {
+            let currentlyNativeFS = win.styleMask.contains(.fullScreen)
+            if isVideoFullscreen != currentlyNativeFS {
+                isVideoFullscreen = !isVideoFullscreen
+            } else {
+                isVideoFullscreen.toggle()
+                win.toggleFullScreen(nil)
+            }
+        } else {
+            isVideoFullscreen.toggle()
+        }
+        #else
+        isVideoFullscreen.toggle()
+        #endif
+    }
+
+    public func exitVideoFullscreen() {
+        guard isVideoFullscreen else { return }
+        #if os(macOS)
+        isVideoFullscreen = false
+        if let win = NSApp.keyWindow ?? NSApp.mainWindow ?? NSApp.windows.first,
+           win.styleMask.contains(.fullScreen)
+        {
+            win.toggleFullScreen(nil)
+        }
+        #else
+        isVideoFullscreen = false
+        #endif
     }
 
     // MARK: - Phase 3 Multi-View Management
@@ -151,6 +201,11 @@ public final class AppViewModel {
         s.subtitleDelayMs = primaryPlayer.subtitleDelayMs
         s.subtitleScale = primaryPlayer.subtitleScale
         s.subtitleBgOpacity = primaryPlayer.subtitleBgOpacity
+        s.subtitleColor = primaryPlayer.subtitleColor
+        s.subtitleStyle = primaryPlayer.subtitleStyle
+        s.subtitleFontFamily = primaryPlayer.subtitleFontFamily
+        s.subtitleBold = primaryPlayer.subtitleBold
+        s.subtitlePosition = primaryPlayer.subtitlePosition
         return s
     }
 
@@ -531,6 +586,21 @@ public final class AppViewModel {
         }
         if let subBg = settings.subtitleBgOpacity {
             primaryPlayer.subtitleBgOpacity = subBg
+        }
+        if let subColor = settings.subtitleColor, !subColor.isEmpty {
+            primaryPlayer.subtitleColor = subColor
+        }
+        if let subStyle = settings.subtitleStyle, !subStyle.isEmpty {
+            primaryPlayer.subtitleStyle = subStyle
+        }
+        if let subFont = settings.subtitleFontFamily, !subFont.isEmpty {
+            primaryPlayer.subtitleFontFamily = subFont
+        }
+        if let subBold = settings.subtitleBold {
+            primaryPlayer.subtitleBold = subBold
+        }
+        if let subPos = settings.subtitlePosition, !subPos.isEmpty {
+            primaryPlayer.subtitlePosition = subPos
         }
         if let rawIp = settings.ipStackMode {
             ipStackPreference = IpStackPreference.fromCode(rawIp)

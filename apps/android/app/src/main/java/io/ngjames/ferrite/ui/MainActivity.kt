@@ -30,6 +30,8 @@ import android.view.SurfaceView
 import android.view.View
 import android.view.ViewGroup.LayoutParams.MATCH_PARENT
 import android.view.ViewGroup.LayoutParams.WRAP_CONTENT
+import android.view.WindowInsets
+import android.view.WindowInsetsController
 import android.widget.ArrayAdapter
 import android.widget.Button
 import android.widget.CheckBox
@@ -79,9 +81,17 @@ class MainActivity : AppCompatActivity() {
 
     private var isTelevision: Boolean = false
     private var isGuideVisible: Boolean = true
+    private var isFullscreen: Boolean = false
     private var showHud: Boolean = true
     private var subtitleScale: Float = 1.0f
     private var subtitleBgOpacity: Float = 0.68f
+    private var subtitleColor: String = "#FFFFFF"
+    private var subtitleStyle: String = "boxed"
+    private var subtitleFontFamily: String = "system"
+    private var subtitleBold: Boolean = true
+    private var subtitlePosition: String = "bottom"
+    private var lastVideoWidth: Int = 0
+    private var lastVideoHeight: Int = 0
     private var pausedForBackground: Boolean = false
     private var mcpAllowLan: Boolean = false
     private var mcpConfiguredPort: Int = 9876
@@ -94,13 +104,16 @@ class MainActivity : AppCompatActivity() {
     private var nowPlaying: Map<Long, NowPlayingItem> = emptyMap()
 
     // Direct programmatic cinema UI views (zero XML layout inflation overhead, 60fps on budget TV sticks)
+    private lateinit var rootContainer: FrameLayout
     private lateinit var surfaceView: SurfaceView
     private lateinit var guideOverlay: LinearLayout
     private lateinit var hudTextView: TextView
     private lateinit var subtitleTextView: TextView
     private lateinit var numericZapBadge: TextView
+    private lateinit var exitFullscreenBadge: Button
     private lateinit var groupListView: ListView
     private lateinit var channelListView: ListView
+    private var fullscreenToggleButton: Button? = null
     private var mcpActionButton: Button? = null
 
     private val numericBuffer = StringBuilder()
@@ -183,14 +196,20 @@ class MainActivity : AppCompatActivity() {
         }
 
         val settings = runCatching { catalog.getSettings() }.getOrNull()
+        val rawSettings = runCatching { catalog.getRawSettingsJson() }.getOrNull()
         if (settings != null) {
             showHud = settings.showDiagnosticsHud
             subtitleScale = settings.subtitleScale.coerceIn(0.6f, 2.2f)
             subtitleBgOpacity = settings.subtitleBgOpacity.coerceIn(0.15f, 0.95f)
+            subtitleColor = rawSettings?.optString("subtitleColor", "#FFFFFF")?.ifBlank { "#FFFFFF" } ?: "#FFFFFF"
+            subtitleStyle = rawSettings?.optString("subtitleStyle", "boxed")?.ifBlank { "boxed" } ?: "boxed"
+            subtitleFontFamily = rawSettings?.optString("subtitleFontFamily", "system")?.ifBlank { "system" } ?: "system"
+            subtitleBold = rawSettings?.optBoolean("subtitleBold", true) ?: true
+            subtitlePosition = rawSettings?.optString("subtitlePosition", "bottom")?.ifBlank { "bottom" } ?: "bottom"
             player.volumeLevel = settings.defaultVolume
             player.hdrPreference = settings.hdrPreference
             player.decodeMode = settings.decodeMode
-            player.audioOutputMode = runCatching { catalog.getRawSettingsJson().optString("audioOutputMode", "auto") }.getOrDefault("auto")
+            player.audioOutputMode = rawSettings?.optString("audioOutputMode", "auto") ?: "auto"
             player.backgroundPlayOffscreen = settings.backgroundPlayOffscreen
             player.subtitlesEnabled = settings.subtitlesEnabled
             player.subtitleDelayMs = settings.subtitleDelayMs
@@ -312,6 +331,10 @@ class MainActivity : AppCompatActivity() {
                 }
             }
             KeyEvent.KEYCODE_BACK -> {
+                if (isFullscreen) {
+                    setFullscreenMode(false)
+                    return true
+                }
                 if (isGuideVisible && player.currentChannel != null) {
                     toggleGuideOverlay()
                     return true
@@ -321,13 +344,99 @@ class MainActivity : AppCompatActivity() {
         return super.onKeyDown(keyCode, event)
     }
 
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        if (::rootContainer.isInitialized) {
+            rootContainer.post { updateVideoSurfaceAspectRatio(lastVideoWidth, lastVideoHeight) }
+        }
+    }
+
     private fun isEditingText(): Boolean = currentFocus is EditText
 
     private fun toggleGuideOverlay() {
         isGuideVisible = !isGuideVisible
         guideOverlay.visibility = if (isGuideVisible) View.VISIBLE else View.GONE
+        if (::exitFullscreenBadge.isInitialized) {
+            exitFullscreenBadge.visibility = if (isFullscreen && !isGuideVisible) View.VISIBLE else View.GONE
+        }
         if (isGuideVisible) {
             channelListView.requestFocus()
+        }
+    }
+
+    private fun toggleFullscreenMode() {
+        setFullscreenMode(!isFullscreen)
+    }
+
+    @Suppress("DEPRECATION")
+    private fun setFullscreenMode(enable: Boolean) {
+        isFullscreen = enable
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            val ctrl = window.insetsController
+            if (enable) {
+                ctrl?.hide(WindowInsets.Type.statusBars() or WindowInsets.Type.navigationBars())
+                ctrl?.systemBarsBehavior = WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+            } else {
+                ctrl?.show(WindowInsets.Type.statusBars() or WindowInsets.Type.navigationBars())
+            }
+        } else {
+            window.decorView.systemUiVisibility = if (enable) {
+                View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY or
+                    View.SYSTEM_UI_FLAG_FULLSCREEN or
+                    View.SYSTEM_UI_FLAG_HIDE_NAVIGATION or
+                    View.SYSTEM_UI_FLAG_LAYOUT_STABLE or
+                    View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION or
+                    View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN
+            } else {
+                View.SYSTEM_UI_FLAG_VISIBLE
+            }
+        }
+        if (enable) {
+            isGuideVisible = false
+            guideOverlay.visibility = View.GONE
+        }
+        if (::exitFullscreenBadge.isInitialized) {
+            exitFullscreenBadge.visibility = if (enable && !isGuideVisible) View.VISIBLE else View.GONE
+        }
+        fullscreenToggleButton?.text = if (enable) "Exit Full" else "Full"
+        if (::rootContainer.isInitialized) {
+            rootContainer.post { updateVideoSurfaceAspectRatio(lastVideoWidth, lastVideoHeight) }
+        }
+    }
+
+    private fun updateVideoSurfaceAspectRatio(videoW: Int, videoH: Int) {
+        if (!::rootContainer.isInitialized || !::surfaceView.isInitialized) return
+        val containerW = rootContainer.width
+        val containerH = rootContainer.height
+        if (containerW <= 0 || containerH <= 0) return
+
+        val lp = surfaceView.layoutParams as? FrameLayout.LayoutParams ?: return
+        if (videoW <= 0 || videoH <= 0) {
+            if (lp.width != MATCH_PARENT || lp.height != MATCH_PARENT) {
+                lp.width = MATCH_PARENT
+                lp.height = MATCH_PARENT
+                lp.gravity = Gravity.CENTER
+                surfaceView.layoutParams = lp
+            }
+            return
+        }
+
+        val videoAspect = videoW.toFloat() / videoH.toFloat()
+        val containerAspect = containerW.toFloat() / containerH.toFloat()
+        val targetW: Int
+        val targetH: Int
+        if (videoAspect > containerAspect) {
+            targetW = containerW
+            targetH = (containerW / videoAspect).toInt().coerceAtLeast(1)
+        } else {
+            targetH = containerH
+            targetW = (containerH * videoAspect).toInt().coerceAtLeast(1)
+        }
+        if (lp.width != targetW || lp.height != targetH || lp.gravity != Gravity.CENTER) {
+            lp.width = targetW
+            lp.height = targetH
+            lp.gravity = Gravity.CENTER
+            surfaceView.layoutParams = lp
         }
     }
 
@@ -337,8 +446,14 @@ class MainActivity : AppCompatActivity() {
         val root = FrameLayout(this).apply {
             setBackgroundColor(Color.BLACK)
         }
+        rootContainer = root
+        root.addOnLayoutChangeListener { _, left, top, right, bottom, oldLeft, oldTop, oldRight, oldBottom ->
+            if ((right - left) != (oldRight - oldLeft) || (bottom - top) != (oldBottom - oldTop)) {
+                updateVideoSurfaceAspectRatio(lastVideoWidth, lastVideoHeight)
+            }
+        }
 
-        // 1. Video SurfaceView
+        // 1. Video SurfaceView (aspect-fitted & centered inside root container)
         surfaceView = SurfaceView(this).apply {
             holder.addCallback(object : SurfaceHolder.Callback {
                 override fun surfaceCreated(holder: SurfaceHolder) {
@@ -378,7 +493,7 @@ class MainActivity : AppCompatActivity() {
             detector.onTouchEvent(ev)
             true
         }
-        root.addView(surfaceView, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
+        root.addView(surfaceView, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT, Gravity.CENTER))
 
         // 2. Live Broadcast / WebVTT / CEA-608 / Teletext Subtitle Overlay
         subtitleTextView = TextView(this).apply {
@@ -389,13 +504,13 @@ class MainActivity : AppCompatActivity() {
             setPadding(dp(16), dp(8), dp(16), dp(8))
             visibility = View.GONE
         }
-        applySubtitleOverlayStyle()
         root.addView(
             subtitleTextView,
             FrameLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT, Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL).apply {
                 setMargins(dp(32), dp(16), dp(32), dp(36))
             }
         )
+        applySubtitleOverlayStyle()
 
         // 3. Top-Right Diagnostics HUD
         hudTextView = TextView(this).apply {
@@ -426,6 +541,18 @@ class MainActivity : AppCompatActivity() {
             numericZapBadge,
             FrameLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT, Gravity.TOP or Gravity.START).apply {
                 setMargins(dp(24), dp(24), dp(24), dp(24))
+            }
+        )
+
+        // 4b. Floating Exit Full Screen pill when in fullscreen mode
+        exitFullscreenBadge = makeActionButton("Exit Full") { setFullscreenMode(false) }.apply {
+            visibility = View.GONE
+            background = roundedCard("#CC111827", "#55FFFFFF", dp(10))
+        }
+        root.addView(
+            exitFullscreenBadge,
+            FrameLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT, Gravity.TOP or Gravity.START).apply {
+                setMargins(dp(16), dp(16), dp(16), dp(16))
             }
         )
 
@@ -464,6 +591,11 @@ class MainActivity : AppCompatActivity() {
             showHud = !showHud
             renderHud(player.telemetry, null)
         })
+        val fullBtn = makeActionButton(if (isFullscreen) "Exit Full" else "Full") {
+            toggleFullscreenMode()
+        }
+        fullscreenToggleButton = fullBtn
+        actionRow1.addView(fullBtn)
         if (!isTelevision && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             actionRow1.addView(makeActionButton("PiP") { enterPip() })
         }
@@ -548,12 +680,65 @@ class MainActivity : AppCompatActivity() {
 
     private fun applySubtitleOverlayStyle() {
         if (!::subtitleTextView.isInitialized) return
-        subtitleTextView.textSize = (if (isTelevision) 19f else 16f) * subtitleScale.coerceIn(0.6f, 2.2f)
+        val baseSize = (if (isTelevision) 19f else 16f) * subtitleScale.coerceIn(0.6f, 2.2f)
+        subtitleTextView.textSize = baseSize
+
+        val parsedColor = runCatching {
+            val hex = subtitleColor.trim().let { if (it.startsWith("#")) it else "#$it" }
+            Color.parseColor(hex)
+        }.getOrDefault(Color.WHITE)
+        subtitleTextView.setTextColor(parsedColor)
+
+        val baseFamily = when (subtitleFontFamily.lowercase(Locale.US)) {
+            "sans" -> Typeface.SANS_SERIF
+            "serif" -> Typeface.SERIF
+            "mono" -> Typeface.MONOSPACE
+            else -> Typeface.DEFAULT
+        }
+        subtitleTextView.typeface = Typeface.create(
+            baseFamily,
+            if (subtitleBold) Typeface.BOLD else Typeface.NORMAL
+        )
+
         val alpha = (subtitleBgOpacity.coerceIn(0.15f, 0.95f) * 255f).toInt()
-        subtitleTextView.background = GradientDrawable().apply {
-            shape = GradientDrawable.RECTANGLE
-            cornerRadius = dp(8).toFloat()
-            setColor(Color.argb(alpha, 8, 12, 20))
+        when (subtitleStyle.lowercase(Locale.US)) {
+            "outline" -> {
+                subtitleTextView.background = null
+                subtitleTextView.setShadowLayer(6f, 0f, 0f, Color.BLACK)
+            }
+            "shadow" -> {
+                subtitleTextView.background = null
+                subtitleTextView.setShadowLayer(8f, 2f, 3f, Color.BLACK)
+            }
+            "cinema" -> {
+                subtitleTextView.setShadowLayer(3f, 0f, 1f, Color.BLACK)
+                subtitleTextView.background = GradientDrawable().apply {
+                    shape = GradientDrawable.RECTANGLE
+                    cornerRadius = dp(4).toFloat()
+                    setColor(Color.argb(alpha.coerceAtLeast(180), 0, 0, 0))
+                }
+            }
+            else -> {
+                subtitleTextView.setShadowLayer(4f, 0f, 2f, Color.BLACK)
+                subtitleTextView.background = GradientDrawable().apply {
+                    shape = GradientDrawable.RECTANGLE
+                    cornerRadius = dp(8).toFloat()
+                    setColor(Color.argb(alpha, 8, 12, 20))
+                }
+            }
+        }
+
+        val lp = subtitleTextView.layoutParams as? FrameLayout.LayoutParams
+        if (lp != null) {
+            lp.gravity = when (subtitlePosition.lowercase(Locale.US)) {
+                "top" -> Gravity.TOP or Gravity.CENTER_HORIZONTAL
+                "middle" -> Gravity.CENTER
+                else -> Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
+            }
+            val topMargin = if (subtitlePosition.equals("top", ignoreCase = true)) dp(36) else dp(16)
+            val bottomMargin = if (subtitlePosition.equals("bottom", ignoreCase = true)) dp(36) else dp(16)
+            lp.setMargins(dp(32), topMargin, dp(32), bottomMargin)
+            subtitleTextView.layoutParams = lp
         }
     }
 
@@ -623,6 +808,12 @@ class MainActivity : AppCompatActivity() {
             Toast.makeText(this, errMsg, Toast.LENGTH_SHORT).show()
         }
 
+        if (t.width > 0 && t.height > 0 && (t.width != lastVideoWidth || t.height != lastVideoHeight)) {
+            lastVideoWidth = t.width
+            lastVideoHeight = t.height
+            updateVideoSurfaceAspectRatio(t.width, t.height)
+        }
+
         // Update live subtitle caption overlay independently of HUD visibility
         if (player.subtitlesEnabled && t.activeSubtitle.isNotBlank() && t.engineName != "IDLE") {
             subtitleTextView.text = t.activeSubtitle
@@ -638,32 +829,58 @@ class MainActivity : AppCompatActivity() {
         hudTextView.visibility = View.VISIBLE
         val res = if (t.width > 0 && t.height > 0) {
             val scan = if (t.isInterlaced) "i" else "p"
-            val hdr = when {
-                t.hdrBadge.isNotEmpty() && t.hdrBadge != "SDR" -> " · ${t.hdrBadge}"
-                t.bitDepth > 8 -> " ${t.bitDepth}b-HDR"
-                else -> ""
-            }
-            "${t.width}x${t.height}$scan$hdr"
+            val fpsStr = if (t.fps > 0.5) String.format(Locale.US, "@%.1ffps", t.fps) else ""
+            val depthStr = if (t.bitDepth > 0) " · ${t.bitDepth}-bit" else ""
+            val hdr = if (t.hdrBadge.isNotEmpty()) " · ${t.hdrBadge}" else ""
+            "${t.width}x${t.height}$scan$fpsStr$depthStr$hdr"
         } else "—"
         val zap = t.startupMs?.let { " · Zap ${it}ms" } ?: ""
         val fb = t.fallbackReason?.let { " ($it)" } ?: ""
-        val dec = if (t.decodeBadge.isNotEmpty()) " [${t.decodeBadge}]" else ""
+        val decBadge = if (t.decodeBadge.isNotEmpty()) " [${t.decodeBadge}]" else ""
+        val decName = t.decoderName.ifBlank { t.decodeBadge.ifBlank { "Auto" } }
+        val outMode = when (player.audioOutputMode) {
+            "passthrough" -> "HDMI IEC 61937 PASSTHROUGH"
+            "surround" -> "5.1/7.1 BED"
+            else -> player.audioOutputMode.uppercase(Locale.US)
+        }
+        val streamStats = if (t.tsPackets > 0) {
+            String.format(
+                Locale.US,
+                "%.2f Mbps · %.2fx · Buf %.0f ms · %d TS · %d CC · Drop %d",
+                t.bitrateMbps,
+                t.playbackRate,
+                t.bufferedMs,
+                t.tsPackets,
+                t.ccDiscontinuities,
+                t.droppedFrames
+            )
+        } else {
+            String.format(
+                Locale.US,
+                "%.2f Mbps · %.2fx · Buf %.0f ms · Drop %d",
+                t.bitrateMbps,
+                t.playbackRate,
+                t.bufferedMs,
+                t.droppedFrames
+            )
+        }
+        val sysSummary = buildString {
+            append(String.format(Locale.US, "CPU %.1f%% · RAM %.0f MB", t.cpuPercent, t.memoryMb))
+            if (t.vramMb > 0.5) {
+                append(String.format(Locale.US, " · VRAM %.0f MB", t.vramMb))
+            } else {
+                append(" · VRAM N/A")
+            }
+        }
         hudTextView.text = buildString {
-            append("${t.engineName}$dec$zap$fb\n")
+            append("${t.engineName}$decBadge$zap$fb\n")
             append("VIDEO : ${t.videoCodec} · $res\n")
-            if (t.engineName.startsWith("RUST")) {
-                append("AUDIO : ${t.audioSummary}\n")
-                val outMode = when (player.audioOutputMode) {
-                    "passthrough" -> "HDMI IEC 61937 PASSTHROUGH"
-                    "surround" -> "5.1/7.1 BED"
-                    else -> player.audioOutputMode.uppercase(Locale.US)
-                }
-                append("OUT   : $outMode · ENGINE: Rust SIMD\n")
-                append(String.format(Locale.US, "CLOCK : %.2fx PI · Buf %.0f ms\n", t.playbackRate, t.bufferedMs))
-                append(String.format(Locale.US, "STREAM: %.2f Mbps · %d TS · %d CC", t.bitrateMbps, t.tsPackets, t.ccDiscontinuities))
-                if (t.networkBadge.isNotEmpty()) {
-                    append("\nNET   : ${t.networkBadge} · Route #${player.activeRouteIdx + 1}")
-                }
+            append("AUDIO : ${t.audioSummary} · OUT $outMode\n")
+            append("DECODE: $decName\n")
+            append("STREAM: $streamStats\n")
+            append("SYS   : $sysSummary")
+            if (t.networkBadge.isNotEmpty()) {
+                append("\nNET   : ${t.networkBadge} · Route #${player.activeRouteIdx + 1}")
             }
         }
     }
@@ -1017,6 +1234,75 @@ class MainActivity : AppCompatActivity() {
                 runCatching { catalog.updateSettings("{\"subtitleScale\":$sc}") }
             })
         }
+
+        val colors = listOf(
+            "#FFFFFF" to "White",
+            "#FACC15" to "Yellow",
+            "#38BDF8" to "Cyan",
+            "#4ADE80" to "Green",
+            "#FB923C" to "Amber",
+            "#F472B6" to "Pink"
+        )
+        val curColorName = colors.firstOrNull { it.first.equals(subtitleColor, ignoreCase = true) }?.second ?: subtitleColor
+        entries.add("Subtitle Color: $curColorName (tap to cycle)" to {
+            val idx = colors.indexOfFirst { it.first.equals(subtitleColor, ignoreCase = true) }
+            val next = colors[(idx + 1) % colors.size]
+            subtitleColor = next.first
+            applySubtitleOverlayStyle()
+            runCatching { catalog.updateSettings("{\"subtitleColor\":\"${next.first}\"}") }
+            Toast.makeText(this, "Subtitle color: ${next.second}", Toast.LENGTH_SHORT).show()
+        })
+
+        val styles = listOf("boxed" to "Boxed", "outline" to "Outline", "shadow" to "Drop Shadow", "cinema" to "Cinema Bar")
+        val curStyleName = styles.firstOrNull { it.first.equals(subtitleStyle, ignoreCase = true) }?.second ?: subtitleStyle
+        entries.add("Subtitle Style: $curStyleName (tap to cycle)" to {
+            val idx = styles.indexOfFirst { it.first.equals(subtitleStyle, ignoreCase = true) }
+            val next = styles[(idx + 1) % styles.size]
+            subtitleStyle = next.first
+            applySubtitleOverlayStyle()
+            runCatching { catalog.updateSettings("{\"subtitleStyle\":\"${next.first}\"}") }
+            Toast.makeText(this, "Subtitle style: ${next.second}", Toast.LENGTH_SHORT).show()
+        })
+
+        val fonts = listOf("system" to "System", "sans" to "Sans-Serif", "serif" to "Serif", "mono" to "Monospace")
+        val curFontName = fonts.firstOrNull { it.first.equals(subtitleFontFamily, ignoreCase = true) }?.second ?: subtitleFontFamily
+        entries.add("Subtitle Font: $curFontName (tap to cycle)" to {
+            val idx = fonts.indexOfFirst { it.first.equals(subtitleFontFamily, ignoreCase = true) }
+            val next = fonts[(idx + 1) % fonts.size]
+            subtitleFontFamily = next.first
+            applySubtitleOverlayStyle()
+            runCatching { catalog.updateSettings("{\"subtitleFontFamily\":\"${next.first}\"}") }
+            Toast.makeText(this, "Subtitle font: ${next.second}", Toast.LENGTH_SHORT).show()
+        })
+
+        entries.add("Subtitle Bold Text: ${if (subtitleBold) "ON" else "OFF"}" to {
+            subtitleBold = !subtitleBold
+            applySubtitleOverlayStyle()
+            runCatching { catalog.updateSettings("{\"subtitleBold\":$subtitleBold}") }
+            Toast.makeText(this, "Subtitle bold: ${if (subtitleBold) "ON" else "OFF"}", Toast.LENGTH_SHORT).show()
+        })
+
+        val opacities = listOf(0.25f to "25%", 0.50f to "50%", 0.68f to "68%", 0.90f to "90%")
+        val curOpacityLabel = "${(subtitleBgOpacity * 100f).toInt()}%"
+        entries.add("Background Opacity: $curOpacityLabel (tap to cycle)" to {
+            val idx = opacities.indexOfFirst { abs(it.first - subtitleBgOpacity) < 0.08f }
+            val next = opacities[(idx + 1) % opacities.size]
+            subtitleBgOpacity = next.first
+            applySubtitleOverlayStyle()
+            runCatching { catalog.updateSettings("{\"subtitleBgOpacity\":${next.first}}") }
+            Toast.makeText(this, "Subtitle background opacity: ${next.second}", Toast.LENGTH_SHORT).show()
+        })
+
+        val positions = listOf("bottom" to "Bottom", "middle" to "Middle", "top" to "Top")
+        val curPosName = positions.firstOrNull { it.first.equals(subtitlePosition, ignoreCase = true) }?.second ?: subtitlePosition
+        entries.add("Subtitle Position: $curPosName (tap to cycle)" to {
+            val idx = positions.indexOfFirst { it.first.equals(subtitlePosition, ignoreCase = true) }
+            val next = positions[(idx + 1) % positions.size]
+            subtitlePosition = next.first
+            applySubtitleOverlayStyle()
+            runCatching { catalog.updateSettings("{\"subtitlePosition\":\"${next.first}\"}") }
+            Toast.makeText(this, "Subtitle position: ${next.second}", Toast.LENGTH_SHORT).show()
+        })
 
         AlertDialog.Builder(this)
             .setTitle("Subtitle Tracks, Sync & Styling")

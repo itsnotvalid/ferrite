@@ -2,8 +2,69 @@
 // Copyright (c) 2026 James Ng
 
 import CFerrite
+import Darwin
 import Foundation
+#if canImport(Metal)
+import Metal
+#endif
 import Observation
+
+private struct ExternalSubtitleCue: Sendable {
+    let startSec: Double
+    let endSec: Double
+    let text: String
+}
+
+private final class AppleSystemTelemetrySampler {
+    private var lastWall: CFAbsoluteTime = 0
+    private var lastCpuSecs: Double = 0
+    private var lastCpuPct: Double = 0
+
+    func sample() -> (cpuPct: Double, memoryMb: Double, vramMb: Double?) {
+        let now = CFAbsoluteTimeGetCurrent()
+        var ru = rusage()
+        var cpuPct = lastCpuPct
+        if getrusage(RUSAGE_SELF, &ru) == 0 {
+            let cpuNow = Double(ru.ru_utime.tv_sec) + Double(ru.ru_utime.tv_usec) * 1e-6
+                + Double(ru.ru_stime.tv_sec) + Double(ru.ru_stime.tv_usec) * 1e-6
+            if lastWall > 0 {
+                let dt = now - lastWall
+                if dt >= 0.2 {
+                    cpuPct = min(3200.0, max(0.0, ((cpuNow - lastCpuSecs) / dt) * 100.0))
+                    lastWall = now
+                    lastCpuSecs = cpuNow
+                    lastCpuPct = cpuPct
+                }
+            } else {
+                lastWall = now
+                lastCpuSecs = cpuNow
+            }
+        }
+
+        var memMb = 0.0
+        var info = mach_task_basic_info()
+        var count = mach_msg_type_number_t(MemoryLayout<mach_task_basic_info>.size / MemoryLayout<natural_t>.size)
+        let kr: kern_return_t = withUnsafeMutablePointer(to: &info) { ptr in
+            ptr.withMemoryRebound(to: integer_t.self, capacity: Int(count)) { intPtr in
+                task_info(mach_task_self_, task_flavor_t(MACH_TASK_BASIC_INFO), intPtr, &count)
+            }
+        }
+        if kr == KERN_SUCCESS {
+            memMb = Double(info.resident_size) / (1024.0 * 1024.0)
+        }
+
+        var vramMb: Double? = nil
+        #if canImport(Metal)
+        if let dev = MTLCreateSystemDefaultDevice() {
+            let bytes = dev.currentAllocatedSize
+            if bytes > 0 {
+                vramMb = Double(bytes) / (1024.0 * 1024.0)
+            }
+        }
+        #endif
+        return (cpuPct, memMb, vramMb)
+    }
+}
 
 @Observable
 @MainActor
@@ -29,6 +90,11 @@ public final class HybridPlayerCoordinator: Identifiable {
     public var subtitleDelayMs: Int = 0
     public var subtitleScale: Float = 1.0
     public var subtitleBgOpacity: Float = 0.68
+    public var subtitleColor: String = "#FFFFFF"
+    public var subtitleStyle: String = "boxed"
+    public var subtitleFontFamily: String = "system"
+    public var subtitleBold: Bool = true
+    public var subtitlePosition: String = "bottom"
     public var availableSubtitleTracks: [SubtitleTrackItem] = []
     public var selectedSubtitleTrackIndex: Int = -1
     public var activeSubtitleText: String = ""
@@ -56,6 +122,11 @@ public final class HybridPlayerCoordinator: Identifiable {
 
     private var watchdogTask: Task<Void, Never>?
     private var smartRouteTask: Task<Void, Never>?
+    private var systemTelemetryTask: Task<Void, Never>?
+    private var externalSubtitleTask: Task<Void, Never>?
+    private let systemSampler = AppleSystemTelemetrySampler()
+    private var externalCues: [ExternalSubtitleCue] = []
+    private var playbackStartedAt: CFAbsoluteTime = 0
     private var activeAttemptURL: URL?
     private var activeUserAgent: String?
     private var activeReferer: String?
@@ -237,6 +308,8 @@ public final class HybridPlayerCoordinator: Identifiable {
         selectedAudioTrackIndex = index
         if diagnostics.activeEngine == .rustSampleBuffer {
             rustEngine.selectAudioTrack(index)
+        } else if diagnostics.activeEngine == .avPlayer {
+            avEngine.selectAudioTrack(index: index)
         }
     }
 
@@ -245,6 +318,8 @@ public final class HybridPlayerCoordinator: Identifiable {
         subtitlesEnabled = (index >= 0)
         if index < 0 {
             activeSubtitleText = ""
+            externalSubtitleTask?.cancel()
+            externalSubtitleTask = nil
         }
         if let catalog {
             _ = try? catalog.updateSettings(patchJSON: "{\"subtitlesEnabled\":\(subtitlesEnabled ? "true" : "false")}")
@@ -252,7 +327,15 @@ public final class HybridPlayerCoordinator: Identifiable {
         if diagnostics.activeEngine == .rustSampleBuffer {
             rustEngine.selectSubtitleTrack(index)
         } else if diagnostics.activeEngine == .avPlayer {
-            avEngine.setSubtitlesEnabled(subtitlesEnabled, preferredLanguage: preferredSubtitleLanguage)
+            if index < 0 {
+                avEngine.selectSubtitleTrack(index: -1)
+            } else if !externalCues.isEmpty && availableSubtitleTracks.indices.contains(index) && availableSubtitleTracks[index].pid == 0 {
+                avEngine.selectSubtitleTrack(index: -1)
+                startExternalSubtitleSyncLoop()
+            } else {
+                avEngine.selectSubtitleTrack(index: index)
+                applyCurrentAVSubtitleStyle()
+            }
         }
     }
 
@@ -267,11 +350,13 @@ public final class HybridPlayerCoordinator: Identifiable {
 
     public func loadExternalSubtitleText(_ raw: String, label: String, language: String) {
         subtitlesEnabled = true
+        let cues = Self.parseTimedSubtitleCues(raw)
+        externalCues = cues
         let track = SubtitleTrackItem(
             index: availableSubtitleTracks.count,
             pid: 0,
             formatId: 5,
-            format: "SRT",
+            format: "SRT/VTT",
             language: language,
             label: label,
             hearingImpaired: false,
@@ -279,14 +364,19 @@ public final class HybridPlayerCoordinator: Identifiable {
         )
         availableSubtitleTracks.append(track)
         selectedSubtitleTrackIndex = track.index
-        let firstLine = raw
-            .components(separatedBy: .newlines)
-            .first(where: { line in
-                let t = line.trimmingCharacters(in: .whitespaces)
-                return !t.isEmpty && !t.contains("-->") && Int(t) == nil
-            })
-        if let firstLine {
-            activeSubtitleText = firstLine
+        if !cues.isEmpty {
+            startExternalSubtitleSyncLoop()
+            activeSubtitleText = cues.first?.text ?? ""
+        } else {
+            let firstLine = raw
+                .components(separatedBy: .newlines)
+                .first(where: { line in
+                    let t = line.trimmingCharacters(in: .whitespaces)
+                    return !t.isEmpty && !t.contains("-->") && Int(t) == nil
+                })
+            if let firstLine {
+                activeSubtitleText = firstLine
+            }
         }
     }
 
@@ -304,9 +394,147 @@ public final class HybridPlayerCoordinator: Identifiable {
 
     public func setSubtitleScale(_ scale: Float, persistIn catalog: RustCatalogBridge? = nil) {
         subtitleScale = max(0.6, min(2.2, scale))
+        applyCurrentAVSubtitleStyle()
         if let catalog {
             _ = try? catalog.updateSettings(patchJSON: String(format: "{\"subtitleScale\":%.2f}", subtitleScale))
         }
+    }
+
+    public func setSubtitleBgOpacity(_ opacity: Float, persistIn catalog: RustCatalogBridge? = nil) {
+        subtitleBgOpacity = max(0.0, min(1.0, opacity))
+        applyCurrentAVSubtitleStyle()
+        if let catalog {
+            _ = try? catalog.updateSettings(patchJSON: String(format: "{\"subtitleBgOpacity\":%.2f}", subtitleBgOpacity))
+        }
+    }
+
+    public func setSubtitleColor(_ colorHex: String, persistIn catalog: RustCatalogBridge? = nil) {
+        subtitleColor = colorHex
+        applyCurrentAVSubtitleStyle()
+        if let catalog {
+            _ = try? catalog.updateSettings(patchJSON: "{\"subtitleColor\":\"\(colorHex)\"}")
+        }
+    }
+
+    public func setSubtitleStyle(_ style: String, persistIn catalog: RustCatalogBridge? = nil) {
+        subtitleStyle = style
+        applyCurrentAVSubtitleStyle()
+        if let catalog {
+            _ = try? catalog.updateSettings(patchJSON: "{\"subtitleStyle\":\"\(style)\"}")
+        }
+    }
+
+    public func setSubtitleFontFamily(_ family: String, persistIn catalog: RustCatalogBridge? = nil) {
+        subtitleFontFamily = family
+        applyCurrentAVSubtitleStyle()
+        if let catalog {
+            _ = try? catalog.updateSettings(patchJSON: "{\"subtitleFontFamily\":\"\(family)\"}")
+        }
+    }
+
+    public func setSubtitleBold(_ bold: Bool, persistIn catalog: RustCatalogBridge? = nil) {
+        subtitleBold = bold
+        applyCurrentAVSubtitleStyle()
+        if let catalog {
+            _ = try? catalog.updateSettings(patchJSON: "{\"subtitleBold\":\(bold ? "true" : "false")}")
+        }
+    }
+
+    public func setSubtitlePosition(_ position: String, persistIn catalog: RustCatalogBridge? = nil) {
+        subtitlePosition = position
+        if let catalog {
+            _ = try? catalog.updateSettings(patchJSON: "{\"subtitlePosition\":\"\(position)\"}")
+        }
+    }
+
+    private func applyCurrentAVSubtitleStyle() {
+        avEngine.applySubtitleStyle(
+            colorHex: subtitleColor,
+            style: subtitleStyle,
+            fontFamily: subtitleFontFamily,
+            bold: subtitleBold,
+            scale: subtitleScale,
+            bgOpacity: subtitleBgOpacity
+        )
+    }
+
+    private func startSystemTelemetryLoop() {
+        systemTelemetryTask?.cancel()
+        let first = systemSampler.sample()
+        diagnostics.cpuPercent = first.cpuPct
+        diagnostics.memoryMb = first.memoryMb
+        diagnostics.vramMb = first.vramMb
+        systemTelemetryTask = Task { [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: 1_000_000_000)
+                guard !Task.isCancelled, let self else { return }
+                guard self.diagnostics.activeEngine != .idle else { return }
+                let s = self.systemSampler.sample()
+                self.diagnostics.cpuPercent = s.cpuPct
+                self.diagnostics.memoryMb = s.memoryMb
+                self.diagnostics.vramMb = s.vramMb
+            }
+        }
+    }
+
+    private func startExternalSubtitleSyncLoop() {
+        externalSubtitleTask?.cancel()
+        guard !externalCues.isEmpty else { return }
+        externalSubtitleTask = Task { [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: 150_000_000)
+                guard !Task.isCancelled, let self else { return }
+                guard self.subtitlesEnabled else {
+                    if !self.activeSubtitleText.isEmpty { self.activeSubtitleText = "" }
+                    continue
+                }
+                let nowSec: Double = (self.diagnostics.activeEngine == .avPlayer)
+                    ? self.avEngine.currentTimeSeconds()
+                    : max(0.0, CFAbsoluteTimeGetCurrent() - self.playbackStartedAt)
+                let adjusted = nowSec - (Double(self.subtitleDelayMs) / 1000.0)
+                let hit = self.externalCues.first(where: { adjusted >= $0.startSec && adjusted <= $0.endSec })
+                let newText = hit?.text ?? ""
+                if self.activeSubtitleText != newText {
+                    self.activeSubtitleText = newText
+                }
+            }
+        }
+    }
+
+    private static func parseTimedSubtitleCues(_ raw: String) -> [ExternalSubtitleCue] {
+        let normalized = raw.replacingOccurrences(of: "\r\n", with: "\n").replacingOccurrences(of: "\r", with: "\n")
+        let blocks = normalized.components(separatedBy: "\n\n")
+        var out: [ExternalSubtitleCue] = []
+        for block in blocks {
+            let lines = block.components(separatedBy: "\n").map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
+            guard let tsIdx = lines.firstIndex(where: { $0.contains("-->") }) else { continue }
+            let parts = lines[tsIdx].components(separatedBy: "-->")
+            guard parts.count >= 2,
+                  let start = parseCueTimestamp(parts[0]),
+                  let end = parseCueTimestamp(parts[1].components(separatedBy: " ").first ?? parts[1])
+            else { continue }
+            let textLines = lines.dropFirst(tsIdx + 1).joined(separator: "\n")
+                .replacingOccurrences(of: "<[^>]+>", with: "", options: .regularExpression)
+            if !textLines.isEmpty {
+                out.append(ExternalSubtitleCue(startSec: start, endSec: max(start + 0.2, end), text: textLines))
+            }
+        }
+        return out
+    }
+
+    private static func parseCueTimestamp(_ raw: String) -> Double? {
+        let clean = raw.trimmingCharacters(in: .whitespaces).replacingOccurrences(of: ",", with: ".")
+        let parts = clean.split(separator: ":")
+        if parts.count == 3,
+           let h = Double(parts[0]), let m = Double(parts[1]), let s = Double(parts[2])
+        {
+            return h * 3600.0 + m * 60.0 + s
+        } else if parts.count == 2,
+                  let m = Double(parts[0]), let s = Double(parts[1])
+        {
+            return m * 60.0 + s
+        }
+        return nil
     }
 
     private func restartActiveStreamIfPlaying() {
@@ -342,6 +570,11 @@ public final class HybridPlayerCoordinator: Identifiable {
         watchdogTask = nil
         smartRouteTask?.cancel()
         smartRouteTask = nil
+        systemTelemetryTask?.cancel()
+        systemTelemetryTask = nil
+        externalSubtitleTask?.cancel()
+        externalSubtitleTask = nil
+        externalCues = []
         rustEngine.stop()
         avEngine.stop()
         activeCatchup = nil
@@ -471,8 +704,11 @@ public final class HybridPlayerCoordinator: Identifiable {
         effectiveProxyMode: ProxyModePreference,
         effectiveProxyURL: String
     ) {
+        playbackStartedAt = CFAbsoluteTimeGetCurrent()
         diagnostics.activeEngine = .rustSampleBuffer
+        diagnostics.decoderName = decodePreference == .software ? "VideoToolbox SW" : "VideoToolbox HW"
         diagnostics.fallbackReason = nil
+        startSystemTelemetryLoop()
         rustEngine.start(
             url: url,
             mode: mode,
@@ -507,17 +743,26 @@ public final class HybridPlayerCoordinator: Identifiable {
     private func launchAVPlayer(url: URL, userAgent: String?, referer: String?, reason: String?) {
         watchdogTask?.cancel()
         rustEngine.stop()
+        playbackStartedAt = CFAbsoluteTimeGetCurrent()
         diagnostics.activeEngine = .avPlayer
         diagnostics.fallbackReason = reason
         diagnostics.videoCodec = "Apple AVPlayer"
         diagnostics.decodeBackendBadge = "HW AV"
+        diagnostics.decoderName = "AVFoundation HW"
         diagnostics.playbackRate = 1.0
+        startSystemTelemetryLoop()
         avEngine.start(
             url: url,
             userAgent: userAgent,
             referer: referer,
             subtitlesEnabled: subtitlesEnabled,
-            preferredSubtitleLanguage: preferredSubtitleLanguage
+            preferredSubtitleLanguage: preferredSubtitleLanguage,
+            subtitleColor: subtitleColor,
+            subtitleStyle: subtitleStyle,
+            subtitleFontFamily: subtitleFontFamily,
+            subtitleBold: subtitleBold,
+            subtitleScale: subtitleScale,
+            subtitleBgOpacity: subtitleBgOpacity
         )
     }
 
@@ -625,6 +870,9 @@ extension HybridPlayerCoordinator: RustSampleBufferEngineDelegate {
             guard self.diagnostics.activeEngine == .rustSampleBuffer else { return }
             self.diagnostics.videoCodec = videoCodec
             self.diagnostics.decodeBackendBadge = decodeBackendBadge
+            self.diagnostics.decoderName = usingMetalDeinterlacer
+                ? "VideoToolbox + Metal Deinterlace"
+                : (decodeBackendBadge.contains("SW") ? "VideoToolbox SW" : "VideoToolbox HW")
             self.diagnostics.width = width
             self.diagnostics.height = height
             self.diagnostics.bitDepth = bitDepth
@@ -636,12 +884,14 @@ extension HybridPlayerCoordinator: RustSampleBufferEngineDelegate {
                 self.availableAudioTracks = audioTracks
             }
             self.selectedAudioTrackIndex = selectedAudioTrackIndex
-            if self.availableSubtitleTracks != subtitleTracks {
-                self.availableSubtitleTracks = subtitleTracks
-            }
-            self.selectedSubtitleTrackIndex = selectedSubtitleTrackIndex
-            if self.activeSubtitleText != activeSubtitleText {
-                self.activeSubtitleText = activeSubtitleText
+            if self.externalCues.isEmpty {
+                if self.availableSubtitleTracks != subtitleTracks {
+                    self.availableSubtitleTracks = subtitleTracks
+                }
+                self.selectedSubtitleTrackIndex = selectedSubtitleTrackIndex
+                if self.activeSubtitleText != activeSubtitleText {
+                    self.activeSubtitleText = activeSubtitleText
+                }
             }
             self.diagnostics.playbackRate = rate
             self.diagnostics.bufferedMs = bufferedMs
@@ -694,6 +944,50 @@ extension HybridPlayerCoordinator: AVPlayerFallbackEngineDelegate {
         Task { @MainActor in
             guard self.diagnostics.activeEngine == .avPlayer else { return }
             self.diagnostics.bitrateMbps = mbps
+        }
+    }
+
+    nonisolated public func avPlayerDidUpdateTelemetry(_ snapshot: AVPlayerTelemetrySnapshot) {
+        Task { @MainActor in
+            guard self.diagnostics.activeEngine == .avPlayer else { return }
+            self.diagnostics.videoCodec = snapshot.videoCodec
+            self.diagnostics.decoderName = snapshot.decoderName
+            if snapshot.width > 0 { self.diagnostics.width = snapshot.width }
+            if snapshot.height > 0 { self.diagnostics.height = snapshot.height }
+            self.diagnostics.fps = snapshot.fps
+            self.diagnostics.bitDepth = snapshot.bitDepth
+            self.diagnostics.hdrBadge = snapshot.hdrBadge
+            self.diagnostics.audioCodec = snapshot.audioCodec
+            self.diagnostics.audioChannels = snapshot.audioChannels
+            self.diagnostics.audioSampleRateHz = snapshot.audioSampleRateHz
+            if !snapshot.audioCodec.isEmpty {
+                self.diagnostics.audioSummary = self.diagnostics.formattedAudioSpec
+            }
+            if snapshot.bitrateMbps > 0 {
+                self.diagnostics.bitrateMbps = snapshot.bitrateMbps
+            }
+            self.diagnostics.bufferedMs = snapshot.bufferedMs
+            self.diagnostics.droppedFrames = snapshot.droppedFrames
+            self.diagnostics.playbackRate = snapshot.playbackRate
+        }
+    }
+
+    nonisolated public func avPlayerDidDiscoverTracks(
+        audio: [AudioTrackItem],
+        selectedAudio: Int,
+        subtitles: [SubtitleTrackItem],
+        selectedSubtitle: Int
+    ) {
+        Task { @MainActor in
+            guard self.diagnostics.activeEngine == .avPlayer else { return }
+            if !audio.isEmpty {
+                self.availableAudioTracks = audio
+                self.selectedAudioTrackIndex = selectedAudio
+            }
+            if self.externalCues.isEmpty {
+                self.availableSubtitleTracks = subtitles
+                self.selectedSubtitleTrackIndex = selectedSubtitle
+            }
         }
     }
 

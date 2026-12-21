@@ -34,74 +34,80 @@ public struct MainWorkspaceView: View {
 
     public var body: some View {
         VStack(spacing: 0) {
-            if !isCompactPhoneLayout {
-                HStack(spacing: 6) {
-                    ForEach(WorkspaceTab.allCases) { tab in
-                        Button {
-                            viewModel.universal.activeTab = tab
-                        } label: {
-                            Label(tab.rawValue, systemImage: tab.systemImage)
-                                .font(.subheadline.weight(viewModel.universal.activeTab == tab ? .semibold : .regular))
-                                .padding(.horizontal, 12)
-                                .padding(.vertical, 6)
-                                .background(
-                                    viewModel.universal.activeTab == tab
-                                        ? viewModel.universal.accentPalette.color.opacity(0.22)
-                                        : Color.clear,
-                                    in: RoundedRectangle(cornerRadius: 8)
-                                )
-                        }
-                        .buttonStyle(.plain)
-                    }
-                    Spacer()
-                }
-                .padding(.horizontal, 12)
-                .padding(.vertical, 6)
-                .ferriteBarBackground()
-                Divider()
-            }
-
-            Group {
-                switch viewModel.universal.activeTab {
-                case .library:
-                    MediaLibraryView(viewModel: viewModel)
-                case .tvGuide:
-                    TVGuideGridView(viewModel: viewModel)
-                case .shares:
-                    FilesAndSharesView(viewModel: viewModel)
-                case .plugins:
-                    PluginsManagerView(viewModel: viewModel)
-                case .settings:
-                    SettingsTabView(viewModel: viewModel)
-                case .liveTV:
-                    if isCompactPhoneLayout {
-                        compactPhoneWorkspace
-                    } else {
-                        splitDesktopAndTabletWorkspace
-                    }
-                }
-            }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-
-            if isCompactPhoneLayout {
-                Divider()
-                HStack(spacing: 0) {
-                    ForEach(WorkspaceTab.allCases) { tab in
-                        Button {
-                            viewModel.universal.activeTab = tab
-                        } label: {
-                            VStack(spacing: 2) {
-                                Image(systemName: tab.systemImage).font(.callout)
-                                Text(tab.rawValue).font(.system(size: 9)).lineLimit(1)
+            if viewModel.isVideoFullscreen {
+                playerStageColumn
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .ignoresSafeArea()
+            } else {
+                if !isCompactPhoneLayout {
+                    HStack(spacing: 6) {
+                        ForEach(WorkspaceTab.allCases) { tab in
+                            Button {
+                                viewModel.universal.activeTab = tab
+                            } label: {
+                                Label(tab.rawValue, systemImage: tab.systemImage)
+                                    .font(.subheadline.weight(viewModel.universal.activeTab == tab ? .semibold : .regular))
+                                    .padding(.horizontal, 12)
+                                    .padding(.vertical, 6)
+                                    .background(
+                                        viewModel.universal.activeTab == tab
+                                            ? viewModel.universal.accentPalette.color.opacity(0.22)
+                                            : Color.clear,
+                                        in: RoundedRectangle(cornerRadius: 8)
+                                    )
                             }
-                            .frame(maxWidth: .infinity)
-                            .padding(.vertical, 6)
-                            .foregroundStyle(viewModel.universal.activeTab == tab ? viewModel.universal.accentPalette.color : .secondary)
+                            .buttonStyle(.plain)
                         }
-                        .buttonStyle(.plain)
+                        Spacer()
+                    }
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 6)
+                    .ferriteBarBackground()
+                    Divider()
+                }
+
+                Group {
+                    switch viewModel.universal.activeTab {
+                    case .library:
+                        MediaLibraryView(viewModel: viewModel)
+                    case .tvGuide:
+                        TVGuideGridView(viewModel: viewModel)
+                    case .shares:
+                        FilesAndSharesView(viewModel: viewModel)
+                    case .plugins:
+                        PluginsManagerView(viewModel: viewModel)
+                    case .settings:
+                        SettingsTabView(viewModel: viewModel)
+                    case .liveTV:
+                        if isCompactPhoneLayout {
+                            compactPhoneWorkspace
+                        } else {
+                            splitDesktopAndTabletWorkspace
+                        }
                     }
                 }
-                .ferriteBarBackground()
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+
+                if isCompactPhoneLayout {
+                    Divider()
+                    HStack(spacing: 0) {
+                        ForEach(WorkspaceTab.allCases) { tab in
+                            Button {
+                                viewModel.universal.activeTab = tab
+                            } label: {
+                                VStack(spacing: 2) {
+                                    Image(systemName: tab.systemImage).font(.callout)
+                                    Text(tab.rawValue).font(.system(size: 9)).lineLimit(1)
+                                }
+                                .frame(maxWidth: .infinity)
+                                .padding(.vertical, 6)
+                                .foregroundStyle(viewModel.universal.activeTab == tab ? viewModel.universal.accentPalette.color : .secondary)
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                    .ferriteBarBackground()
+                }
             }
         }
         .preferredColorScheme(viewModel.universal.themeMode.colorScheme)
@@ -187,13 +193,23 @@ public struct MainWorkspaceView: View {
 
                 if viewModel.player.subtitlesEnabled && !viewModel.player.activeSubtitleText.isEmpty && !viewModel.isMultiViewEnabled {
                     VStack {
-                        Spacer()
+                        if viewModel.player.subtitlePosition != "top" {
+                            Spacer()
+                        }
                         SubtitleOverlayView(
                             text: viewModel.player.activeSubtitleText,
                             scale: viewModel.player.subtitleScale * 0.85,
-                            bgOpacity: viewModel.player.subtitleBgOpacity
+                            bgOpacity: viewModel.player.subtitleBgOpacity,
+                            colorHex: viewModel.player.subtitleColor,
+                            style: viewModel.player.subtitleStyle,
+                            fontFamily: viewModel.player.subtitleFontFamily,
+                            bold: viewModel.player.subtitleBold
                         )
-                        .padding(.bottom, showMobileControlsOverlay ? 50 : 12)
+                        .padding(.top, viewModel.player.subtitlePosition == "top" ? 12 : 0)
+                        .padding(.bottom, viewModel.player.subtitlePosition == "bottom" ? (showMobileControlsOverlay ? 50 : 12) : 0)
+                        if viewModel.player.subtitlePosition != "bottom" {
+                            Spacer()
+                        }
                     }
                 }
 
@@ -315,6 +331,14 @@ public struct MainWorkspaceView: View {
                 viewModel.player.showDiagnosticsHUD.toggle()
             } label: {
                 Image(systemName: "waveform.path.ecg.rectangle")
+            }
+
+            Button {
+                viewModel.toggleVideoFullscreen()
+            } label: {
+                Image(systemName: viewModel.isVideoFullscreen
+                    ? "arrow.down.right.and.arrow.up.left"
+                    : "arrow.up.left.and.arrow.down.right")
             }
         }
         .foregroundStyle(.white)
@@ -623,13 +647,23 @@ public struct MainWorkspaceView: View {
 
             if viewModel.player.subtitlesEnabled && !viewModel.player.activeSubtitleText.isEmpty && !viewModel.isMultiViewEnabled {
                 VStack {
-                    Spacer()
+                    if viewModel.player.subtitlePosition != "top" {
+                        Spacer()
+                    }
                     SubtitleOverlayView(
                         text: viewModel.player.activeSubtitleText,
                         scale: viewModel.player.subtitleScale,
-                        bgOpacity: viewModel.player.subtitleBgOpacity
+                        bgOpacity: viewModel.player.subtitleBgOpacity,
+                        colorHex: viewModel.player.subtitleColor,
+                        style: viewModel.player.subtitleStyle,
+                        fontFamily: viewModel.player.subtitleFontFamily,
+                        bold: viewModel.player.subtitleBold
                     )
-                    .padding(.bottom, 76)
+                    .padding(.top, viewModel.player.subtitlePosition == "top" ? 28 : 0)
+                    .padding(.bottom, viewModel.player.subtitlePosition == "bottom" ? 76 : 0)
+                    if viewModel.player.subtitlePosition != "bottom" {
+                        Spacer()
+                    }
                 }
             }
 
@@ -665,8 +699,26 @@ public struct MainWorkspaceView: View {
                     controlBar(for: current)
                 }
                 .padding(16)
+            } else if viewModel.isVideoFullscreen {
+                VStack {
+                    HStack {
+                        Spacer()
+                        Button {
+                            viewModel.exitVideoFullscreen()
+                        } label: {
+                            Label("Exit Full Screen", systemImage: "arrow.down.right.and.arrow.up.left")
+                                .font(.callout.weight(.semibold))
+                                .padding(.horizontal, 12)
+                                .padding(.vertical, 6)
+                        }
+                        .buttonStyle(.borderedProminent)
+                    }
+                    Spacer()
+                }
+                .padding(18)
             }
         }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 
     @ViewBuilder
@@ -675,13 +727,16 @@ public struct MainWorkspaceView: View {
         case .rustSampleBuffer:
             if viewModel.primaryPlayer.diagnostics.usingMetalDeinterlacer {
                 MetalVideoLayerView(metalLayer: viewModel.primaryPlayer.rustEngine.metalDeinterlacer.metalLayer)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
                     .ignoresSafeArea()
             } else {
                 RustSampleBufferLayerView(displayLayer: viewModel.primaryPlayer.rustEngine.displayLayer)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
                     .ignoresSafeArea()
             }
         case .avPlayer:
             AVPlayerContainerView(player: viewModel.primaryPlayer.avEngine.player)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .ignoresSafeArea()
         case .idle:
             VStack(spacing: 12) {
@@ -697,6 +752,7 @@ public struct MainWorkspaceView: View {
                     .multilineTextAlignment(.center)
                     .padding(.horizontal, 16)
             }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
     }
 
@@ -710,6 +766,7 @@ public struct MainWorkspaceView: View {
                     .font(.title3)
             }
             .buttonStyle(.plain)
+            .help(viewModel.player.isPlaying ? "Pause" : "Play")
 
             Button {
                 viewModel.zapRelative(delta: -1)
@@ -831,7 +888,7 @@ public struct MainWorkspaceView: View {
                 .fixedSize()
             }
 
-            // Subtitles & Closed Captions Menu (Tracks, Delay, Font Scale)
+            // Subtitles & Closed Captions Menu (Tracks, Delay, Quick Style & Preferences)
             Menu {
                 Button {
                     viewModel.player.selectSubtitleTrack(-1, persistIn: viewModel.catalog)
@@ -881,74 +938,38 @@ public struct MainWorkspaceView: View {
                     viewModel.player.adjustSubtitleDelay(deltaMs: 0, reset: true, persistIn: viewModel.catalog)
                 }
                 Divider()
-                Button("Font Size: Small (0.85×)") {
-                    viewModel.player.setSubtitleScale(0.85, persistIn: viewModel.catalog)
+                Menu("Color") {
+                    ForEach(SubtitleColorPreset.allCases) { preset in
+                        Button {
+                            viewModel.player.setSubtitleColor(preset.rawValue, persistIn: viewModel.catalog)
+                        } label: {
+                            Text(viewModel.player.subtitleColor == preset.rawValue ? "✓ \(preset.displayName)" : preset.displayName)
+                        }
+                    }
                 }
-                Button("Font Size: Standard (1.0×)") {
-                    viewModel.player.setSubtitleScale(1.0, persistIn: viewModel.catalog)
+                Menu("Style") {
+                    ForEach(SubtitleStylePreset.allCases) { style in
+                        Button {
+                            viewModel.player.setSubtitleStyle(style.rawValue, persistIn: viewModel.catalog)
+                        } label: {
+                            Text(viewModel.player.subtitleStyle == style.rawValue ? "✓ \(style.displayName)" : style.displayName)
+                        }
+                    }
                 }
-                Button("Font Size: Large (1.3×)") {
-                    viewModel.player.setSubtitleScale(1.3, persistIn: viewModel.catalog)
+                Menu("Font Size") {
+                    Button("Small (0.85×)") { viewModel.player.setSubtitleScale(0.85, persistIn: viewModel.catalog) }
+                    Button("Standard (1.0×)") { viewModel.player.setSubtitleScale(1.0, persistIn: viewModel.catalog) }
+                    Button("Large (1.3×)") { viewModel.player.setSubtitleScale(1.3, persistIn: viewModel.catalog) }
+                    Button("Extra Large (1.6×)") { viewModel.player.setSubtitleScale(1.6, persistIn: viewModel.catalog) }
+                }
+                Divider()
+                Button("Customize Subtitles in Preferences…") {
+                    viewModel.exitVideoFullscreen()
+                    viewModel.universal.activeTab = .settings
                 }
             } label: {
                 Label("CC", systemImage: viewModel.player.subtitlesEnabled ? "captions.bubble.fill" : "captions.bubble")
                     .font(.caption)
-            }
-            .ferriteCompactMenu()
-            .fixedSize()
-
-            // Hardware / Software Decode Mode & HDR Menu
-            Menu {
-                Section("Video Decoder") {
-                    ForEach(DecodeModePreference.allCases) { dec in
-                        Button {
-                            viewModel.player.setDecodePreference(dec, persistIn: viewModel.catalog)
-                        } label: {
-                            HStack {
-                                Text(dec.rawValue)
-                                if dec == viewModel.player.decodePreference {
-                                    Image(systemName: "checkmark")
-                                }
-                            }
-                        }
-                    }
-                }
-                Section("HDR & Dynamic Range") {
-                    ForEach(HdrModePreference.allCases) { hdrPref in
-                        Button {
-                            viewModel.player.setHdrPreference(hdrPref, persistIn: viewModel.catalog)
-                        } label: {
-                            HStack {
-                                Text(hdrPref.rawValue)
-                                if hdrPref == viewModel.player.hdrPreference {
-                                    Image(systemName: "checkmark")
-                                }
-                            }
-                        }
-                    }
-                }
-                Section("Pipeline Engine") {
-                    ForEach(EnginePreference.allCases) { pref in
-                        Button {
-                            viewModel.player.setEnginePreference(pref)
-                        } label: {
-                            HStack {
-                                Text(pref.rawValue)
-                                if pref == viewModel.player.enginePreference {
-                                    Image(systemName: "checkmark")
-                                }
-                            }
-                        }
-                    }
-                }
-            } label: {
-                Label(
-                    !viewModel.player.diagnostics.hdrBadge.isEmpty
-                        ? "\(viewModel.player.decodePreference.shortBadge) · \(viewModel.player.diagnostics.hdrBadge)"
-                        : viewModel.player.decodePreference.shortBadge,
-                    systemImage: "cpu"
-                )
-                .font(.caption)
             }
             .ferriteCompactMenu()
             .fixedSize()
@@ -976,15 +997,6 @@ public struct MainWorkspaceView: View {
             }
             .buttonStyle(.plain)
             .help("Cast via DLNA / AirPlay / Google Cast")
-
-            Button {
-                viewModel.isShowingNetworkSheet = true
-            } label: {
-                Image(systemName: "network")
-                    .foregroundStyle(viewModel.proxyMode != .off ? Color.accentColor : .primary)
-            }
-            .buttonStyle(.plain)
-            .help("IPv4/IPv6 Stack, Smart Routing & Proxy")
 
             Button {
                 viewModel.toggleMultiView()
@@ -1025,6 +1037,17 @@ public struct MainWorkspaceView: View {
             }
             .buttonStyle(.plain)
             .help("Toggle Diagnostics HUD")
+
+            Button {
+                viewModel.toggleVideoFullscreen()
+            } label: {
+                Image(systemName: viewModel.isVideoFullscreen
+                    ? "arrow.down.right.and.arrow.up.left"
+                    : "arrow.up.left.and.arrow.down.right")
+                    .foregroundStyle(viewModel.isVideoFullscreen ? Color.accentColor : .primary)
+            }
+            .buttonStyle(.plain)
+            .help(viewModel.isVideoFullscreen ? "Exit Full Screen (Esc)" : "Enter Full Screen (⌃⌘F)")
         }
         .padding(.horizontal, 16)
         .padding(.vertical, 10)

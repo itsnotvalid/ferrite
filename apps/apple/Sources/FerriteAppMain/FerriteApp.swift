@@ -95,6 +95,18 @@ struct FerriteApp: App {
                 }
                 .keyboardShortcut("i", modifiers: [.command])
 
+                Button(viewModel.isVideoFullscreen ? "Exit Full Screen" : "Enter Full Screen") {
+                    viewModel.toggleVideoFullscreen()
+                }
+                .keyboardShortcut("f", modifiers: [.command, .control])
+
+                if viewModel.isVideoFullscreen {
+                    Button("Leave Full Screen") {
+                        viewModel.exitVideoFullscreen()
+                    }
+                    .keyboardShortcut(.escape, modifiers: [])
+                }
+
                 Divider()
 
                 Menu("Subtitles & Captions") {

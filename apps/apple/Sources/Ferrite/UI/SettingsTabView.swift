@@ -147,6 +147,125 @@ public struct SettingsTabView: View {
                     }
                 }
 
+                // 3b. Customizable Subtitles & Captions
+                Section("Subtitles & Captions") {
+                    Toggle("Enable Subtitles / Closed Captions", isOn: Binding(
+                        get: { viewModel.player.subtitlesEnabled },
+                        set: { viewModel.player.setSubtitlesEnabled($0, persistIn: viewModel.catalog) }
+                    ))
+
+                    Picker("Text Color", selection: Binding(
+                        get: { SubtitleColorPreset(rawValue: viewModel.player.subtitleColor) ?? .white },
+                        set: { viewModel.player.setSubtitleColor($0.rawValue, persistIn: viewModel.catalog) }
+                    )) {
+                        ForEach(SubtitleColorPreset.allCases) { preset in
+                            Text(preset.displayName).tag(preset)
+                        }
+                    }
+
+                    Picker("Style", selection: Binding(
+                        get: { SubtitleStylePreset(rawValue: viewModel.player.subtitleStyle) ?? .boxed },
+                        set: { viewModel.player.setSubtitleStyle($0.rawValue, persistIn: viewModel.catalog) }
+                    )) {
+                        ForEach(SubtitleStylePreset.allCases) { style in
+                            Text(style.displayName).tag(style)
+                        }
+                    }
+
+                    Picker("Font Family", selection: Binding(
+                        get: { SubtitleFontFamilyOption(rawValue: viewModel.player.subtitleFontFamily) ?? .system },
+                        set: { viewModel.player.setSubtitleFontFamily($0.rawValue, persistIn: viewModel.catalog) }
+                    )) {
+                        ForEach(SubtitleFontFamilyOption.allCases) { family in
+                            Text(family.displayName).tag(family)
+                        }
+                    }
+
+                    Toggle("Bold Text", isOn: Binding(
+                        get: { viewModel.player.subtitleBold },
+                        set: { viewModel.player.setSubtitleBold($0, persistIn: viewModel.catalog) }
+                    ))
+
+                    Picker("Position", selection: Binding(
+                        get: { SubtitlePositionOption(rawValue: viewModel.player.subtitlePosition) ?? .bottom },
+                        set: { viewModel.player.setSubtitlePosition($0.rawValue, persistIn: viewModel.catalog) }
+                    )) {
+                        ForEach(SubtitlePositionOption.allCases) { pos in
+                            Text(pos.displayName).tag(pos)
+                        }
+                    }
+
+                    HStack {
+                        Text("Font Size")
+                        #if !os(tvOS)
+                        Slider(value: Binding(
+                            get: { Double(viewModel.player.subtitleScale) },
+                            set: { viewModel.player.setSubtitleScale(Float($0), persistIn: viewModel.catalog) }
+                        ), in: 0.6...2.2, step: 0.05)
+                        #else
+                        Button("-") {
+                            viewModel.player.setSubtitleScale(viewModel.player.subtitleScale - 0.1, persistIn: viewModel.catalog)
+                        }
+                        Button("+") {
+                            viewModel.player.setSubtitleScale(viewModel.player.subtitleScale + 0.1, persistIn: viewModel.catalog)
+                        }
+                        #endif
+                        Text(String(format: "%.0f%%", viewModel.player.subtitleScale * 100))
+                            .font(.caption.monospacedDigit())
+                    }
+
+                    HStack {
+                        Text("Background Opacity")
+                        #if !os(tvOS)
+                        Slider(value: Binding(
+                            get: { Double(viewModel.player.subtitleBgOpacity) },
+                            set: { viewModel.player.setSubtitleBgOpacity(Float($0), persistIn: viewModel.catalog) }
+                        ), in: 0.0...1.0, step: 0.05)
+                        #else
+                        Button("-") {
+                            viewModel.player.setSubtitleBgOpacity(viewModel.player.subtitleBgOpacity - 0.1, persistIn: viewModel.catalog)
+                        }
+                        Button("+") {
+                            viewModel.player.setSubtitleBgOpacity(viewModel.player.subtitleBgOpacity + 0.1, persistIn: viewModel.catalog)
+                        }
+                        #endif
+                        Text(String(format: "%.0f%%", viewModel.player.subtitleBgOpacity * 100))
+                            .font(.caption.monospacedDigit())
+                    }
+
+                    HStack {
+                        Text("Timing Delay: \(viewModel.player.subtitleDelayMs) ms")
+                        Spacer()
+                        Button("-250 ms") {
+                            viewModel.player.adjustSubtitleDelay(deltaMs: -250, persistIn: viewModel.catalog)
+                        }
+                        .ferriteSmallControl()
+                        Button("Reset") {
+                            viewModel.player.adjustSubtitleDelay(deltaMs: 0, reset: true, persistIn: viewModel.catalog)
+                        }
+                        .ferriteSmallControl()
+                        Button("+250 ms") {
+                            viewModel.player.adjustSubtitleDelay(deltaMs: 250, persistIn: viewModel.catalog)
+                        }
+                        .ferriteSmallControl()
+                    }
+
+                    ZStack {
+                        RoundedRectangle(cornerRadius: 8)
+                            .fill(Color.black.opacity(0.85))
+                            .frame(height: 64)
+                        SubtitleOverlayView(
+                            text: "Ferrite Subtitle Preview — 4K HDR",
+                            scale: min(1.3, viewModel.player.subtitleScale),
+                            bgOpacity: viewModel.player.subtitleBgOpacity,
+                            colorHex: viewModel.player.subtitleColor,
+                            style: viewModel.player.subtitleStyle,
+                            fontFamily: viewModel.player.subtitleFontFamily,
+                            bold: viewModel.player.subtitleBold
+                        )
+                    }
+                }
+
                 // 4. Playback, Background Play, Picture-in-Picture & Skip Intros
                 Section("Playback, Background & Picture-in-Picture") {
                     Toggle("Background Playback (Off-Screen Audio)", isOn: Binding(

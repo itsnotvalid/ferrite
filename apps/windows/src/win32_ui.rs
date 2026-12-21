@@ -16,13 +16,14 @@ use std::sync::{Arc, Mutex};
 
 use ferrite_core::{
     build_xtream_api_urls, scan_local_directory, scan_share_into_store, CastProtocol, IpStackMode,
+    SystemMetricsSampler,
 };
 
 use crate::state::{
     compute_workspace_layout, theme_palette, RectI32, SidebarFilter, WinAppState, WinMcpEffect,
     WinPlaybackHud, WorkspaceMode,
 };
-use crate::win32_media::WinHybridMediaController;
+use crate::win32_media::{WinHybridMediaController, WinSubtitleAppearance};
 use crate::win32_net::http_get_bytes_with_policy;
 
 type HWND = *mut c_void;
@@ -35,6 +36,7 @@ type HINSTANCE = *mut c_void;
 type HICON = *mut c_void;
 type HCURSOR = *mut c_void;
 type HMENU = *mut c_void;
+type HMONITOR = *mut c_void;
 type WPARAM = usize;
 type LPARAM = isize;
 type LRESULT = isize;
@@ -43,15 +45,21 @@ type DWORD = u32;
 type BOOL = i32;
 
 const WS_OVERLAPPEDWINDOW: DWORD = 0x00CF_0000;
+const WS_POPUP: DWORD = 0x8000_0000;
 const WS_CLIPCHILDREN: DWORD = 0x0200_0000;
 const WS_CHILD: DWORD = 0x4000_0000;
 const WS_DISABLED: DWORD = 0x0800_0000;
 const WS_VISIBLE: DWORD = 0x1000_0000;
 const CW_USEDEFAULT: i32 = -2147483648i32;
+const GWL_STYLE: i32 = -16;
+const MONITOR_DEFAULTTONEAREST: DWORD = 2;
 
+const HWND_TOP: HWND = 0 as HWND;
 const HWND_TOPMOST: HWND = -1isize as HWND;
 const HWND_NOTOPMOST: HWND = -2isize as HWND;
+const SWP_FRAMECHANGED: UINT = 0x0020;
 const SWP_SHOWWINDOW: UINT = 0x0040;
+const SWP_NOOWNERZORDER: UINT = 0x0200;
 
 const WM_CREATE: UINT = 0x0001;
 const WM_DESTROY: UINT = 0x0002;
@@ -205,6 +213,15 @@ extern "system" {
     ) -> i32;
 }
 
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct MONITORINFO {
+    cb_size: DWORD,
+    rc_monitor: RECT,
+    rc_work: RECT,
+    dw_flags: DWORD,
+}
+
 #[link(name = "user32")]
 extern "system" {
     fn RegisterClassExW(lpwcx: *const WNDCLASSEXW) -> u16;
@@ -232,6 +249,11 @@ extern "system" {
     fn BeginPaint(h_wnd: HWND, lp_paint: *mut PAINTSTRUCT) -> HDC;
     fn EndPaint(h_wnd: HWND, lp_paint: *const PAINTSTRUCT) -> BOOL;
     fn GetClientRect(h_wnd: HWND, lp_rect: *mut RECT) -> BOOL;
+    fn GetWindowRect(h_wnd: HWND, lp_rect: *mut RECT) -> BOOL;
+    fn GetWindowLongW(h_wnd: HWND, n_index: i32) -> i32;
+    fn SetWindowLongW(h_wnd: HWND, n_index: i32, dw_new_long: i32) -> i32;
+    fn MonitorFromWindow(h_wnd: HWND, dw_flags: DWORD) -> HMONITOR;
+    fn GetMonitorInfoW(h_monitor: HMONITOR, lpmi: *mut MONITORINFO) -> BOOL;
     fn InvalidateRect(h_wnd: HWND, lp_rect: *const RECT, b_erase: BOOL) -> BOOL;
     fn FillRect(h_dc: HDC, lprc: *const RECT, hbr: HBRUSH) -> i32;
     fn DrawTextW(h_dc: HDC, lpch_text: *const u16, cch_text: i32, lprc: *mut RECT, format: UINT) -> i32;
@@ -305,6 +327,20 @@ const fn rgb(r: u8, g: u8, b: u8) -> DWORD {
     (r as DWORD) | ((g as DWORD) << 8) | ((b as DWORD) << 16)
 }
 
+fn parse_hex_colorref(raw: &str) -> DWORD {
+    let hex = raw.trim().strip_prefix('#').unwrap_or(raw.trim());
+    if hex.len() == 6 {
+        if let (Ok(r), Ok(g), Ok(b)) = (
+            u8::from_str_radix(&hex[0..2], 16),
+            u8::from_str_radix(&hex[2..4], 16),
+            u8::from_str_radix(&hex[4..6], 16),
+        ) {
+            return rgb(r, g, b);
+        }
+    }
+    rgb(255, 255, 255)
+}
+
 fn wide_nul(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
 }
@@ -358,9 +394,51 @@ unsafe fn draw_text_aligned(
     SelectObject(hdc, old_font);
 }
 
+#[derive(Clone, Copy, Default)]
+struct ControlBarButtons {
+    play: RectI32,
+    prev: RectI32,
+    next: RectI32,
+    cc: RectI32,
+    hud: RectI32,
+    pip: RectI32,
+    fullscreen: RectI32,
+}
+
+fn compute_control_bar_buttons(bar: RectI32) -> ControlBarButtons {
+    let by = bar.y + (bar.h - 30) / 2;
+    let bh = 30;
+    let play = RectI32 { x: bar.x + 12, y: by, w: 40, h: bh };
+    let prev = RectI32 { x: play.x + play.w + 6, y: by, w: 34, h: bh };
+    let next = RectI32 { x: prev.x + prev.w + 6, y: by, w: 34, h: bh };
+
+    let fs_w = 88;
+    let pip_w = 46;
+    let hud_w = 50;
+    let cc_w = 46;
+    let right = bar.x + bar.w - 12;
+    let fullscreen = RectI32 { x: right - fs_w, y: by, w: fs_w, h: bh };
+    let pip = RectI32 { x: fullscreen.x - 6 - pip_w, y: by, w: pip_w, h: bh };
+    let hud = RectI32 { x: pip.x - 6 - hud_w, y: by, w: hud_w, h: bh };
+    let cc = RectI32 { x: hud.x - 6 - cc_w, y: by, w: cc_w, h: bh };
+
+    ControlBarButtons {
+        play,
+        prev,
+        next,
+        cc,
+        hud,
+        pip,
+        fullscreen,
+    }
+}
+
 struct WinRuntime {
     video_window: HWND,
     video_rect: Option<RectI32>,
+    saved_window_rect: Option<RECT>,
+    saved_window_style: DWORD,
+    sys_sampler: SystemMetricsSampler,
     app: WinAppState,
     shared_hud: Arc<Mutex<WinPlaybackHud>>,
     media: WinHybridMediaController,
@@ -384,14 +462,21 @@ impl WinRuntime {
         if !self.font_subtitle.is_null() {
             DeleteObject(self.font_subtitle);
         }
-        let segoe = wide_nul("Segoe UI");
+        let face = match self.app.subtitle_font_family.as_str() {
+            "sans" => "Arial",
+            "serif" => "Georgia",
+            "mono" => "Consolas",
+            _ => "Segoe UI",
+        };
+        let face_w = wide_nul(face);
         let px = (-18.0 * self.app.subtitle_scale.clamp(0.6, 2.2)).round() as i32;
+        let weight = if self.app.subtitle_bold { FW_BOLD } else { FW_REGULAR };
         self.font_subtitle = CreateFontW(
             px,
             0,
             0,
             0,
-            FW_BOLD,
+            weight,
             0,
             0,
             0,
@@ -400,7 +485,7 @@ impl WinRuntime {
             0,
             CLEARTYPE_QUALITY,
             0,
-            segoe.as_ptr(),
+            face_w.as_ptr(),
         );
     }
 
@@ -455,9 +540,133 @@ fn sync_media_preferences(rt: &WinRuntime) {
     rt.media.set_audio_output_mode(&rt.app.audio_output_mode);
     rt.media.set_upscaling_mode(&rt.app.upscaling_mode);
     rt.media.set_subtitle_delay_ms(rt.app.subtitle_delay_ms);
+    rt.media.set_subtitle_appearance(WinSubtitleAppearance {
+        color: rt.app.subtitle_color.clone(),
+        style: rt.app.subtitle_style.clone(),
+        font_family: rt.app.subtitle_font_family.clone(),
+        bold: rt.app.subtitle_bold,
+        scale: rt.app.subtitle_scale,
+        bg_opacity: rt.app.subtitle_bg_opacity,
+        position: rt.app.subtitle_position.clone(),
+    });
     rt.media
         .select_subtitle_track(if rt.app.subtitles_enabled { Some(0) } else { None });
     rt.media.set_network_policy(rt.app.network_policy());
+}
+
+unsafe fn sync_video_window_rect(hwnd: HWND, rt: &mut WinRuntime) {
+    if rt.video_window.is_null() {
+        return;
+    }
+    let mut rc = RECT::default();
+    GetClientRect(hwnd, &mut rc);
+    let w = (rc.right - rc.left).max(1);
+    let h = (rc.bottom - rc.top).max(1);
+    let layout = compute_workspace_layout(w, h, rt.app.is_fullscreen, rt.app.show_epg);
+
+    if rt.app.hud.has_video_output() {
+        let mut stage = layout.video_stage;
+        let mut bottom = layout.control_bar.y.min(h);
+        if rt.app.show_hud {
+            stage.y = (layout.hud_box.y + layout.hud_box.h + 4).min(bottom.saturating_sub(20));
+        } else if rt.ui_toast.is_some() {
+            stage.y = (stage.y + 48).min(bottom.saturating_sub(20));
+        }
+        // When showing GDI subtitles (non-libmpv), keep a clean caption strip unoccluded by the child video HWND.
+        let gdi_sub_active = rt.app.subtitles_enabled
+            && !rt.app.hud.active_subtitle.is_empty()
+            && !rt.app.hud.engine_label.starts_with("LIBMPV");
+        if gdi_sub_active {
+            let sub_reserve = (48.0 * rt.app.subtitle_scale.clamp(0.6, 2.2)).round() as i32;
+            if rt.app.subtitle_position == "top" {
+                stage.y = (stage.y + sub_reserve).min(bottom.saturating_sub(20));
+            } else {
+                bottom = (bottom - sub_reserve).max(stage.y + 20);
+            }
+        }
+        stage.h = (bottom - stage.y).max(1);
+        stage.w = stage.w.min(w - stage.x).max(1);
+        if rt.video_rect != Some(stage) {
+            rt.video_rect = Some(stage);
+            SetWindowPos(
+                rt.video_window,
+                ptr::null_mut(),
+                stage.x,
+                stage.y,
+                stage.w,
+                stage.h,
+                SWP_SHOWWINDOW,
+            );
+        }
+    } else if rt.video_rect.take().is_some() {
+        ShowWindow(rt.video_window, 0);
+    }
+}
+
+unsafe fn set_fullscreen_mode(hwnd: HWND, rt: &mut WinRuntime, enable: bool) {
+    if rt.app.is_fullscreen == enable {
+        return;
+    }
+    rt.app.is_fullscreen = enable;
+    if enable {
+        rt.app.is_pip_mini = false;
+        let mut rc = RECT::default();
+        if GetWindowRect(hwnd, &mut rc) != 0 {
+            rt.saved_window_rect = Some(rc);
+        }
+        rt.saved_window_style = GetWindowLongW(hwnd, GWL_STYLE) as DWORD;
+        SetMenu(hwnd, ptr::null_mut());
+        let new_style = (rt.saved_window_style & !WS_OVERLAPPEDWINDOW) | WS_POPUP;
+        SetWindowLongW(hwnd, GWL_STYLE, new_style as i32);
+        let mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+        let mut mi = MONITORINFO {
+            cb_size: std::mem::size_of::<MONITORINFO>() as DWORD,
+            ..Default::default()
+        };
+        if GetMonitorInfoW(mon, &mut mi) != 0 {
+            SetWindowPos(
+                hwnd,
+                HWND_TOP,
+                mi.rc_monitor.left,
+                mi.rc_monitor.top,
+                mi.rc_monitor.right - mi.rc_monitor.left,
+                mi.rc_monitor.bottom - mi.rc_monitor.top,
+                SWP_NOOWNERZORDER | SWP_FRAMECHANGED | SWP_SHOWWINDOW,
+            );
+        }
+        rt.show_toast("Full Screen ON (Esc or F11 to exit)".to_string());
+    } else {
+        let restore_style = if rt.saved_window_style != 0 {
+            rt.saved_window_style
+        } else {
+            WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN | WS_VISIBLE
+        };
+        SetWindowLongW(hwnd, GWL_STYLE, restore_style as i32);
+        SetMenu(hwnd, rt.menu_bar);
+        let rc = rt.saved_window_rect.unwrap_or(RECT {
+            left: 80,
+            top: 60,
+            right: 1460,
+            bottom: 900,
+        });
+        SetWindowPos(
+            hwnd,
+            HWND_NOTOPMOST,
+            rc.left,
+            rc.top,
+            (rc.right - rc.left).max(900),
+            (rc.bottom - rc.top).max(580),
+            SWP_NOOWNERZORDER | SWP_FRAMECHANGED | SWP_SHOWWINDOW,
+        );
+        DrawMenuBar(hwnd);
+        rt.show_toast("Exited Full Screen".to_string());
+    }
+    sync_video_window_rect(hwnd, rt);
+}
+
+unsafe fn toggle_fullscreen_mode(hwnd: HWND, rt: &mut WinRuntime) {
+    let target = !rt.app.is_fullscreen;
+    set_fullscreen_mode(hwnd, rt, target);
 }
 
 unsafe fn sync_dwm_theme(hwnd: HWND, theme_mode: &str) {
@@ -475,6 +684,9 @@ unsafe fn toggle_pip_mini(hwnd: HWND, rt: &mut WinRuntime) {
         rt.show_toast("PiP is disabled in Settings".to_string());
         return;
     }
+    if rt.app.is_fullscreen && !rt.app.is_pip_mini {
+        set_fullscreen_mode(hwnd, rt, false);
+    }
     rt.app.is_pip_mini = !rt.app.is_pip_mini;
     rt.app.is_fullscreen = rt.app.is_pip_mini;
     if rt.app.is_pip_mini {
@@ -484,6 +696,7 @@ unsafe fn toggle_pip_mini(hwnd: HWND, rt: &mut WinRuntime) {
         SetWindowPos(hwnd, HWND_NOTOPMOST, 60, 60, 1380, 840, SWP_SHOWWINDOW);
         rt.show_toast("PiP Mini-Window OFF".to_string());
     }
+    sync_video_window_rect(hwnd, rt);
 }
 
 fn format_hhmm(ts: i64) -> String {
@@ -783,6 +996,15 @@ pub fn run_windows_app() -> Result<(), String> {
     media.set_upscaling_mode(&app.upscaling_mode);
     media.select_subtitle_track(if app.subtitles_enabled { Some(0) } else { None });
     media.set_subtitle_delay_ms(app.subtitle_delay_ms);
+    media.set_subtitle_appearance(WinSubtitleAppearance {
+        color: app.subtitle_color.clone(),
+        style: app.subtitle_style.clone(),
+        font_family: app.subtitle_font_family.clone(),
+        bold: app.subtitle_bold,
+        scale: app.subtitle_scale,
+        bg_opacity: app.subtitle_bg_opacity,
+        position: app.subtitle_position.clone(),
+    });
     media.set_network_policy(app.network_policy());
 
     unsafe {
@@ -804,13 +1026,20 @@ pub fn run_windows_app() -> Result<(), String> {
             0,
             segoe.as_ptr(),
         );
+        let sub_face = wide_nul(match app.subtitle_font_family.as_str() {
+            "sans" => "Arial",
+            "serif" => "Georgia",
+            "mono" => "Consolas",
+            _ => "Segoe UI",
+        });
         let sub_px = (-18.0 * app.subtitle_scale.clamp(0.6, 2.2)).round() as i32;
+        let sub_weight = if app.subtitle_bold { FW_BOLD } else { FW_REGULAR };
         let font_subtitle = CreateFontW(
             sub_px,
             0,
             0,
             0,
-            FW_BOLD,
+            sub_weight,
             0,
             0,
             0,
@@ -819,7 +1048,7 @@ pub fn run_windows_app() -> Result<(), String> {
             0,
             CLEARTYPE_QUALITY,
             0,
-            segoe.as_ptr(),
+            sub_face.as_ptr(),
         );
         let font_bold = CreateFontW(
             -14,
@@ -874,6 +1103,9 @@ pub fn run_windows_app() -> Result<(), String> {
         let boxed = Box::new(WinRuntime {
             video_window: ptr::null_mut(),
             video_rect: None,
+            saved_window_rect: None,
+            saved_window_style: WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN | WS_VISIBLE,
+            sys_sampler: SystemMetricsSampler::new(),
             app,
             shared_hud,
             media,
@@ -1305,6 +1537,7 @@ unsafe extern "system" fn wnd_proc(
                     rt.app.paused_for_offscreen = false;
                     rt.media.set_paused(false);
                 }
+                sync_video_window_rect(hwnd, rt);
             }
             InvalidateRect(hwnd, ptr::null(), 0);
             0
@@ -1382,7 +1615,7 @@ unsafe extern "system" fn wnd_proc(
                 IDM_TOGGLE_EPG => rt.app.show_epg = !rt.app.show_epg,
                 IDM_TOGGLE_HUD => rt.app.show_hud = !rt.app.show_hud,
                 IDM_TOGGLE_MULTIVIEW => rt.app.is_multiview = !rt.app.is_multiview,
-                IDM_TOGGLE_FULLSCREEN => rt.app.is_fullscreen = !rt.app.is_fullscreen,
+                IDM_TOGGLE_FULLSCREEN => toggle_fullscreen_mode(hwnd, rt),
                 IDM_CYCLE_DECODE => {
                     let modes = ["auto", "hardware", "software"];
                     let cur = modes
@@ -1665,6 +1898,10 @@ unsafe extern "system" fn wnd_proc(
                 rt.app.active_route_idx = h.active_route_index;
                 rt.app.is_playing = rt.media.play_requested() && h.startup_ms.is_some();
             }
+            let sys = rt.sys_sampler.sample();
+            rt.app.hud.cpu_percent = sys.cpu_percent;
+            rt.app.hud.memory_mb = sys.memory_mb;
+            rt.app.hud.vram_mb = sys.vram_mb;
             for eff in rt.app.poll_mcp_effects() {
                 match eff {
                     WinMcpEffect::StartRoutes {
@@ -1734,7 +1971,7 @@ unsafe extern "system" fn wnd_proc(
                 WorkspaceMode::TvGuide => rt.app.tv_guide_rows.len(),
                 WorkspaceMode::Shares => rt.app.shares.len(),
                 WorkspaceMode::Plugins => rt.app.plugins.len(),
-                WorkspaceMode::Settings => 26,
+                WorkspaceMode::Settings => 32,
             };
             if delta < 0 && rt.app.channel_scroll + 1 < count {
                 rt.app.channel_scroll =
@@ -1891,12 +2128,46 @@ unsafe extern "system" fn wnd_proc(
                             if let Some(msg) = rt.app.activate_settings_row(idx, &bp, &inbox) {
                                 rt.show_toast(msg);
                             }
+                            rt.rebuild_subtitle_font();
                             sync_media_preferences(rt);
                             sync_dwm_theme(hwnd, &rt.app.theme_mode);
                             sync_menu_checks(hwnd, rt);
                         }
                     }
                 }
+            } else if layout.control_bar.contains(mx, my) {
+                let btns = compute_control_bar_buttons(layout.control_bar);
+                if btns.play.contains(mx, my) {
+                    rt.media.set_paused(rt.media.play_requested());
+                } else if btns.prev.contains(mx, my) {
+                    if rt.app.zap_relative(-1).is_some() {
+                        rt.media.set_network_policy(rt.app.network_policy());
+                        rt.media.start_routes(
+                            rt.app.active_routes.clone(),
+                            rt.app.active_route_idx,
+                            true,
+                        );
+                    }
+                } else if btns.next.contains(mx, my) {
+                    if rt.app.zap_relative(1).is_some() {
+                        rt.media.set_network_policy(rt.app.network_policy());
+                        rt.media.start_routes(
+                            rt.app.active_routes.clone(),
+                            rt.app.active_route_idx,
+                            true,
+                        );
+                    }
+                } else if btns.cc.contains(mx, my) {
+                    cycle_subtitles(rt);
+                } else if btns.hud.contains(mx, my) {
+                    rt.app.show_hud = !rt.app.show_hud;
+                    sync_video_window_rect(hwnd, rt);
+                } else if btns.pip.contains(mx, my) {
+                    toggle_pip_mini(hwnd, rt);
+                } else if btns.fullscreen.contains(mx, my) {
+                    toggle_fullscreen_mode(hwnd, rt);
+                }
+                rt.app.is_searching = false;
             } else if !rt.app.is_fullscreen {
                 if let Some(epg_r) = layout.epg_panel {
                     if epg_r.contains(mx, my) {
@@ -1957,6 +2228,11 @@ unsafe extern "system" fn wnd_proc(
                 InvalidateRect(hwnd, ptr::null(), 0);
                 return 0;
             }
+            if !rt.app.is_searching && w_param == VK_ESCAPE && rt.app.is_fullscreen {
+                set_fullscreen_mode(hwnd, rt, false);
+                InvalidateRect(hwnd, ptr::null(), 0);
+                return 0;
+            }
             if ctrl {
                 match w_param as u8 as char {
                     'O' | 'V' => import_from_clipboard(hwnd, rt),
@@ -1997,7 +2273,7 @@ unsafe extern "system" fn wnd_proc(
                         rt.media.set_paused(rt.media.play_requested());
                     }
                     VK_F11 | VK_RETURN if w_param == VK_F11 => {
-                        rt.app.is_fullscreen = !rt.app.is_fullscreen;
+                        toggle_fullscreen_mode(hwnd, rt);
                     }
                     _ if (w_param as u8 as char) == 'F' && !rt.app.is_searching => {
                         rt.app.toggle_selected_favorite();
@@ -2012,6 +2288,7 @@ unsafe extern "system" fn wnd_proc(
             0
         }
         WM_PAINT => {
+            sync_video_window_rect(hwnd, rt);
             let mut ps: PAINTSTRUCT = std::mem::zeroed();
             let hdc = BeginPaint(hwnd, &mut ps);
             let mut rc = RECT::default();
@@ -2047,23 +2324,6 @@ unsafe extern "system" fn wnd_proc(
 unsafe fn paint_workspace(hdc: HDC, rt: &mut WinRuntime, w: i32, h: i32) {
     let layout = compute_workspace_layout(w, h, rt.app.is_fullscreen, rt.app.show_epg);
     let pal = theme_palette(&rt.app.theme_mode);
-    if rt.app.hud.has_video_output() && !rt.video_window.is_null() {
-        let mut stage = layout.video_stage;
-        let bottom = layout.control_bar.y.min(h);
-        if rt.app.show_hud {
-            stage.y = layout.hud_box.y + layout.hud_box.h + 4;
-        } else if rt.ui_toast.is_some() {
-            stage.y += 48;
-        }
-        stage.h = (bottom - stage.y).max(1);
-        stage.w = stage.w.min(w - stage.x).max(1);
-        if rt.video_rect != Some(stage) {
-            rt.video_rect = Some(stage);
-            SetWindowPos(rt.video_window, ptr::null_mut(), stage.x, stage.y, stage.w, stage.h, SWP_SHOWWINDOW);
-        }
-    } else if rt.video_rect.take().is_some() {
-        ShowWindow(rt.video_window, 0);
-    }
 
     fill_solid(hdc, RectI32 { x: 0, y: 0, w, h }, pal.window_bg);
 
@@ -2552,10 +2812,11 @@ unsafe fn paint_workspace(hdc: HDC, rt: &mut WinRuntime, w: i32, h: i32) {
         );
     }
 
-    // 3a. Live Subtitle Caption Box (CEA-608 / DVB Teletext / WebVTT / SRT)
+    // 3a. Live Subtitle Caption Box (CEA-608 / DVB Teletext / WebVTT / SRT — customizable color/style/position)
     if rt.app.subtitles_enabled
         && !rt.app.hud.active_subtitle.is_empty()
         && rt.app.hud.engine_label != "IDLE"
+        && !rt.app.hud.engine_label.starts_with("LIBMPV")
     {
         let sub_lines: Vec<&str> = rt
             .app
@@ -2570,36 +2831,69 @@ unsafe fn paint_workspace(hdc: HDC, rt: &mut WinRuntime, w: i32, h: i32) {
             let box_h = (sub_lines.len() as i32) * line_h + 14;
             let max_chars = sub_lines.iter().map(|l| l.chars().count()).max().unwrap_or(10);
             let char_px = (10.5 * rt.app.subtitle_scale.clamp(0.6, 2.2)).round() as i32;
-            let box_w = ((max_chars as i32) * char_px + 44)
-                .clamp(180, (layout.video_stage.w - 48).max(180));
+            let box_w = if rt.app.subtitle_style == "cinema" {
+                (layout.video_stage.w - 32).max(200)
+            } else {
+                ((max_chars as i32) * char_px + 44)
+                    .clamp(180, (layout.video_stage.w - 48).max(180))
+            };
             let box_x = layout.video_stage.x + (layout.video_stage.w - box_w) / 2;
-            let box_y =
-                (layout.video_stage.y + layout.video_stage.h - box_h - 24).max(layout.video_stage.y + 12);
+            let box_y = match rt.app.subtitle_position.as_str() {
+                "top" => {
+                    let top_min = if rt.app.show_hud {
+                        layout.hud_box.y + layout.hud_box.h + 8
+                    } else {
+                        layout.video_stage.y + 12
+                    };
+                    top_min.min(layout.control_bar.y - box_h - 8)
+                }
+                "middle" => layout.video_stage.y + (layout.video_stage.h - box_h) / 2,
+                _ => (layout.control_bar.y - box_h - 8).max(layout.video_stage.y + 12),
+            };
+            let text_col = parse_hex_colorref(&rt.app.subtitle_color);
 
-            fill_solid(
-                hdc,
-                RectI32 {
-                    x: box_x,
-                    y: box_y,
-                    w: box_w,
-                    h: box_h,
-                },
-                rgb(10, 14, 23),
-            );
-            for (idx, line) in sub_lines.iter().enumerate() {
-                draw_text_aligned(
+            if rt.app.subtitle_style == "boxed" || rt.app.subtitle_style == "cinema" {
+                fill_solid(
                     hdc,
-                    rt.font_subtitle,
-                    line,
                     RectI32 {
-                        x: box_x + 12,
-                        y: box_y + 7 + (idx as i32) * line_h,
-                        w: box_w - 24,
-                        h: line_h,
+                        x: box_x,
+                        y: box_y,
+                        w: box_w,
+                        h: box_h,
                     },
-                    rgb(255, 255, 255),
-                    DT_SINGLELINE | DT_CENTER | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX,
+                    rgb(8, 12, 20),
                 );
+            }
+            for (idx, line) in sub_lines.iter().enumerate() {
+                let r = RectI32 {
+                    x: box_x + 12,
+                    y: box_y + 7 + (idx as i32) * line_h,
+                    w: box_w - 24,
+                    h: line_h,
+                };
+                let flags = DT_SINGLELINE | DT_CENTER | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX;
+                if rt.app.subtitle_style == "outline" {
+                    for (dx, dy) in [(-2, 0), (2, 0), (0, -2), (0, 2), (-1, -1), (1, 1)] {
+                        draw_text_aligned(
+                            hdc,
+                            rt.font_subtitle,
+                            line,
+                            RectI32 { x: r.x + dx, y: r.y + dy, w: r.w, h: r.h },
+                            rgb(0, 0, 0),
+                            flags,
+                        );
+                    }
+                } else if rt.app.subtitle_style == "shadow" {
+                    draw_text_aligned(
+                        hdc,
+                        rt.font_subtitle,
+                        line,
+                        RectI32 { x: r.x + 2, y: r.y + 2, w: r.w, h: r.h },
+                        rgb(0, 0, 0),
+                        flags,
+                    );
+                }
+                draw_text_aligned(hdc, rt.font_subtitle, line, r, text_col, flags);
             }
         }
     }
@@ -2611,7 +2905,7 @@ unsafe fn paint_workspace(hdc: HDC, rt: &mut WinRuntime, w: i32, h: i32) {
         .map(|(m, _)| m.as_str())
         .or(rt.app.hud.status_banner.as_deref());
     if let Some(msg) = banner_msg {
-        let bw = (layout.video_stage.w - 360).clamp(240, 520);
+        let bw = (layout.video_stage.w - 380).clamp(220, 500);
         let br = RectI32 {
             x: layout.video_stage.x + 14,
             y: layout.video_stage.y + 14,
@@ -2633,8 +2927,40 @@ unsafe fn paint_workspace(hdc: HDC, rt: &mut WinRuntime, w: i32, h: i32) {
         );
     }
 
-    // 4. Control Bar
+    // 4. Interactive Control Bar (Play/Pause, Prev, Next, Title, CC, HUD, PiP, Full Screen / Exit Full)
     fill_solid(hdc, layout.control_bar, pal.control_bg);
+    let btns = compute_control_bar_buttons(layout.control_bar);
+    let draw_btn = |r: RectI32, label: &str, active: bool| {
+        fill_solid(hdc, r, if active { pal.accent } else { pal.card_sel_bg });
+        draw_text_aligned(
+            hdc,
+            rt.font_bold,
+            label,
+            r,
+            rgb(255, 255, 255),
+            DT_SINGLELINE | DT_CENTER | DT_VCENTER | DT_NOPREFIX,
+        );
+    };
+    draw_btn(
+        btns.play,
+        if rt.app.is_playing && rt.app.hud.startup_ms.is_some() {
+            "❚❚"
+        } else {
+            "▶"
+        },
+        rt.app.is_playing,
+    );
+    draw_btn(btns.prev, "↑", false);
+    draw_btn(btns.next, "↓", false);
+    draw_btn(btns.cc, "CC", rt.app.subtitles_enabled);
+    draw_btn(btns.hud, "HUD", rt.app.show_hud);
+    draw_btn(btns.pip, "PiP", rt.app.is_pip_mini);
+    draw_btn(
+        btns.fullscreen,
+        if rt.app.is_fullscreen { "Exit Full" } else { "Full Screen" },
+        rt.app.is_fullscreen,
+    );
+
     let cur_name = rt
         .app
         .active_media_title
@@ -2646,19 +2972,16 @@ unsafe fn paint_workspace(hdc: HDC, rt: &mut WinRuntime, w: i32, h: i32) {
                 .map(|c| c.name.as_str())
         })
         .unwrap_or("No Channel Selected");
-    let ctrl_line = format!(
-        "{}  {}   ·   ↑/↓ Zap   Space Play   C Subtitles   F Fav   Ctrl+P PiP   F11 Fullscreen",
-        if rt.app.is_playing && rt.app.hud.startup_ms.is_some() { "❚❚" } else { "▶" },
-        cur_name
-    );
+    let title_x = btns.next.x + btns.next.w + 12;
+    let title_w = (btns.cc.x - title_x - 10).max(40);
     draw_text_line(
         hdc,
-        rt.font_body,
-        &ctrl_line,
+        rt.font_bold,
+        cur_name,
         RectI32 {
-            x: layout.control_bar.x + 16,
+            x: title_x,
             y: layout.control_bar.y,
-            w: layout.control_bar.w - 32,
+            w: title_w,
             h: layout.control_bar.h,
         },
         pal.text_primary,
@@ -2711,7 +3034,7 @@ unsafe fn paint_workspace(hdc: HDC, rt: &mut WinRuntime, w: i32, h: i32) {
         }
     }
 
-    // 6. Diagnostics HUD
+    // 6. Diagnostics HUD (Live Stream Specs, Active Decoder, CPU / RAM / VRAM, Network)
     if rt.app.show_hud && rt.app.hud.engine_label != "IDLE" {
         fill_solid(hdc, layout.hud_box, pal.hud_bg);
         let zap = rt
@@ -2725,6 +3048,11 @@ unsafe fn paint_workspace(hdc: HDC, rt: &mut WinRuntime, w: i32, h: i32) {
         } else {
             format!(" [{}]", rt.app.hud.decode_badge)
         };
+        let dec_detail = if rt.app.hud.decoder_name.is_empty() {
+            rt.app.hud.decode_badge.clone()
+        } else {
+            rt.app.hud.decoder_name.clone()
+        };
         let net_line = if rt.app.hud.network_badge.is_empty() {
             format!(
                 "NET   : {} · {}",
@@ -2735,22 +3063,45 @@ unsafe fn paint_workspace(hdc: HDC, rt: &mut WinRuntime, w: i32, h: i32) {
             format!("NET   : {}", rt.app.hud.network_badge)
         };
         let out_tag = match rt.app.audio_output_mode.as_str() {
-            "passthrough" => "IEC 61937 HDMI",
-            "surround" => "5.1/7.1 BED",
+            "passthrough" => "HDMI",
+            "surround" => "5.1/7.1",
             other => other,
+        };
+        let stream_line = if rt.app.hud.ts_packets > 0 {
+            format!(
+                "STREAM: {:.2} Mbps · {:.2}x · Buf {:.0}ms · {} TS · {} CC",
+                rt.app.hud.bitrate_mbps,
+                rt.app.hud.rate,
+                rt.app.hud.buffered_ms,
+                rt.app.hud.ts_packets,
+                rt.app.hud.cc_errors
+            )
+        } else {
+            format!(
+                "STREAM: {:.2} Mbps · {:.2}x · Buf {:.0}ms · {} drops",
+                rt.app.hud.bitrate_mbps,
+                rt.app.hud.rate,
+                rt.app.hud.buffered_ms,
+                rt.app.hud.dropped_frames
+            )
+        };
+        let sys_line = match rt.app.hud.vram_mb {
+            Some(vram) if vram > 0.1 => format!(
+                "SYSTEM: CPU {:.1}% · RAM {:.0} MB · VRAM {:.0} MB",
+                rt.app.hud.cpu_percent, rt.app.hud.memory_mb, vram
+            ),
+            _ => format!(
+                "SYSTEM: CPU {:.1}% · RAM {:.0} MB",
+                rt.app.hud.cpu_percent, rt.app.hud.memory_mb
+            ),
         };
         let lines = [
             format!("{}{}{} · SIMD", rt.app.hud.engine_label, dec, zap),
             format!("VIDEO : {}", rt.app.hud.video_summary),
             format!("AUDIO : {} [{}]", rt.app.hud.audio_summary, out_tag),
-            format!(
-                "CLOCK : {:.2}x PI · Buf {:.0} ms",
-                rt.app.hud.rate, rt.app.hud.buffered_ms
-            ),
-            format!(
-                "STREAM: {:.2} Mbps · {} TS · {} CC",
-                rt.app.hud.bitrate_mbps, rt.app.hud.ts_packets, rt.app.hud.cc_errors
-            ),
+            format!("DECODE: {}", dec_detail),
+            stream_line,
+            sys_line,
             net_line,
         ];
         for (i, line) in lines.iter().enumerate() {
@@ -2760,7 +3111,7 @@ unsafe fn paint_workspace(hdc: HDC, rt: &mut WinRuntime, w: i32, h: i32) {
                 line,
                 RectI32 {
                     x: layout.hud_box.x + 10,
-                    y: layout.hud_box.y + 6 + (i as i32) * 20,
+                    y: layout.hud_box.y + 6 + (i as i32) * 21,
                     w: layout.hud_box.w - 20,
                     h: 20,
                 },

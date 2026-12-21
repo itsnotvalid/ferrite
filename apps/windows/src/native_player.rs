@@ -88,6 +88,7 @@ unsafe fn run(
         let mut last_position = None;
         let mut suspended = false;
         let mut bounds = RECT::default();
+        let mut last_metrics_tick = Instant::now();
         while !stop.load(Ordering::Relaxed) {
             let pause = paused.load(Ordering::Relaxed);
             if pause != suspended {
@@ -135,13 +136,16 @@ unsafe fn run(
                     started = true;
                     if let Ok(mut h) = hud.lock() {
                         h.startup_ms = Some(start.elapsed().as_millis() as u64);
+                        h.decoder_name = "Media Foundation (D3D11VA)".into();
                         if has_video {
                             let (mut width, mut height) = (0, 0);
                             h.video_summary = if player
                                 .GetNativeVideoSize(Some(&mut width), Some(&mut height))
                                 .is_ok()
+                                && width > 0
+                                && height > 0
                             {
-                                format!("{width}×{height}")
+                                format!("{width}×{height} · Media Foundation")
                             } else {
                                 "Media Foundation".into()
                             };
@@ -150,6 +154,44 @@ unsafe fn run(
                             h.audio_summary = "Media Foundation".into();
                         }
                         h.status_banner = None;
+                    }
+                }
+            } else if started && last_metrics_tick.elapsed() >= Duration::from_millis(500) {
+                last_metrics_tick = Instant::now();
+                let cur_time = player.GetCurrentTime();
+                let rate = if playing && !pause {
+                    let r = player.GetPlaybackRate() as f32;
+                    if r.is_finite() && r > 0.0 { r } else { 1.0 }
+                } else {
+                    0.0
+                };
+                let mut buffered_ms = 0.0_f64;
+                if let Ok(ranges) = player.GetBuffered() {
+                    let count = ranges.GetLength();
+                    for i in 0..count {
+                        if let Ok(end_sec) = ranges.GetEnd(i) {
+                            if end_sec.is_finite() && cur_time.is_finite() && end_sec >= cur_time {
+                                buffered_ms = buffered_ms.max((end_sec - cur_time) * 1000.0);
+                            }
+                        }
+                    }
+                }
+                let mut width = 0u32;
+                let mut height = 0u32;
+                let has_size = player.HasVideo().as_bool()
+                    && player
+                        .GetNativeVideoSize(Some(&mut width), Some(&mut height))
+                        .is_ok()
+                    && width > 0
+                    && height > 0;
+                if let Ok(mut h) = hud.lock() {
+                    h.rate = rate;
+                    h.buffered_ms = buffered_ms;
+                    if h.decoder_name.is_empty() {
+                        h.decoder_name = "Media Foundation (D3D11VA)".into();
+                    }
+                    if has_size {
+                        h.video_summary = format!("{width}×{height} · Media Foundation");
                     }
                 }
             }

@@ -464,6 +464,225 @@ impl MpvRuntimeEngine {
     pub fn stop(&self) {
         let _ = self.command_string("stop");
     }
+
+    /// Applies user-customizable subtitle visibility, color, style preset, font family, bold,
+    /// scale, background opacity, vertical position, and timing delay directly to `libmpv`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn apply_subtitle_style(
+        &self,
+        enabled: bool,
+        color_hex: &str,
+        style: &str,
+        font_family: &str,
+        bold: bool,
+        scale: f32,
+        bg_opacity: f32,
+        position: &str,
+        delay_ms: i64,
+    ) {
+        let _ = self.set_property("sub-visibility", if enabled { "yes" } else { "no" });
+        let _ = self.set_property("sub-delay", &format!("{:.3}", delay_ms as f64 / 1000.0));
+        let clean_hex = color_hex.trim();
+        let hex_rgb = if clean_hex.starts_with('#') && clean_hex.len() == 7 {
+            clean_hex
+        } else {
+            "#FFFFFF"
+        };
+        let _ = self.set_property("sub-color", hex_rgb);
+        let font_size = (52.0 * scale.clamp(0.5, 2.5)).round() as i32;
+        let _ = self.set_property("sub-font-size", &font_size.to_string());
+        let _ = self.set_property("sub-bold", if bold { "yes" } else { "no" });
+        let font_name = match font_family {
+            "sans" => "DejaVu Sans",
+            "serif" => "DejaVu Serif",
+            "mono" => "DejaVu Sans Mono",
+            _ => "sans-serif",
+        };
+        let _ = self.set_property("sub-font", font_name);
+
+        let alpha = (bg_opacity.clamp(0.0, 1.0) * 255.0).round() as u8;
+        let back_color = format!("#{:02X}000000", alpha);
+        match style {
+            "outline" => {
+                let _ = self.set_property("sub-back-color", "#00000000");
+                let _ = self.set_property("sub-border-style", "outline-and-shadow");
+                let _ = self.set_property("sub-border-size", "3.5");
+                let _ = self.set_property("sub-border-color", "#FF000000");
+                let _ = self.set_property("sub-shadow-offset", "0");
+            }
+            "shadow" => {
+                let _ = self.set_property("sub-back-color", "#00000000");
+                let _ = self.set_property("sub-border-style", "outline-and-shadow");
+                let _ = self.set_property("sub-border-size", "1.5");
+                let _ = self.set_property("sub-shadow-offset", "3");
+                let _ = self.set_property("sub-shadow-color", "#CC000000");
+            }
+            "cinema" => {
+                let _ = self.set_property("sub-back-color", "#D9000000");
+                let _ = self.set_property("sub-border-style", "background-box");
+                let _ = self.set_property("sub-border-size", "2.0");
+                let _ = self.set_property("sub-shadow-offset", "0");
+            }
+            _ => {
+                // "boxed"
+                let _ = self.set_property("sub-back-color", &back_color);
+                let _ = self.set_property("sub-border-style", "background-box");
+                let _ = self.set_property("sub-border-size", "1.5");
+                let _ = self.set_property("sub-shadow-offset", "0");
+            }
+        }
+        let pos = match position {
+            "top" => "10",
+            "middle" => "55",
+            _ => "96",
+        };
+        let _ = self.set_property("sub-pos", pos);
+    }
+
+    /// Reads live stream specifications, decoder info, buffer, drops, and active subtitle cue
+    /// from the running `libmpv` instance.
+    pub fn read_telemetry(&self) -> MpvTelemetrySnapshot {
+        let mut s = MpvTelemetrySnapshot::default();
+        if let Some(vc) = self
+            .get_property("video-codec")
+            .or_else(|| self.get_property("video-format"))
+        {
+            s.video_codec = vc.trim().to_string();
+        }
+        if let Some(w) = self.get_property("width").and_then(|v| v.parse::<u32>().ok()) {
+            s.width = w;
+        }
+        if let Some(h) = self.get_property("height").and_then(|v| v.parse::<u32>().ok()) {
+            s.height = h;
+        }
+        if let Some(fps) = self
+            .get_property("estimated-vf-fps")
+            .or_else(|| self.get_property("container-fps"))
+            .and_then(|v| v.parse::<f64>().ok())
+        {
+            if fps.is_finite() && fps > 0.0 {
+                s.fps = fps;
+            }
+        }
+        if let Some(pf) = self.get_property("video-params/pixelformat") {
+            let p = pf.trim().to_ascii_lowercase();
+            s.pixel_format = pf.trim().to_string();
+            s.bit_depth = if p.contains("12") {
+                12
+            } else if p.contains("10") || p.contains("p010") || p.contains("p016") {
+                10
+            } else {
+                8
+            };
+        }
+        if let Some(trc) = self.get_property("video-params/gamma") {
+            let t = trc.trim().to_ascii_lowercase();
+            s.hdr_label = if t.contains("pq") || t.contains("2084") {
+                "HDR10 (PQ)".to_string()
+            } else if t.contains("hlg") {
+                "HLG".to_string()
+            } else if t.contains("dolby") || t.contains("dovi") {
+                "Dolby Vision".to_string()
+            } else {
+                "SDR".to_string()
+            };
+        }
+        if let Some(ac) = self
+            .get_property("audio-codec-name")
+            .or_else(|| self.get_property("audio-codec"))
+        {
+            s.audio_codec = ac.trim().to_string();
+        }
+        if let Some(ch) = self
+            .get_property("audio-params/channels")
+            .or_else(|| self.get_property("audio-params/channel-count"))
+        {
+            s.audio_channels = ch.trim().to_string();
+        }
+        if let Some(sr) = self
+            .get_property("audio-params/samplerate")
+            .and_then(|v| v.parse::<u32>().ok())
+        {
+            s.audio_sample_rate = sr;
+        }
+        let v_bps = self
+            .get_property("video-bitrate")
+            .and_then(|v| v.parse::<f64>().ok())
+            .unwrap_or(0.0);
+        let a_bps = self
+            .get_property("audio-bitrate")
+            .and_then(|v| v.parse::<f64>().ok())
+            .unwrap_or(0.0);
+        if v_bps + a_bps > 0.0 {
+            s.bitrate_kbps = ((v_bps + a_bps) / 1000.0) as u32;
+        }
+        if let Some(hw) = self.get_property("hwdec-current") {
+            let clean = hw.trim();
+            if !clean.is_empty() && clean != "no" {
+                s.decoder_name = format!("HW ({})", clean);
+            } else {
+                s.decoder_name = "SW (FFmpeg)".to_string();
+            }
+        }
+        if let Some(cache) = self
+            .get_property("demuxer-cache-duration")
+            .and_then(|v| v.parse::<f64>().ok())
+        {
+            if cache.is_finite() && cache >= 0.0 {
+                s.buffer_ms = (cache * 1000.0) as u64;
+            }
+        }
+        if let Some(drops) = self
+            .get_property("frame-drop-count")
+            .and_then(|v| v.parse::<u64>().ok())
+        {
+            s.dropped_frames = drops;
+        }
+        if let Some(sub) = self.get_property("sub-text") {
+            let t = sub.trim().to_string();
+            if !t.is_empty() {
+                s.sub_text = Some(t);
+            }
+        }
+        if let Some(pos) = self
+            .get_property("time-pos")
+            .and_then(|v| v.parse::<f64>().ok())
+        {
+            if pos.is_finite() && pos >= 0.0 {
+                s.position_secs = pos;
+            }
+        }
+        if let Some(dur) = self
+            .get_property("duration")
+            .and_then(|v| v.parse::<f64>().ok())
+        {
+            if dur.is_finite() && dur >= 0.0 {
+                s.duration_secs = dur;
+            }
+        }
+        s
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct MpvTelemetrySnapshot {
+    pub video_codec: String,
+    pub width: u32,
+    pub height: u32,
+    pub fps: f64,
+    pub pixel_format: String,
+    pub bit_depth: u8,
+    pub hdr_label: String,
+    pub audio_codec: String,
+    pub audio_channels: String,
+    pub audio_sample_rate: u32,
+    pub bitrate_kbps: u32,
+    pub decoder_name: String,
+    pub buffer_ms: u64,
+    pub dropped_frames: u64,
+    pub sub_text: Option<String>,
+    pub position_secs: f64,
+    pub duration_secs: f64,
 }
 
 impl Drop for MpvRuntimeEngine {
