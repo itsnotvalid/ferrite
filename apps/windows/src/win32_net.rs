@@ -379,7 +379,7 @@ where
             );
         }
 
-        if let Some(auth_val) = proxy_opt.and_then(|p| p.basic_auth_header()) {
+        if let Some(auth_val) = proxy_opt.and_then(|p| p.basic_auth_header_value()) {
             let hdr_w = to_wide_nul(&format!("Proxy-Authorization: {}\r\n", auth_val));
             WinHttpAddRequestHeaders(
                 request.0,
@@ -606,7 +606,6 @@ where
                         .read(&mut buf[..to_read])
                         .map_err(|e| (e.to_string(), status_code))?;
                     if n == 0 {
-                        rem = 0;
                         break;
                     }
                     rem -= n;
