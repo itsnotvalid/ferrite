@@ -91,7 +91,7 @@ pub fn theme_palette(theme_mode: &str) -> WinThemePalette {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct RectI32 {
     pub x: i32,
     pub y: i32,
