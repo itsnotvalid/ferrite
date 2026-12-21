@@ -5,6 +5,7 @@ pub mod catchup;
 pub mod epg;
 pub mod gzip;
 pub mod json;
+pub mod mcp;
 pub mod playlist;
 pub mod sqlite;
 pub mod store;
@@ -16,11 +17,15 @@ pub use epg::{
     EpgChannelDef, EpgProgramme,
 };
 pub use gzip::{is_gzip_bytes, stream_maybe_gzip};
+pub use mcp::{
+    run_stdio_proxy, McpCatalogBackend, McpPlayerSnapshot, McpServer, MCP_DEFAULT_PORT,
+    MCP_PROTOCOL_VERSION,
+};
 pub use playlist::{parse_playlist, ParsedChannel, ParsedPlaylist, StreamRoute};
 pub use sqlite::{Result as CoreResult, SqliteError};
 pub use store::{
-    CatalogStore, ChannelProgrammeRecord, ChannelRecord, EpgImportSummary, GroupSummary,
-    NowPlayingItem, PlaylistSummary, ProgrammeSearchHit,
+    AppSettings, CatalogStore, ChannelProgrammeRecord, ChannelRecord, EpgImportSummary,
+    GroupSummary, NowPlayingItem, PlaylistSummary, ProgrammeSearchHit,
 };
 pub use xtream::{
     build_xtream_api_urls, normalize_xtream_base_url, parse_xtream_live_bundle, XtreamAccountInfo,

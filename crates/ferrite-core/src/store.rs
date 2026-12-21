@@ -3,13 +3,66 @@
 
 use crate::catchup::build_catchup_url;
 use crate::epg::{canonicalize_channel_keys, parse_xmltv_streaming};
-use crate::json::{push_json_opt_str, push_json_str};
+use crate::json::{parse_json, push_json_opt_str, push_json_str};
 use crate::playlist::{parse_playlist, ParsedPlaylist, StreamRoute};
 use crate::sqlite::{Connection, Result, SqliteError};
 use crate::xtream::parse_xtream_live_bundle;
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct AppSettings {
+    pub mcp_enabled: bool,
+    pub mcp_port: u16,
+    pub mcp_allow_lan: bool,
+    pub engine_preference: String,
+    pub default_volume: f32,
+    pub live_snapshots_enabled: bool,
+    pub show_diagnostics_hud: bool,
+    pub target_buffer_ms: u32,
+    pub custom_user_agent: Option<String>,
+}
+
+impl Default for AppSettings {
+    fn default() -> Self {
+        Self {
+            mcp_enabled: false,
+            mcp_port: 9876,
+            mcp_allow_lan: false,
+            engine_preference: "auto".to_string(),
+            default_volume: 1.0,
+            live_snapshots_enabled: false,
+            show_diagnostics_hud: true,
+            target_buffer_ms: 550,
+            custom_user_agent: None,
+        }
+    }
+}
+
+impl AppSettings {
+    pub fn to_json(&self, out: &mut String) {
+        out.push_str("{\"mcpEnabled\":");
+        out.push_str(if self.mcp_enabled { "true" } else { "false" });
+        out.push_str(",\"mcpPort\":");
+        out.push_str(&self.mcp_port.to_string());
+        out.push_str(",\"mcpAllowLan\":");
+        out.push_str(if self.mcp_allow_lan { "true" } else { "false" });
+        out.push_str(",\"enginePreference\":");
+        push_json_str(out, &self.engine_preference);
+        out.push_str(",\"defaultVolume\":");
+        out.push_str(&format!("{:.3}", self.default_volume.clamp(0.0, 1.0)));
+        out.push_str(",\"liveSnapshotsEnabled\":");
+        out.push_str(if self.live_snapshots_enabled { "true" } else { "false" });
+        out.push_str(",\"showDiagnosticsHud\":");
+        out.push_str(if self.show_diagnostics_hud { "true" } else { "false" });
+        out.push_str(",\"targetBufferMs\":");
+        out.push_str(&self.target_buffer_ms.to_string());
+        out.push_str(",\"customUserAgent\":");
+        push_json_opt_str(out, self.custom_user_agent.as_deref());
+        out.push('}');
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PlaylistSummary {
@@ -239,26 +292,42 @@ impl ProgrammeSearchHit {
 
 pub struct CatalogStore {
     conn: Connection,
+    db_path: Option<PathBuf>,
 }
 
 impl CatalogStore {
     pub fn open(path: &Path) -> Result<Self> {
         let conn = Connection::open(path)?;
-        let store = Self { conn };
+        let store = Self {
+            conn,
+            db_path: Some(path.to_path_buf()),
+        };
         store.init_schema()?;
         Ok(store)
     }
 
     pub fn open_in_memory() -> Result<Self> {
         let conn = Connection::open_in_memory()?;
-        let store = Self { conn };
+        let store = Self {
+            conn,
+            db_path: None,
+        };
         store.init_schema()?;
         Ok(store)
     }
 
+    pub fn db_path(&self) -> Option<&Path> {
+        self.db_path.as_deref()
+    }
+
     fn init_schema(&self) -> Result<()> {
         self.conn.execute_batch(
-            "CREATE TABLE IF NOT EXISTS playlists (
+            "CREATE TABLE IF NOT EXISTS app_settings (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS playlists (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 name TEXT NOT NULL,
                 source_kind TEXT NOT NULL DEFAULT 'm3u',
@@ -1249,6 +1318,497 @@ impl CatalogStore {
             del_pl.step()?;
         }
         tx.commit()
+    }
+
+    // MARK: - Persistent App & MCP Settings CRUD
+
+    pub fn set_setting(&self, key: &str, value: &str) -> Result<()> {
+        let mut stmt = self.conn.prepare(
+            "INSERT INTO app_settings (key, value) VALUES (?1, ?2)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value;",
+        )?;
+        stmt.bind_text(1, key)?;
+        stmt.bind_text(2, value)?;
+        stmt.step()?;
+        Ok(())
+    }
+
+    pub fn get_settings(&self) -> Result<AppSettings> {
+        let mut out = AppSettings::default();
+        let mut stmt = self.conn.prepare("SELECT key, value FROM app_settings;")?;
+        while stmt.step()? {
+            let k = stmt.column_text(0);
+            let v = stmt.column_text(1);
+            match k.as_str() {
+                "mcp_enabled" => out.mcp_enabled = matches!(v.as_str(), "1" | "true" | "TRUE"),
+                "mcp_port" => {
+                    if let Ok(p) = v.parse::<u16>() {
+                        if p > 0 {
+                            out.mcp_port = p;
+                        }
+                    }
+                }
+                "mcp_allow_lan" => out.mcp_allow_lan = matches!(v.as_str(), "1" | "true" | "TRUE"),
+                "engine_preference" => out.engine_preference = v,
+                "default_volume" => {
+                    if let Ok(vol) = v.parse::<f32>() {
+                        out.default_volume = vol.clamp(0.0, 1.0);
+                    }
+                }
+                "live_snapshots_enabled" => {
+                    out.live_snapshots_enabled = matches!(v.as_str(), "1" | "true" | "TRUE")
+                }
+                "show_diagnostics_hud" => {
+                    out.show_diagnostics_hud = matches!(v.as_str(), "1" | "true" | "TRUE")
+                }
+                "target_buffer_ms" => {
+                    if let Ok(ms) = v.parse::<u32>() {
+                        out.target_buffer_ms = ms.clamp(150, 10_000);
+                    }
+                }
+                "custom_user_agent" => {
+                    out.custom_user_agent = if v.trim().is_empty() { None } else { Some(v) };
+                }
+                _ => {}
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn update_settings_json(&self, patch_json: &str) -> Result<AppSettings> {
+        let parsed = parse_json(patch_json).map_err(|msg| SqliteError {
+            code: -1,
+            message: msg,
+        })?;
+        let Some(obj) = parsed.as_object() else {
+            return Err(SqliteError {
+                code: -1,
+                message: "Expected JSON object for settings update".to_string(),
+            });
+        };
+
+        for (raw_k, val) in obj {
+            match raw_k.as_str() {
+                "mcpEnabled" | "mcp_enabled" => {
+                    if let Some(b) = val.as_bool() {
+                        self.set_setting("mcp_enabled", if b { "true" } else { "false" })?;
+                    }
+                }
+                "mcpPort" | "mcp_port" => {
+                    if let Some(p) = val.as_flexible_i64() {
+                        if (1024..=65535).contains(&p) {
+                            self.set_setting("mcp_port", &p.to_string())?;
+                        }
+                    }
+                }
+                "mcpAllowLan" | "mcp_allow_lan" => {
+                    if let Some(b) = val.as_bool() {
+                        self.set_setting("mcp_allow_lan", if b { "true" } else { "false" })?;
+                    }
+                }
+                "enginePreference" | "engine_preference" => {
+                    if let Some(s) = val.as_str() {
+                        let norm = match s.trim().to_ascii_lowercase().as_str() {
+                            "rust" | "force_rust" => "rust",
+                            "native_fallback" | "avplayer" | "exoplayer" | "fallback" => {
+                                "native_fallback"
+                            }
+                            _ => "auto",
+                        };
+                        self.set_setting("engine_preference", norm)?;
+                    }
+                }
+                "defaultVolume" | "default_volume" => {
+                    if let Some(f) = val.as_f64() {
+                        self.set_setting(
+                            "default_volume",
+                            &format!("{:.3}", (f as f32).clamp(0.0, 1.0)),
+                        )?;
+                    }
+                }
+                "liveSnapshotsEnabled" | "live_snapshots_enabled" => {
+                    if let Some(b) = val.as_bool() {
+                        self.set_setting(
+                            "live_snapshots_enabled",
+                            if b { "true" } else { "false" },
+                        )?;
+                    }
+                }
+                "showDiagnosticsHud" | "show_diagnostics_hud" => {
+                    if let Some(b) = val.as_bool() {
+                        self.set_setting(
+                            "show_diagnostics_hud",
+                            if b { "true" } else { "false" },
+                        )?;
+                    }
+                }
+                "targetBufferMs" | "target_buffer_ms" => {
+                    if let Some(ms) = val.as_flexible_i64() {
+                        self.set_setting("target_buffer_ms", &ms.clamp(150, 10_000).to_string())?;
+                    }
+                }
+                "customUserAgent" | "custom_user_agent" => {
+                    let s = val.as_str().unwrap_or("");
+                    self.set_setting("custom_user_agent", s)?;
+                }
+                _ => {}
+            }
+        }
+        self.get_settings()
+    }
+
+    // MARK: - Extended Source (Playlist) & Channel CRUD for MCP and Editor UI
+
+    pub fn get_playlist(&self, playlist_id: i64) -> Result<Option<PlaylistSummary>> {
+        Ok(self
+            .list_playlists()?
+            .into_iter()
+            .find(|p| p.id == playlist_id))
+    }
+
+    pub fn create_empty_playlist(
+        &self,
+        name: &str,
+        source_url: Option<&str>,
+        epg_url: Option<&str>,
+        max_connections: u32,
+    ) -> Result<PlaylistSummary> {
+        let now = unix_now();
+        let clean_name = if name.trim().is_empty() {
+            "Custom Channels"
+        } else {
+            name.trim()
+        };
+        let mut stmt = self.conn.prepare(
+            "INSERT INTO playlists (name, source_kind, source_url, epg_url, max_connections, updated_at)
+             VALUES (?1, 'custom', ?2, ?3, ?4, ?5);",
+        )?;
+        stmt.bind_text(1, clean_name)?;
+        stmt.bind_opt_text(2, source_url)?;
+        stmt.bind_opt_text(3, epg_url)?;
+        stmt.bind_int64(4, max_connections.max(1) as i64)?;
+        stmt.bind_int64(5, now)?;
+        stmt.step()?;
+        let pid = self.conn.last_insert_rowid();
+        Ok(PlaylistSummary {
+            id: pid,
+            name: clean_name.to_string(),
+            source_kind: "custom".to_string(),
+            source_url: source_url.map(String::from),
+            epg_url: epg_url.map(String::from),
+            max_connections: max_connections.max(1),
+            channel_count: 0,
+            updated_at: now,
+        })
+    }
+
+    pub fn update_playlist(
+        &self,
+        playlist_id: i64,
+        name: Option<&str>,
+        source_url: Option<&str>,
+        epg_url: Option<&str>,
+        max_connections: Option<u32>,
+    ) -> Result<Option<PlaylistSummary>> {
+        let Some(existing) = self.get_playlist(playlist_id)? else {
+            return Ok(None);
+        };
+        let new_name = name
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&existing.name);
+        let new_src = match source_url {
+            Some("") => None,
+            Some(s) => Some(s),
+            None => existing.source_url.as_deref(),
+        };
+        let new_epg = match epg_url {
+            Some("") => None,
+            Some(s) => Some(s),
+            None => existing.epg_url.as_deref(),
+        };
+        let new_max = max_connections.unwrap_or(existing.max_connections).max(1);
+        let now = unix_now();
+
+        let mut stmt = self.conn.prepare(
+            "UPDATE playlists
+             SET name = ?1, source_url = ?2, epg_url = ?3, max_connections = ?4, updated_at = ?5
+             WHERE id = ?6;",
+        )?;
+        stmt.bind_text(1, new_name)?;
+        stmt.bind_opt_text(2, new_src)?;
+        stmt.bind_opt_text(3, new_epg)?;
+        stmt.bind_int64(4, new_max as i64)?;
+        stmt.bind_int64(5, now)?;
+        stmt.bind_int64(6, playlist_id)?;
+        stmt.step()?;
+        self.get_playlist(playlist_id)
+    }
+
+    pub fn get_channel_by_id(&self, channel_id: i64) -> Result<Option<ChannelRecord>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT c.id, c.playlist_id, c.name, c.group_name, c.tvg_id, c.matched_epg_id, c.logo_url,
+                    c.catchup_mode, c.catchup_source, COALESCE(c.catchup_days, 0),
+                    c.is_favorite, c.preferred_stream_idx,
+                    COALESCE(s.url, ''), s.user_agent, s.referer,
+                    (SELECT COUNT(*) FROM channel_streams cs WHERE cs.channel_id = c.id)
+             FROM channels c
+             LEFT JOIN channel_streams s
+               ON s.channel_id = c.id AND s.stream_idx = c.preferred_stream_idx
+             WHERE c.id = ?1;",
+        )?;
+        stmt.bind_int64(1, channel_id)?;
+        Ok(Self::collect_channel_rows(&mut stmt)?.into_iter().next())
+    }
+
+    pub fn list_channels_with_visibility(
+        &self,
+        playlist_id: Option<i64>,
+        group_name: Option<&str>,
+        favorites_only: bool,
+        include_hidden: bool,
+    ) -> Result<Vec<ChannelRecord>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT c.id, c.playlist_id, c.name, c.group_name, c.tvg_id, c.matched_epg_id, c.logo_url,
+                    c.catchup_mode, c.catchup_source, COALESCE(c.catchup_days, 0),
+                    c.is_favorite, c.preferred_stream_idx,
+                    COALESCE(s.url, ''), s.user_agent, s.referer,
+                    (SELECT COUNT(*) FROM channel_streams cs WHERE cs.channel_id = c.id)
+             FROM channels c
+             LEFT JOIN channel_streams s
+               ON s.channel_id = c.id AND s.stream_idx = c.preferred_stream_idx
+             WHERE (?4 = 1 OR c.is_hidden = 0)
+               AND (?1 IS NULL OR c.playlist_id = ?1)
+               AND (?2 IS NULL OR c.group_name = ?2)
+               AND (?3 = 0 OR c.is_favorite = 1)
+             ORDER BY c.playlist_id ASC, c.sort_order ASC;",
+        )?;
+        if let Some(pid) = playlist_id {
+            stmt.bind_int64(1, pid)?;
+        }
+        stmt.bind_opt_text(2, group_name)?;
+        stmt.bind_int64(3, if favorites_only { 1 } else { 0 })?;
+        stmt.bind_int64(4, if include_hidden { 1 } else { 0 })?;
+        Self::collect_channel_rows(&mut stmt)
+    }
+
+    pub fn add_channel(
+        &mut self,
+        playlist_id: Option<i64>,
+        name: &str,
+        group_name: &str,
+        stream_url: &str,
+        logo_url: Option<&str>,
+        tvg_id: Option<&str>,
+        user_agent: Option<&str>,
+        referer: Option<&str>,
+    ) -> Result<ChannelRecord> {
+        let target_pid = match playlist_id.filter(|&id| id > 0) {
+            Some(pid) if self.get_playlist(pid)?.is_some() => pid,
+            _ => {
+                if let Some(custom) = self
+                    .list_playlists()?
+                    .into_iter()
+                    .find(|p| p.source_kind == "custom" || p.name == "Custom Channels")
+                {
+                    custom.id
+                } else {
+                    self.create_empty_playlist("Custom Channels", None, None, 4)?
+                        .id
+                }
+            }
+        };
+
+        let clean_name = if name.trim().is_empty() {
+            "Unnamed Channel"
+        } else {
+            name.trim()
+        };
+        let clean_group = if group_name.trim().is_empty() {
+            "Custom"
+        } else {
+            group_name.trim()
+        };
+
+        let tx = self.conn.transaction()?;
+        let c = tx.conn();
+        let next_order = {
+            let mut st = c.prepare(
+                "SELECT COALESCE(MAX(sort_order), -1) + 1 FROM channels WHERE playlist_id = ?1;",
+            )?;
+            st.bind_int64(1, target_pid)?;
+            if st.step()? {
+                st.column_int64(0)
+            } else {
+                0
+            }
+        };
+
+        let ch_id = {
+            let mut ins = c.prepare(
+                "INSERT INTO channels (
+                    playlist_id, group_name, name, tvg_id, tvg_name, logo_url, sort_order
+                 ) VALUES (?1, ?2, ?3, ?4, ?3, ?5, ?6);",
+            )?;
+            ins.bind_int64(1, target_pid)?;
+            ins.bind_text(2, clean_group)?;
+            ins.bind_text(3, clean_name)?;
+            ins.bind_opt_text(4, tvg_id)?;
+            ins.bind_opt_text(5, logo_url)?;
+            ins.bind_int64(6, next_order)?;
+            ins.step()?;
+            c.last_insert_rowid()
+        };
+
+        {
+            let mut ins_s = c.prepare(
+                "INSERT INTO channel_streams (channel_id, stream_idx, label, url, user_agent, referer)
+                 VALUES (?1, 0, 'Primary', ?2, ?3, ?4);",
+            )?;
+            ins_s.bind_int64(1, ch_id)?;
+            ins_s.bind_text(2, stream_url.trim())?;
+            ins_s.bind_opt_text(3, user_agent)?;
+            ins_s.bind_opt_text(4, referer)?;
+            ins_s.step()?;
+        }
+
+        {
+            let mut ins_fts = c.prepare(
+                "INSERT INTO channels_fts (rowid, name, group_name, tvg_name)
+                 VALUES (?1, ?2, ?3, ?2);",
+            )?;
+            ins_fts.bind_int64(1, ch_id)?;
+            ins_fts.bind_text(2, clean_name)?;
+            ins_fts.bind_text(3, clean_group)?;
+            ins_fts.step()?;
+        }
+        tx.commit()?;
+
+        self.get_channel_by_id(ch_id)?.ok_or_else(|| SqliteError {
+            code: -1,
+            message: "Failed to load newly inserted channel".to_string(),
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn update_channel(
+        &mut self,
+        channel_id: i64,
+        name: Option<&str>,
+        group_name: Option<&str>,
+        stream_url: Option<&str>,
+        logo_url: Option<&str>,
+        tvg_id: Option<&str>,
+        is_favorite: Option<bool>,
+        is_hidden: Option<bool>,
+        preferred_stream_idx: Option<usize>,
+    ) -> Result<Option<ChannelRecord>> {
+        let Some(existing) = self.get_channel_by_id(channel_id)? else {
+            return Ok(None);
+        };
+
+        let new_name = name
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&existing.name);
+        let new_group = group_name
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&existing.group_name);
+        let new_logo = match logo_url {
+            Some("") => None,
+            Some(s) => Some(s),
+            None => existing.logo_url.as_deref(),
+        };
+        let new_tvg = match tvg_id {
+            Some("") => None,
+            Some(s) => Some(s),
+            None => existing.tvg_id.as_deref(),
+        };
+        let new_fav = is_favorite.unwrap_or(existing.is_favorite);
+        let new_pref = preferred_stream_idx.unwrap_or(existing.preferred_stream_idx);
+
+        let tx = self.conn.transaction()?;
+        let c = tx.conn();
+        {
+            let mut up = c.prepare(
+                "UPDATE channels
+                 SET name = ?1,
+                     group_name = ?2,
+                     logo_url = ?3,
+                     tvg_id = ?4,
+                     is_favorite = ?5,
+                     preferred_stream_idx = ?6,
+                     is_hidden = COALESCE(?7, is_hidden)
+                 WHERE id = ?8;",
+            )?;
+            up.bind_text(1, new_name)?;
+            up.bind_text(2, new_group)?;
+            up.bind_opt_text(3, new_logo)?;
+            up.bind_opt_text(4, new_tvg)?;
+            up.bind_int64(5, if new_fav { 1 } else { 0 })?;
+            up.bind_int64(6, new_pref as i64)?;
+            if let Some(hid) = is_hidden {
+                up.bind_int64(7, if hid { 1 } else { 0 })?;
+            }
+            up.bind_int64(8, channel_id)?;
+            up.step()?;
+        }
+
+        if let Some(url_str) = stream_url.map(str::trim).filter(|s| !s.is_empty()) {
+            let mut up_s = c.prepare(
+                "INSERT INTO channel_streams (channel_id, stream_idx, label, url)
+                 VALUES (?1, ?2, 'Primary', ?3)
+                 ON CONFLICT(channel_id, stream_idx) DO UPDATE SET url = excluded.url;",
+            )?;
+            up_s.bind_int64(1, channel_id)?;
+            up_s.bind_int64(2, new_pref as i64)?;
+            up_s.bind_text(3, url_str)?;
+            up_s.step()?;
+        }
+
+        {
+            let mut del_fts = c.prepare("DELETE FROM channels_fts WHERE rowid = ?1;")?;
+            del_fts.bind_int64(1, channel_id)?;
+            del_fts.step()?;
+
+            let mut ins_fts = c.prepare(
+                "INSERT INTO channels_fts (rowid, name, group_name, tvg_name)
+                 VALUES (?1, ?2, ?3, ?2);",
+            )?;
+            ins_fts.bind_int64(1, channel_id)?;
+            ins_fts.bind_text(2, new_name)?;
+            ins_fts.bind_text(3, new_group)?;
+            ins_fts.step()?;
+        }
+        tx.commit()?;
+
+        self.get_channel_by_id(channel_id)
+    }
+
+    pub fn delete_channel(&mut self, channel_id: i64) -> Result<bool> {
+        if self.get_channel_by_id(channel_id)?.is_none() {
+            return Ok(false);
+        }
+        let tx = self.conn.transaction()?;
+        let c = tx.conn();
+        {
+            let mut del_fts = c.prepare("DELETE FROM channels_fts WHERE rowid = ?1;")?;
+            del_fts.bind_int64(1, channel_id)?;
+            del_fts.step()?;
+        }
+        {
+            let mut del_s = c.prepare("DELETE FROM channel_streams WHERE channel_id = ?1;")?;
+            del_s.bind_int64(1, channel_id)?;
+            del_s.step()?;
+        }
+        {
+            let mut del_c = c.prepare("DELETE FROM channels WHERE id = ?1;")?;
+            del_c.bind_int64(1, channel_id)?;
+            del_c.step()?;
+        }
+        tx.commit()?;
+        Ok(true)
     }
 
     fn collect_channel_rows(stmt: &mut crate::sqlite::Statement<'_>) -> Result<Vec<ChannelRecord>> {

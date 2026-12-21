@@ -9,12 +9,12 @@ use std::collections::HashMap;
 use std::ffi::{c_char, c_int, c_uint, c_void, CStr, CString};
 use std::path::PathBuf;
 use std::ptr;
-use std::sync::OnceLock;
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use ferrite_core::{
     build_xtream_api_urls, CatalogStore, ChannelProgrammeRecord, ChannelRecord, GroupSummary,
-    NowPlayingItem,
+    McpPlayerSnapshot, McpServer, NowPlayingItem,
 };
 
 use crate::curl_net::http_get_bytes;
@@ -83,6 +83,7 @@ pub struct GtkApi {
     pub gtk_editable_set_text: unsafe extern "C" fn(*mut GtkWidget, *const c_char),
 
     pub gtk_button_new_with_label: unsafe extern "C" fn(*const c_char) -> *mut GtkWidget,
+    pub gtk_button_set_label: unsafe extern "C" fn(*mut GtkWidget, *const c_char),
     pub gtk_picture_new: unsafe extern "C" fn() -> *mut GtkWidget,
     pub gtk_picture_set_paintable: unsafe extern "C" fn(*mut GtkWidget, *mut c_void),
 }
@@ -142,6 +143,7 @@ impl GtkApi {
                     gtk_editable_set_text: gtk.sym("gtk_editable_set_text")?,
 
                     gtk_button_new_with_label: gtk.sym("gtk_button_new_with_label")?,
+                    gtk_button_set_label: gtk.sym("gtk_button_set_label")?,
                     gtk_picture_new: gtk.sym("gtk_picture_new")?,
                     gtk_picture_set_paintable: gtk.sym("gtk_picture_set_paintable")?,
 
@@ -174,8 +176,13 @@ enum GroupFilter {
 }
 
 struct LinuxGuiContext {
-    store: CatalogStore,
+    store: Arc<Mutex<CatalogStore>>,
+    mcp_server: Option<McpServer>,
+    mcp_enabled: bool,
+    mcp_port: u16,
+    mcp_allow_lan: bool,
     player: LinuxHybridPlayer,
+    is_playing: bool,
     groups: Vec<GroupSummary>,
     filter: GroupFilter,
     search_query: String,
@@ -183,10 +190,12 @@ struct LinuxGuiContext {
     now_playing: HashMap<i64, NowPlayingItem>,
     schedule: Vec<ChannelProgrammeRecord>,
     selected_channel_id: Option<i64>,
+    active_route_idx: usize,
     show_hud: bool,
 
     // GTK widgets
     import_entry: *mut GtkWidget,
+    mcp_button: *mut GtkWidget,
     search_entry: *mut GtkWidget,
     groups_listbox: *mut GtkWidget,
     channels_listbox: *mut GtkWidget,
@@ -213,18 +222,64 @@ fn default_linux_db_path() -> PathBuf {
     dir.join("catalog.db")
 }
 
+fn mcp_button_text(ctx: &LinuxGuiContext) -> String {
+    if ctx.mcp_enabled {
+        format!("● MCP Server: ON (:{} /mcp)", ctx.mcp_port)
+    } else {
+        "○ MCP Server: OFF".to_string()
+    }
+}
+
+fn set_linux_mcp_enabled(ctx: &mut LinuxGuiContext, enabled: bool) {
+    if !enabled {
+        if let Some(mut srv) = ctx.mcp_server.take() {
+            srv.stop();
+        }
+        ctx.mcp_enabled = false;
+        if let Ok(guard) = ctx.store.lock() {
+            let _ = guard.set_setting("mcp_enabled", "false");
+        }
+        return;
+    }
+
+    if let Some(mut prev) = ctx.mcp_server.take() {
+        prev.stop();
+    }
+    if let Ok(srv) = McpServer::start_with_shared_store(
+        Arc::clone(&ctx.store),
+        ctx.mcp_port,
+        ctx.mcp_allow_lan,
+    ) {
+        ctx.mcp_port = srv.port();
+        ctx.mcp_enabled = true;
+        ctx.mcp_server = Some(srv);
+        if let Ok(guard) = ctx.store.lock() {
+            let _ = guard.set_setting("mcp_enabled", "true");
+        }
+    } else {
+        ctx.mcp_enabled = false;
+    }
+}
+
 pub fn run_linux_desktop_app() -> Result<(), String> {
     let gtk = GtkApi::get()?;
     let _ = GstApi::get();
 
     let db_path = default_linux_db_path();
-    let store = CatalogStore::open(&db_path)
+    let raw_store = CatalogStore::open(&db_path)
         .or_else(|_| CatalogStore::open_in_memory())
         .map_err(|e| e.to_string())?;
+    let settings = raw_store.get_settings().unwrap_or_default();
+    let store = Arc::new(Mutex::new(raw_store));
 
     let mut ctx = Box::new(LinuxGuiContext {
         store,
+        mcp_server: None,
+        mcp_enabled: false,
+        mcp_port: settings.mcp_port,
+        mcp_allow_lan: settings.mcp_allow_lan,
         player: LinuxHybridPlayer::new(),
+        is_playing: false,
         groups: Vec::new(),
         filter: GroupFilter::All,
         search_query: String::new(),
@@ -232,8 +287,10 @@ pub fn run_linux_desktop_app() -> Result<(), String> {
         now_playing: HashMap::new(),
         schedule: Vec::new(),
         selected_channel_id: None,
-        show_hud: true,
+        active_route_idx: 0,
+        show_hud: settings.show_diagnostics_hud,
         import_entry: ptr::null_mut(),
+        mcp_button: ptr::null_mut(),
         search_entry: ptr::null_mut(),
         groups_listbox: ptr::null_mut(),
         channels_listbox: ptr::null_mut(),
@@ -242,6 +299,9 @@ pub fn run_linux_desktop_app() -> Result<(), String> {
         hud_label: ptr::null_mut(),
         now_label: ptr::null_mut(),
     });
+    if settings.mcp_enabled {
+        set_linux_mcp_enabled(&mut ctx, true);
+    }
 
     unsafe {
         let app_id = CString::new("io.ngjames.ferrite").unwrap();
@@ -261,6 +321,7 @@ pub fn run_linux_desktop_app() -> Result<(), String> {
         );
 
         let status = (gtk.g_application_run)(app, 0, ptr::null_mut());
+        set_linux_mcp_enabled(&mut ctx, false);
         (gtk.g_object_unref)(app as *mut c_void);
         if status != 0 {
             return Err(format!(
@@ -301,7 +362,7 @@ unsafe extern "C" fn on_app_activate(app: *mut GtkApplication, user_data: *mut c
 
     let root_hbox = (gtk.gtk_box_new)(GTK_ORIENTATION_HORIZONTAL, 1);
 
-    // 1. Left Sidebar (Import URL/Xtream + Groups)
+    // 1. Left Sidebar (Import URL/Xtream + MCP Server Menu Toggle + Groups)
     let sidebar = (gtk.gtk_box_new)(GTK_ORIENTATION_VERTICAL, 8);
     (gtk.gtk_widget_set_size_request)(sidebar, 230, -1);
     add_class(gtk, sidebar, "sidebar");
@@ -326,6 +387,19 @@ unsafe extern "C" fn on_app_activate(app: *mut GtkApplication, user_data: *mut c
         0,
     );
     (gtk.gtk_box_append)(sidebar, import_btn);
+
+    let mcp_lbl = CString::new(mcp_button_text(ctx)).unwrap();
+    let mcp_btn = (gtk.gtk_button_new_with_label)(mcp_lbl.as_ptr());
+    ctx.mcp_button = mcp_btn;
+    (gtk.g_signal_connect_data)(
+        mcp_btn as *mut c_void,
+        CString::new("clicked").unwrap().as_ptr(),
+        on_mcp_toggle_clicked as *const c_void,
+        user_data,
+        ptr::null(),
+        0,
+    );
+    (gtk.gtk_box_append)(sidebar, mcp_btn);
 
     let groups_scroll = (gtk.gtk_scrolled_window_new)();
     (gtk.gtk_widget_set_vexpand)(groups_scroll, 1);
@@ -485,19 +559,20 @@ unsafe extern "C" fn on_app_activate(app: *mut GtkApplication, user_data: *mut c
     refresh_all_lists(gtk, ctx);
     (gtk.gtk_window_present)(win);
 
-    // 250 ms telemetry & gtk4paintablesink binding tick
+    // 250 ms telemetry, MCP command execution & gtk4paintablesink binding tick
     (gtk.g_timeout_add)(250, on_ui_tick, user_data);
 }
 
 unsafe fn refresh_all_lists(gtk: &GtkApi, ctx: &mut LinuxGuiContext) {
-    ctx.groups = ctx.store.list_groups(None).unwrap_or_default();
-    ctx.now_playing = ctx
-        .store
-        .list_now_playing(None, unix_now())
-        .unwrap_or_default()
-        .into_iter()
-        .map(|item| (item.channel_id, item))
-        .collect();
+    if let Ok(guard) = ctx.store.lock() {
+        ctx.groups = guard.list_groups(None).unwrap_or_default();
+        ctx.now_playing = guard
+            .list_now_playing(None, unix_now())
+            .unwrap_or_default()
+            .into_iter()
+            .map(|item| (item.channel_id, item))
+            .collect();
+    }
 
     (gtk.gtk_list_box_remove_all)(ctx.groups_listbox);
     for label in ["All Channels".to_string(), "★ Favorites".to_string()]
@@ -515,18 +590,19 @@ unsafe fn refresh_all_lists(gtk: &GtkApi, ctx: &mut LinuxGuiContext) {
 
 unsafe fn refresh_channels_list(gtk: &GtkApi, ctx: &mut LinuxGuiContext) {
     let q = ctx.search_query.trim();
-    ctx.channels = if !q.is_empty() {
-        ctx.store.search_channels(q, 250).unwrap_or_default()
-    } else {
-        match &ctx.filter {
-            GroupFilter::All => ctx.store.list_channels(None, None, false).unwrap_or_default(),
-            GroupFilter::Favorites => ctx.store.list_channels(None, None, true).unwrap_or_default(),
-            GroupFilter::Named(g) => ctx
-                .store
-                .list_channels(None, Some(g.as_str()), false)
-                .unwrap_or_default(),
-        }
-    };
+    if let Ok(guard) = ctx.store.lock() {
+        ctx.channels = if !q.is_empty() {
+            guard.search_channels(q, 250).unwrap_or_default()
+        } else {
+            match &ctx.filter {
+                GroupFilter::All => guard.list_channels(None, None, false).unwrap_or_default(),
+                GroupFilter::Favorites => guard.list_channels(None, None, true).unwrap_or_default(),
+                GroupFilter::Named(g) => guard
+                    .list_channels(None, Some(g.as_str()), false)
+                    .unwrap_or_default(),
+            }
+        };
+    }
 
     (gtk.gtk_list_box_remove_all)(ctx.channels_listbox);
     for ch in &ctx.channels {
@@ -553,10 +629,11 @@ unsafe fn refresh_epg_list(gtk: &GtkApi, ctx: &mut LinuxGuiContext) {
         return;
     };
     let now = unix_now();
-    ctx.schedule = ctx
-        .store
-        .list_channel_programmes(cid, now - 3 * 86_400, now + 2 * 86_400, now)
-        .unwrap_or_default();
+    if let Ok(guard) = ctx.store.lock() {
+        ctx.schedule = guard
+            .list_channel_programmes(cid, now - 3 * 86_400, now + 2 * 86_400, now)
+            .unwrap_or_default();
+    }
     for p in &ctx.schedule {
         let tag = if p.is_live {
             "[LIVE] "
@@ -573,11 +650,23 @@ unsafe fn refresh_epg_list(gtk: &GtkApi, ctx: &mut LinuxGuiContext) {
     }
 }
 
-unsafe fn play_channel_at(gtk: &GtkApi, ctx: &mut LinuxGuiContext, idx: usize) {
-    let Some(ch) = ctx.channels.get(idx).cloned() else { return };
+unsafe fn play_channel_record(
+    gtk: &GtkApi,
+    ctx: &mut LinuxGuiContext,
+    ch: ChannelRecord,
+    route_override: Option<usize>,
+) {
     ctx.selected_channel_id = Some(ch.id);
-    let routes = ctx.store.get_channel_streams(ch.id).unwrap_or_default();
-    let r_idx = ch.preferred_stream_idx.min(routes.len().saturating_sub(1));
+    let routes = ctx
+        .store
+        .lock()
+        .ok()
+        .and_then(|g| g.get_channel_streams(ch.id).ok())
+        .unwrap_or_default();
+    let r_idx = route_override
+        .unwrap_or(ch.preferred_stream_idx)
+        .min(routes.len().saturating_sub(1));
+    ctx.active_route_idx = r_idx;
     let (url, ua, rf) = if let Some(r) = routes.get(r_idx) {
         (r.url.clone(), r.user_agent.clone(), r.referer.clone())
     } else {
@@ -590,8 +679,77 @@ unsafe fn play_channel_at(gtk: &GtkApi, ctx: &mut LinuxGuiContext, idx: usize) {
     if let Ok(cs) = CString::new(format!("Playing: {} ({})", ch.name, ch.group_name)) {
         (gtk.gtk_label_set_text)(ctx.now_label, cs.as_ptr());
     }
+    ctx.is_playing = true;
     ctx.player.play(url, ua, rf);
     refresh_epg_list(gtk, ctx);
+}
+
+unsafe fn play_channel_at(gtk: &GtkApi, ctx: &mut LinuxGuiContext, idx: usize) {
+    let Some(ch) = ctx.channels.get(idx).cloned() else { return };
+    play_channel_record(gtk, ctx, ch, None);
+}
+
+unsafe fn import_source_string(ctx: &mut LinuxGuiContext, name_hint: &str, input: &str) {
+    if let Some(rest) = input.strip_prefix("xtream://") {
+        if let Some((creds, host)) = rest.split_once('@') {
+            if let Some((usr, pwd)) = creds.split_once(':') {
+                let srv = format!("http://{}", host);
+                import_xtream_linux(ctx, name_hint, &srv, usr, pwd);
+            }
+        }
+    } else if input.starts_with("http://") || input.starts_with("https://") {
+        if let Ok(bytes) = http_get_bytes(input, None, None, 30_000) {
+            if input.ends_with(".xml") || input.ends_with(".xml.gz") {
+                if let Ok(mut g) = ctx.store.lock() {
+                    let _ = g.import_epg_bytes(&bytes, unix_now() - 7 * 86_400);
+                }
+            } else {
+                let text = String::from_utf8_lossy(&bytes);
+                let maybe_epg = ctx
+                    .store
+                    .lock()
+                    .ok()
+                    .and_then(|mut g| g.import_playlist_text(None, name_hint, Some(input), &text).ok())
+                    .and_then(|sum| sum.epg_url);
+                if let Some(epg_u) = maybe_epg {
+                    if let Ok(epg_b) = http_get_bytes(&epg_u, None, None, 35_000) {
+                        if let Ok(mut g) = ctx.store.lock() {
+                            let _ = g.import_epg_bytes(&epg_b, unix_now() - 7 * 86_400);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn import_xtream_linux(ctx: &mut LinuxGuiContext, name: &str, srv: &str, usr: &str, pwd: &str) {
+    if let Ok((a_u, c_u, s_u, x_u)) = build_xtream_api_urls(srv, usr, pwd) {
+        let auth = http_get_bytes(&a_u, None, None, 20_000)
+            .ok()
+            .map(|b| String::from_utf8_lossy(&b).into_owned());
+        let cats = http_get_bytes(&c_u, None, None, 25_000)
+            .map(|b| String::from_utf8_lossy(&b).into_owned())
+            .unwrap_or_else(|_| "[]".to_string());
+        if let Ok(s_bytes) = http_get_bytes(&s_u, None, None, 35_000) {
+            let streams = String::from_utf8_lossy(&s_bytes);
+            let ok = ctx
+                .store
+                .lock()
+                .map(|mut g| {
+                    g.import_xtream_json(None, name, srv, usr, pwd, auth.as_deref(), &cats, &streams)
+                        .is_ok()
+                })
+                .unwrap_or(false);
+            if ok {
+                if let Ok(epg_b) = http_get_bytes(&x_u, None, None, 35_000) {
+                    if let Ok(mut g) = ctx.store.lock() {
+                        let _ = g.import_epg_bytes(&epg_b, unix_now() - 7 * 86_400);
+                    }
+                }
+            }
+        }
+    }
 }
 
 unsafe extern "C" fn on_import_clicked(_btn: *mut GtkWidget, user_data: *mut c_void) {
@@ -605,64 +763,20 @@ unsafe extern "C" fn on_import_clicked(_btn: *mut GtkWidget, user_data: *mut c_v
     if input.is_empty() {
         return;
     }
-
-    if let Some(rest) = input.strip_prefix("xtream://") {
-        if let Some((creds, host)) = rest.split_once('@') {
-            if let Some((usr, pwd)) = creds.split_once(':') {
-                let srv = format!("http://{}", host);
-                if let Ok((a_u, c_u, s_u, x_u)) = build_xtream_api_urls(&srv, usr, pwd) {
-                    let auth = http_get_bytes(&a_u, None, None, 20_000)
-                        .ok()
-                        .map(|b| String::from_utf8_lossy(&b).into_owned());
-                    let cats = http_get_bytes(&c_u, None, None, 25_000)
-                        .map(|b| String::from_utf8_lossy(&b).into_owned())
-                        .unwrap_or_else(|_| "[]".to_string());
-                    if let Ok(s_bytes) = http_get_bytes(&s_u, None, None, 35_000) {
-                        let streams = String::from_utf8_lossy(&s_bytes);
-                        if ctx
-                            .store
-                            .import_xtream_json(
-                                None,
-                                "Xtream IPTV",
-                                &srv,
-                                usr,
-                                pwd,
-                                auth.as_deref(),
-                                &cats,
-                                &streams,
-                            )
-                            .is_ok()
-                        {
-                            if let Ok(epg_b) = http_get_bytes(&x_u, None, None, 35_000) {
-                                let _ = ctx.store.import_epg_bytes(&epg_b, unix_now() - 7 * 86_400);
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    } else if input.starts_with("http://") || input.starts_with("https://") {
-        if let Ok(bytes) = http_get_bytes(&input, None, None, 30_000) {
-            if input.ends_with(".xml") || input.ends_with(".xml.gz") {
-                let _ = ctx.store.import_epg_bytes(&bytes, unix_now() - 7 * 86_400);
-            } else {
-                let text = String::from_utf8_lossy(&bytes);
-                if let Ok(sum) = ctx
-                    .store
-                    .import_playlist_text(None, "Linux Playlist", Some(&input), &text)
-                {
-                    if let Some(epg_u) = sum.epg_url.as_deref() {
-                        if let Ok(epg_b) = http_get_bytes(epg_u, None, None, 35_000) {
-                            let _ = ctx.store.import_epg_bytes(&epg_b, unix_now() - 7 * 86_400);
-                        }
-                    }
-                }
-            }
-        }
-    }
-
+    import_source_string(ctx, "Linux Playlist", &input);
     (gtk.gtk_editable_set_text)(ctx.import_entry, CString::new("").unwrap().as_ptr());
     refresh_all_lists(gtk, ctx);
+}
+
+unsafe extern "C" fn on_mcp_toggle_clicked(_btn: *mut GtkWidget, user_data: *mut c_void) {
+    let Ok(gtk) = GtkApi::get() else { return };
+    let ctx = &mut *(user_data as *mut LinuxGuiContext);
+    set_linux_mcp_enabled(ctx, !ctx.mcp_enabled);
+    if !ctx.mcp_button.is_null() {
+        if let Ok(cs) = CString::new(mcp_button_text(ctx)) {
+            (gtk.gtk_button_set_label)(ctx.mcp_button, cs.as_ptr());
+        }
+    }
 }
 
 unsafe extern "C" fn on_search_changed(entry: *mut GtkWidget, user_data: *mut c_void) {
@@ -725,6 +839,7 @@ unsafe extern "C" fn on_epg_row_activated(
                 if let Ok(cs) = CString::new(format!("Catch-up Replay: {}", prog.title)) {
                     (gtk.gtk_label_set_text)(ctx.now_label, cs.as_ptr());
                 }
+                ctx.is_playing = true;
                 ctx.player.play(cu_url, None, None);
             }
         }
@@ -733,7 +848,8 @@ unsafe extern "C" fn on_epg_row_activated(
 
 unsafe extern "C" fn on_play_pause_clicked(_btn: *mut GtkWidget, user_data: *mut c_void) {
     let ctx = &mut *(user_data as *mut LinuxGuiContext);
-    ctx.player.toggle_pause();
+    let paused = ctx.player.toggle_pause();
+    ctx.is_playing = !paused;
 }
 
 unsafe extern "C" fn on_prev_clicked(_btn: *mut GtkWidget, user_data: *mut c_void) {
@@ -769,14 +885,203 @@ unsafe extern "C" fn on_fav_clicked(_btn: *mut GtkWidget, user_data: *mut c_void
     let ctx = &mut *(user_data as *mut LinuxGuiContext);
     let Some(cid) = ctx.selected_channel_id else { return };
     if let Some(ch) = ctx.channels.iter().find(|c| c.id == cid) {
-        let _ = ctx.store.set_favorite(cid, !ch.is_favorite);
+        if let Ok(guard) = ctx.store.lock() {
+            let _ = guard.set_favorite(cid, !ch.is_favorite);
+        }
         refresh_channels_list(gtk, ctx);
+    }
+}
+
+unsafe fn drain_linux_mcp_commands(gtk: &GtkApi, ctx: &mut LinuxGuiContext) {
+    let raw_json = match &ctx.mcp_server {
+        Some(srv) => srv.poll_commands_json(),
+        None => return,
+    };
+
+    if raw_json != "[]" {
+        if let Ok(parsed) = ferrite_core::json::parse_json(&raw_json) {
+            if let Some(arr) = parsed.as_array() {
+                for item in arr {
+                    let Some(obj) = item.as_object() else { continue };
+                    let Some(cmd) = obj.get("cmd").and_then(|v| v.as_str()) else { continue };
+                    match cmd {
+                        "play_channel" => {
+                            if let Some(cid) = obj.get("channelId").and_then(|v| v.as_flexible_i64()) {
+                                let r_idx = obj
+                                    .get("routeIndex")
+                                    .and_then(|v| v.as_flexible_i64())
+                                    .map(|i| i.max(0) as usize);
+                                let ch_opt = ctx
+                                    .channels
+                                    .iter()
+                                    .find(|c| c.id == cid)
+                                    .cloned()
+                                    .or_else(|| {
+                                        ctx.store
+                                            .lock()
+                                            .ok()
+                                            .and_then(|g| g.get_channel_by_id(cid).ok().flatten())
+                                    });
+                                if let Some(ch) = ch_opt {
+                                    play_channel_record(gtk, ctx, ch, r_idx);
+                                }
+                            }
+                        }
+                        "playback_control" => {
+                            match obj.get("action").and_then(|v| v.as_str()) {
+                                Some("play") => {
+                                    if !ctx.is_playing {
+                                        let paused = ctx.player.toggle_pause();
+                                        ctx.is_playing = !paused;
+                                    }
+                                }
+                                Some("pause") => {
+                                    if ctx.is_playing {
+                                        let paused = ctx.player.toggle_pause();
+                                        ctx.is_playing = !paused;
+                                    }
+                                }
+                                Some("toggle_play_pause") => {
+                                    let paused = ctx.player.toggle_pause();
+                                    ctx.is_playing = !paused;
+                                }
+                                Some("stop") => {
+                                    ctx.is_playing = false;
+                                    ctx.player.stop();
+                                }
+                                Some("next_channel") => {
+                                    on_next_clicked(ptr::null_mut(), ctx as *mut LinuxGuiContext as *mut c_void);
+                                }
+                                Some("previous_channel") => {
+                                    on_prev_clicked(ptr::null_mut(), ctx as *mut LinuxGuiContext as *mut c_void);
+                                }
+                                Some("return_to_live") => {
+                                    if let Some(cid) = ctx.selected_channel_id {
+                                        if let Some(ch) = ctx.channels.iter().find(|c| c.id == cid).cloned() {
+                                            play_channel_record(gtk, ctx, ch, Some(ctx.active_route_idx));
+                                        }
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                        "set_options" => {
+                            if let Some(hud) = obj.get("showDiagnosticsHud").and_then(|v| v.as_bool()) {
+                                ctx.show_hud = hud;
+                            }
+                            if let Some(r_idx) = obj.get("routeIndex").and_then(|v| v.as_flexible_i64()) {
+                                if let Some(cid) = ctx.selected_channel_id {
+                                    if let Some(ch) = ctx.channels.iter().find(|c| c.id == cid).cloned() {
+                                        play_channel_record(gtk, ctx, ch, Some(r_idx.max(0) as usize));
+                                    }
+                                }
+                            }
+                        }
+                        "play_catchup" => {
+                            if let Some(cu_url) = obj.get("catchupUrl").and_then(|v| v.as_str()) {
+                                let title = obj.get("title").and_then(|v| v.as_str()).unwrap_or("Catch-up");
+                                if let Ok(cs) = CString::new(format!("Catch-up Replay: {}", title)) {
+                                    (gtk.gtk_label_set_text)(ctx.now_label, cs.as_ptr());
+                                }
+                                ctx.is_playing = true;
+                                ctx.player.play(cu_url.to_string(), None, None);
+                            }
+                        }
+                        "import_m3u_url" => {
+                            if let Some(url) = obj.get("url").and_then(|v| v.as_str()) {
+                                let name = obj.get("name").and_then(|v| v.as_str()).unwrap_or("MCP Playlist");
+                                import_source_string(ctx, name, url);
+                                if let Some(eu) = obj.get("epgUrl").and_then(|v| v.as_str()) {
+                                    import_source_string(ctx, "EPG", eu);
+                                }
+                                refresh_all_lists(gtk, ctx);
+                            }
+                        }
+                        "import_xtream" => {
+                            if let (Some(srv), Some(usr), Some(pwd)) = (
+                                obj.get("serverUrl").and_then(|v| v.as_str()),
+                                obj.get("username").and_then(|v| v.as_str()),
+                                obj.get("password").and_then(|v| v.as_str()),
+                            ) {
+                                let name = obj.get("name").and_then(|v| v.as_str()).unwrap_or("Xtream IPTV");
+                                import_xtream_linux(ctx, name, srv, usr, pwd);
+                                refresh_all_lists(gtk, ctx);
+                            }
+                        }
+                        "sync_epg_url" => {
+                            if let Some(url) = obj.get("url").and_then(|v| v.as_str()) {
+                                import_source_string(ctx, "EPG", url);
+                                refresh_all_lists(gtk, ctx);
+                            }
+                        }
+                        "reload_catalog" => {
+                            refresh_all_lists(gtk, ctx);
+                        }
+                        "apply_settings" => {
+                            if let Some(st) = obj.get("settings").and_then(|v| v.as_object()) {
+                                if let Some(hud) = st.get("showDiagnosticsHud").and_then(|v| v.as_bool()) {
+                                    ctx.show_hud = hud;
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+    }
+
+    if let Some(srv) = &ctx.mcp_server {
+        let cur_ch = ctx
+            .selected_channel_id
+            .and_then(|cid| ctx.channels.iter().find(|c| c.id == cid));
+        let (eng, br, res) = ctx
+            .player
+            .hud
+            .lock()
+            .map(|h| {
+                (
+                    h.engine_label.clone(),
+                    h.bitrate_mbps,
+                    if h.video_summary.is_empty() {
+                        None
+                    } else {
+                        Some(h.video_summary.clone())
+                    },
+                )
+            })
+            .unwrap_or_else(|_| ("IDLE".to_string(), 0.0, None));
+
+        let snap = McpPlayerSnapshot {
+            is_playing: ctx.is_playing,
+            is_muted: false,
+            volume: 1.0,
+            engine_preference: "auto".to_string(),
+            active_engine: eng,
+            is_multiview: false,
+            focused_slot: 0,
+            show_diagnostics_hud: ctx.show_hud,
+            show_epg: true,
+            current_channel_id: cur_ch.map(|c| c.id),
+            current_channel_name: cur_ch.map(|c| c.name.clone()),
+            current_group_name: cur_ch.map(|c| c.group_name.clone()),
+            current_stream_url: cur_ch.map(|c| c.active_url.clone()),
+            active_route_idx: ctx.active_route_idx,
+            catchup_title: None,
+            bitrate_mbps: br,
+            resolution: res,
+        };
+        let mut status_json = String::new();
+        snap.to_json(&mut status_json);
+        srv.update_player_status_json(&status_json);
     }
 }
 
 unsafe extern "C" fn on_ui_tick(user_data: *mut c_void) -> c_int {
     let Ok(gtk) = GtkApi::get() else { return 1 };
     let ctx = &mut *(user_data as *mut LinuxGuiContext);
+
+    drain_linux_mcp_commands(gtk, ctx);
 
     if let Ok(mut slot) = ctx.player.pending_paintable.lock() {
         if let Some(raw_ptr) = slot.take() {

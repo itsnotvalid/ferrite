@@ -135,6 +135,22 @@ public struct TvOSLivingRoomView: View {
                     Label("Stats HUD", systemImage: "waveform.path.ecg.rectangle")
                 }
 
+                Button {
+                    viewModel.toggleMcpServer()
+                } label: {
+                    Label(
+                        viewModel.isMcpEnabled ? "MCP Server: ON" : "MCP Server: OFF",
+                        systemImage: viewModel.isMcpEnabled ? "antenna.radiowaves.left.and.right" : "antenna.radiowaves.left.and.right.slash"
+                    )
+                }
+
+                if viewModel.isMcpEnabled {
+                    Text(viewModel.mcpEndpointURL)
+                        .font(.caption2.monospaced())
+                        .foregroundStyle(.green)
+                        .lineLimit(1)
+                }
+
                 if viewModel.player.currentChannel != nil {
                     Button {
                         isGuideOverlayVisible = false

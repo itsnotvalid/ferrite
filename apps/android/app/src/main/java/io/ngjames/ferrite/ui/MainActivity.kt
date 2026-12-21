@@ -6,6 +6,8 @@ package io.ngjames.ferrite.ui
 import android.app.AlertDialog
 import android.app.PictureInPictureParams
 import android.app.UiModeManager
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.content.res.Configuration
@@ -30,6 +32,7 @@ import android.view.ViewGroup.LayoutParams.MATCH_PARENT
 import android.view.ViewGroup.LayoutParams.WRAP_CONTENT
 import android.widget.ArrayAdapter
 import android.widget.Button
+import android.widget.CheckBox
 import android.widget.EditText
 import android.widget.FrameLayout
 import android.widget.LinearLayout
@@ -50,6 +53,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
+import org.json.JSONObject
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -72,6 +76,8 @@ class MainActivity : AppCompatActivity() {
     private var isTelevision: Boolean = false
     private var isGuideVisible: Boolean = true
     private var showHud: Boolean = true
+    private var mcpAllowLan: Boolean = false
+    private var mcpConfiguredPort: Int = 9876
 
     private var activeGroupFilter: String? = null
     private var favoritesOnly: Boolean = false
@@ -87,6 +93,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var numericZapBadge: TextView
     private lateinit var groupListView: ListView
     private lateinit var channelListView: ListView
+    private var mcpActionButton: Button? = null
 
     private val numericBuffer = StringBuilder()
     private val mainHandler = Handler(Looper.getMainLooper())
@@ -96,6 +103,15 @@ class MainActivity : AppCompatActivity() {
         numericZapBadge.visibility = View.GONE
         if (num != null && num in 1..channels.size) {
             playChannel(channels[num - 1], hideGuideOnSelect = isTelevision)
+        }
+    }
+
+    private val mcpPollRunnable = object : Runnable {
+        override fun run() {
+            if (!catalog.isMcpRunning) return
+            drainMcpCommands()
+            pushMcpStatus()
+            mainHandler.postDelayed(this, 250L)
         }
     }
 
@@ -124,11 +140,26 @@ class MainActivity : AppCompatActivity() {
             }
         }
 
+        val settings = runCatching { catalog.getSettings() }.getOrNull()
+        if (settings != null) {
+            showHud = settings.showDiagnosticsHud
+            player.volumeLevel = settings.defaultVolume
+            mcpConfiguredPort = settings.mcpPort
+            mcpAllowLan = if (isTelevision) true else settings.mcpAllowLan
+        } else if (isTelevision) {
+            mcpAllowLan = true
+        }
+
         setContentView(buildRootLayout())
         reloadCatalogAndUi()
+
+        if (settings?.mcpEnabled == true) {
+            setMcpServerEnabled(true, persist = false)
+        }
     }
 
     override fun onDestroy() {
+        mainHandler.removeCallbacks(mcpPollRunnable)
         lanServer?.stop()
         player.stop()
         catalog.close()
@@ -337,6 +368,11 @@ class MainActivity : AppCompatActivity() {
             showHud = !showHud
             renderHud(player.telemetry, null)
         })
+        val mcpBtn = makeActionButton(if (catalog.isMcpRunning) "MCP ●" else "MCP") {
+            showMcpServerDialog()
+        }
+        mcpActionButton = mcpBtn
+        actionRow.addView(mcpBtn)
         if (!isTelevision && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             actionRow.addView(makeActionButton("PiP") { enterPip() })
         }
@@ -660,6 +696,254 @@ class MainActivity : AppCompatActivity() {
             }
             .setNegativeButton("Close", null)
             .show()
+    }
+
+    // MARK: - Embedded Model Context Protocol (MCP) Server Menu & Command Loop
+
+    private fun showMcpServerDialog() {
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(20), dp(14), dp(20), dp(8))
+        }
+
+        val statusLabel = TextView(this).apply {
+            textSize = 13f
+            typeface = Typeface.MONOSPACE
+            text = if (catalog.isMcpRunning) {
+                "Active Endpoint:\n${catalog.mcpEndpointUrl}"
+            } else {
+                "Status: Stopped (port $mcpConfiguredPort)"
+            }
+        }
+
+        val enableCheck = CheckBox(this).apply {
+            text = "Enable MCP Server (:$mcpConfiguredPort)"
+            isChecked = catalog.isMcpRunning
+        }
+
+        val lanCheck = CheckBox(this).apply {
+            text = "Allow LAN Connections (control from Mac/PC)"
+            isChecked = mcpAllowLan
+        }
+
+        enableCheck.setOnCheckedChangeListener { _, checked ->
+            mcpAllowLan = lanCheck.isChecked
+            setMcpServerEnabled(checked, persist = true)
+            statusLabel.text = if (catalog.isMcpRunning) {
+                "Active Endpoint:\n${catalog.mcpEndpointUrl}"
+            } else {
+                "Status: Stopped (port $mcpConfiguredPort)"
+            }
+        }
+
+        lanCheck.setOnCheckedChangeListener { _, allowLan ->
+            mcpAllowLan = allowLan
+            runCatching { catalog.updateSettings("{\"mcpAllowLan\":$allowLan}") }
+            if (catalog.isMcpRunning) {
+                setMcpServerEnabled(true, persist = true)
+                statusLabel.text = "Active Endpoint:\n${catalog.mcpEndpointUrl}"
+            }
+        }
+
+        box.addView(enableCheck)
+        box.addView(lanCheck)
+        box.addView(statusLabel)
+
+        AlertDialog.Builder(this)
+            .setTitle("MCP Server")
+            .setView(box)
+            .setNeutralButton("Copy URL") { _, _ ->
+                val url = catalog.mcpEndpointUrl
+                val cb = getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+                cb?.setPrimaryClip(ClipData.newPlainText("Ferrite MCP URL", url))
+                Toast.makeText(this, "Copied $url", Toast.LENGTH_SHORT).show()
+            }
+            .setPositiveButton("Done", null)
+            .show()
+    }
+
+    private fun setMcpServerEnabled(enabled: Boolean, persist: Boolean) {
+        mainHandler.removeCallbacks(mcpPollRunnable)
+        if (enabled) {
+            val ok = catalog.startMcpServer(port = mcpConfiguredPort, allowLan = mcpAllowLan)
+            if (ok) {
+                mcpActionButton?.text = "MCP ●"
+                if (persist) {
+                    runCatching {
+                        catalog.updateSettings("{\"mcpEnabled\":true,\"mcpAllowLan\":$mcpAllowLan}")
+                    }
+                }
+                pushMcpStatus()
+                mainHandler.postDelayed(mcpPollRunnable, 250L)
+            } else {
+                mcpActionButton?.text = "MCP"
+                Toast.makeText(this, "Failed to bind MCP server on port $mcpConfiguredPort", Toast.LENGTH_LONG).show()
+            }
+        } else {
+            catalog.stopMcpServer()
+            mcpActionButton?.text = "MCP"
+            if (persist) {
+                runCatching { catalog.updateSettings("{\"mcpEnabled\":false}") }
+            }
+        }
+    }
+
+    private fun pushMcpStatus() {
+        if (!catalog.isMcpRunning) return
+        val ch = player.currentChannel
+        val t = player.telemetry
+        val status = JSONObject().apply {
+            put("isPlaying", player.isPlaying)
+            put("isMuted", player.isMuted)
+            put("volume", player.volumeLevel.toDouble())
+            put(
+                "enginePreference",
+                when (player.engineMode) {
+                    HybridAndroidPlayer.EngineMode.FORCE_RUST -> "rust"
+                    HybridAndroidPlayer.EngineMode.FORCE_EXOPLAYER -> "native_fallback"
+                    HybridAndroidPlayer.EngineMode.AUTO_HYBRID -> "auto"
+                }
+            )
+            put("activeEngine", t.engineName)
+            put("multiViewEnabled", false)
+            put("focusedSlot", 0)
+            put("showDiagnosticsHud", showHud)
+            put("showEpg", isGuideVisible)
+            put("currentChannelId", ch?.id ?: JSONObject.NULL)
+            put("currentChannelName", ch?.name ?: JSONObject.NULL)
+            put("currentGroupName", ch?.groupName ?: JSONObject.NULL)
+            put("currentStreamUrl", ch?.activeUrl ?: JSONObject.NULL)
+            put("activeRouteIndex", player.activeRouteIdx)
+            put("bitrateMbps", t.bitrateMbps)
+            if (t.width > 0 && t.height > 0) {
+                put("resolution", "${t.width}x${t.height}")
+            }
+        }
+        catalog.updateMcpStatus(status.toString())
+    }
+
+    private fun drainMcpCommands() {
+        val arr = runCatching { catalog.pollMcpCommands() }.getOrNull() ?: return
+        for (i in 0 until arr.length()) {
+            val obj = arr.optJSONObject(i) ?: continue
+            when (obj.optString("cmd")) {
+                "play_channel" -> {
+                    val cid = obj.optLong("channelId", 0L)
+                    if (cid > 0L) {
+                        val routeIdx = if (obj.has("routeIndex") && !obj.isNull("routeIndex")) obj.optInt("routeIndex") else null
+                        val found = channels.firstOrNull { it.id == cid }
+                            ?: catalog.listChannels().firstOrNull { it.id == cid }
+                        if (found != null) {
+                            player.playChannel(found, catalog.getStreams(found.id), routeIndex = routeIdx)
+                        }
+                    }
+                }
+                "playback_control" -> {
+                    when (obj.optString("action")) {
+                        "play" -> if (!player.isPlaying) player.togglePlayPause()
+                        "pause" -> if (player.isPlaying) player.togglePlayPause()
+                        "toggle_play_pause" -> player.togglePlayPause()
+                        "stop" -> player.stop()
+                        "next_channel" -> zapRelative(1)
+                        "previous_channel" -> zapRelative(-1)
+                        "return_to_live" -> player.currentChannel?.let { playChannel(it, hideGuideOnSelect = false) }
+                        "toggle_pip" -> enterPip()
+                    }
+                }
+                "set_audio" -> {
+                    if (obj.has("volume") && !obj.isNull("volume")) {
+                        player.volumeLevel = obj.optDouble("volume", 1.0).toFloat()
+                    }
+                    if (obj.has("muted") && !obj.isNull("muted")) {
+                        player.isMuted = obj.optBoolean("muted")
+                    }
+                }
+                "set_options" -> {
+                    if (obj.has("enginePreference") && !obj.isNull("enginePreference")) {
+                        player.engineMode = when (obj.optString("enginePreference").lowercase(Locale.US)) {
+                            "rust", "force_rust" -> HybridAndroidPlayer.EngineMode.FORCE_RUST
+                            "native_fallback", "exoplayer" -> HybridAndroidPlayer.EngineMode.FORCE_EXOPLAYER
+                            else -> HybridAndroidPlayer.EngineMode.AUTO_HYBRID
+                        }
+                    }
+                    if (obj.has("routeIndex") && !obj.isNull("routeIndex")) {
+                        val rIdx = obj.optInt("routeIndex", 0)
+                        player.currentChannel?.let { ch ->
+                            player.playChannel(ch, catalog.getStreams(ch.id), routeIndex = rIdx)
+                        }
+                    }
+                    if (obj.has("showDiagnosticsHud") && !obj.isNull("showDiagnosticsHud")) {
+                        showHud = obj.optBoolean("showDiagnosticsHud")
+                        renderHud(player.telemetry, null)
+                    }
+                    if (obj.has("showEpg") && !obj.isNull("showEpg")) {
+                        val wantGuide = obj.optBoolean("showEpg")
+                        if (wantGuide != isGuideVisible) toggleGuideOverlay()
+                    }
+                }
+                "play_catchup" -> {
+                    val cid = obj.optLong("channelId", 0L)
+                    val cuUrl = obj.optString("catchupUrl", "")
+                    if (cid > 0L && cuUrl.isNotEmpty()) {
+                        val found = channels.firstOrNull { it.id == cid }
+                            ?: catalog.listChannels().firstOrNull { it.id == cid }
+                        if (found != null) {
+                            player.playChannel(found, catalog.getStreams(found.id), overrideUrl = cuUrl)
+                        }
+                    }
+                }
+                "import_m3u_url" -> {
+                    val url = obj.optString("url", "")
+                    val name = obj.optString("name", "MCP Playlist").ifEmpty { "MCP Playlist" }
+                    val epg = if (obj.isNull("epgUrl")) "" else obj.optString("epgUrl", "")
+                    if (url.isNotEmpty()) {
+                        uiScope.launch {
+                            runCatching {
+                                val sum = catalog.importPlaylistUrl(name = name, url = url)
+                                val targetEpg = epg.ifEmpty { sum.epgUrl ?: "" }
+                                if (targetEpg.isNotEmpty()) catalog.syncEpgUrl(targetEpg)
+                                reloadCatalogAndUi()
+                            }
+                        }
+                    }
+                }
+                "import_xtream" -> {
+                    val srv = obj.optString("serverUrl", "")
+                    val usr = obj.optString("username", "")
+                    val pwd = obj.optString("password", "")
+                    val name = obj.optString("name", "Xtream IPTV").ifEmpty { "Xtream IPTV" }
+                    if (srv.isNotEmpty() && usr.isNotEmpty()) {
+                        uiScope.launch {
+                            runCatching {
+                                val sum = catalog.importXtreamAccount(name = name, serverUrl = srv, username = usr, password = pwd)
+                                sum.epgUrl?.let { catalog.syncEpgUrl(it) }
+                                reloadCatalogAndUi()
+                            }
+                        }
+                    }
+                }
+                "sync_epg_url" -> {
+                    val url = obj.optString("url", "")
+                    if (url.isNotEmpty()) {
+                        uiScope.launch {
+                            runCatching {
+                                catalog.syncEpgUrl(url)
+                                reloadCatalogAndUi()
+                            }
+                        }
+                    }
+                }
+                "reload_catalog" -> reloadCatalogAndUi()
+                "apply_settings" -> {
+                    val st = obj.optJSONObject("settings")
+                    if (st != null) {
+                        player.volumeLevel = st.optDouble("defaultVolume", player.volumeLevel.toDouble()).toFloat()
+                        showHud = st.optBoolean("showDiagnosticsHud", showHud)
+                        renderHud(player.telemetry, null)
+                    }
+                }
+            }
+        }
     }
 
     private fun makeActionButton(title: String, onClick: () -> Unit): Button =

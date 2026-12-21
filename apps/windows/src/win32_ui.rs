@@ -14,7 +14,7 @@ use std::sync::{Arc, Mutex};
 use ferrite_core::build_xtream_api_urls;
 
 use crate::state::{
-    compute_workspace_layout, RectI32, SidebarFilter, WinAppState, WinPlaybackHud,
+    compute_workspace_layout, RectI32, SidebarFilter, WinAppState, WinMcpEffect, WinPlaybackHud,
 };
 use crate::win32_media::WinHybridMediaController;
 use crate::win32_net::http_get_bytes;
@@ -48,17 +48,34 @@ const WM_PAINT: UINT = 0x000F;
 const WM_ERASEBKGND: UINT = 0x0014;
 const WM_KEYDOWN: UINT = 0x0100;
 const WM_CHAR: UINT = 0x0102;
+const WM_COMMAND: UINT = 0x0111;
 const WM_TIMER: UINT = 0x0113;
 const WM_LBUTTONDOWN: UINT = 0x0201;
 const WM_MOUSEWHEEL: UINT = 0x020A;
 
+const MF_STRING: UINT = 0x0000;
+const MF_CHECKED: UINT = 0x0008;
+const MF_UNCHECKED: UINT = 0x0000;
+const MF_POPUP: UINT = 0x0010;
+const MF_BYCOMMAND: UINT = 0x0000;
+
+const IDM_IMPORT_CLIPBOARD: usize = 1001;
+const IDM_PLAY_PAUSE: usize = 2001;
+const IDM_TOGGLE_EPG: usize = 2002;
+const IDM_TOGGLE_HUD: usize = 2003;
+const IDM_TOGGLE_MULTIVIEW: usize = 2004;
+const IDM_TOGGLE_FULLSCREEN: usize = 2005;
+const IDM_MCP_TOGGLE: usize = 3001;
+const IDM_MCP_ALLOW_LAN: usize = 3002;
+
 const VK_BACK: WPARAM = 0x08;
 const VK_RETURN: WPARAM = 0x0D;
+const VK_SHIFT: i32 = 0x10;
+const VK_CONTROL: i32 = 0x11;
 const VK_ESCAPE: WPARAM = 0x1B;
 const VK_SPACE: WPARAM = 0x20;
 const VK_UP: WPARAM = 0x26;
 const VK_DOWN: WPARAM = 0x28;
-const VK_CONTROL: i32 = 0x11;
 const VK_F11: WPARAM = 0x7A;
 
 const IDC_ARROW: *const u16 = 32512 as *const u16;
@@ -179,6 +196,12 @@ extern "system" {
     fn OpenClipboard(h_wnd_new_owner: HWND) -> BOOL;
     fn CloseClipboard() -> BOOL;
     fn GetClipboardData(u_format: UINT) -> *mut c_void;
+    fn CreateMenu() -> HMENU;
+    fn CreatePopupMenu() -> HMENU;
+    fn AppendMenuW(h_menu: HMENU, u_flags: UINT, u_id_new_item: usize, lp_new_item: *const u16) -> BOOL;
+    fn SetMenu(h_wnd: HWND, h_menu: HMENU) -> BOOL;
+    fn CheckMenuItem(h_menu: HMENU, u_id_check_item: UINT, u_check: UINT) -> DWORD;
+    fn DrawMenuBar(h_wnd: HWND) -> BOOL;
 }
 
 #[link(name = "gdi32")]
@@ -272,11 +295,13 @@ struct WinRuntime {
     app: WinAppState,
     shared_hud: Arc<Mutex<WinPlaybackHud>>,
     media: WinHybridMediaController,
+    menu_bar: HMENU,
     font_title: HFONT,
     font_body: HFONT,
     font_bold: HFONT,
     font_mono: HFONT,
     add_btn_rect: RectI32,
+    mcp_btn_rect: RectI32,
 }
 
 static mut GLOBAL_RUNTIME: *mut WinRuntime = ptr::null_mut();
@@ -288,6 +313,80 @@ fn default_windows_db_path() -> Option<PathBuf> {
     let dir = base.join("Ferrite");
     let _ = std::fs::create_dir_all(&dir);
     Some(dir.join("catalog.db"))
+}
+
+unsafe fn build_main_menu_bar() -> HMENU {
+    let bar = CreateMenu();
+
+    let sources_menu = CreatePopupMenu();
+    AppendMenuW(
+        sources_menu,
+        MF_STRING,
+        IDM_IMPORT_CLIPBOARD,
+        wide_nul("Import Source / EPG from Clipboard\tCtrl+O").as_ptr(),
+    );
+    AppendMenuW(bar, MF_POPUP, sources_menu as usize, wide_nul("&Sources").as_ptr());
+
+    let playback_menu = CreatePopupMenu();
+    AppendMenuW(
+        playback_menu,
+        MF_STRING,
+        IDM_PLAY_PAUSE,
+        wide_nul("Play / Pause\tSpace").as_ptr(),
+    );
+    AppendMenuW(
+        playback_menu,
+        MF_STRING,
+        IDM_TOGGLE_EPG,
+        wide_nul("Toggle Programme Guide\tCtrl+G").as_ptr(),
+    );
+    AppendMenuW(
+        playback_menu,
+        MF_STRING,
+        IDM_TOGGLE_HUD,
+        wide_nul("Toggle Diagnostics HUD\tCtrl+I").as_ptr(),
+    );
+    AppendMenuW(
+        playback_menu,
+        MF_STRING,
+        IDM_TOGGLE_MULTIVIEW,
+        wide_nul("Toggle 4-Stream Multi-View\tCtrl+M").as_ptr(),
+    );
+    AppendMenuW(
+        playback_menu,
+        MF_STRING,
+        IDM_TOGGLE_FULLSCREEN,
+        wide_nul("Toggle Fullscreen\tF11").as_ptr(),
+    );
+    AppendMenuW(bar, MF_POPUP, playback_menu as usize, wide_nul("&Playback").as_ptr());
+
+    let mcp_menu = CreatePopupMenu();
+    AppendMenuW(
+        mcp_menu,
+        MF_STRING,
+        IDM_MCP_TOGGLE,
+        wide_nul("Enable MCP Server (:9876)\tCtrl+Shift+M").as_ptr(),
+    );
+    AppendMenuW(
+        mcp_menu,
+        MF_STRING,
+        IDM_MCP_ALLOW_LAN,
+        wide_nul("Allow LAN MCP Connections").as_ptr(),
+    );
+    AppendMenuW(bar, MF_POPUP, mcp_menu as usize, wide_nul("&MCP Server").as_ptr());
+
+    bar
+}
+
+unsafe fn sync_menu_checks(hwnd: HWND, rt: &WinRuntime) {
+    if rt.menu_bar.is_null() {
+        return;
+    }
+    let mcp_flag = if rt.app.mcp_enabled { MF_CHECKED } else { MF_UNCHECKED };
+    let lan_flag = if rt.app.mcp_allow_lan { MF_CHECKED } else { MF_UNCHECKED };
+    CheckMenuItem(rt.menu_bar, IDM_MCP_TOGGLE as UINT, MF_BYCOMMAND | mcp_flag);
+    CheckMenuItem(rt.menu_bar, IDM_MCP_ALLOW_LAN as UINT, MF_BYCOMMAND | lan_flag);
+    let _ = DrawMenuBar(hwnd);
 }
 
 pub fn run_windows_app() -> Result<(), String> {
@@ -303,16 +402,19 @@ pub fn run_windows_app() -> Result<(), String> {
         let font_bold = CreateFontW(-14, 0, 0, 0, FW_SEMIBOLD, 0, 0, 0, 1, 0, 0, CLEARTYPE_QUALITY, 0, segoe.as_ptr());
         let font_body = CreateFontW(-13, 0, 0, 0, FW_REGULAR, 0, 0, 0, 1, 0, 0, CLEARTYPE_QUALITY, 0, segoe.as_ptr());
         let font_mono = CreateFontW(-12, 0, 0, 0, FW_REGULAR, 0, 0, 0, 1, 0, 0, CLEARTYPE_QUALITY, 0, consolas.as_ptr());
+        let menu_bar = build_main_menu_bar();
 
         let boxed = Box::new(WinRuntime {
             app,
             shared_hud,
             media,
+            menu_bar,
             font_title,
             font_body,
             font_bold,
             font_mono,
-            add_btn_rect: RectI32 { x: 12, y: 52, w: 186, h: 32 },
+            add_btn_rect: RectI32 { x: 12, y: 50, w: 186, h: 30 },
+            mcp_btn_rect: RectI32 { x: 12, y: 86, w: 186, h: 28 },
         });
         GLOBAL_RUNTIME = Box::into_raw(boxed);
 
@@ -347,13 +449,15 @@ pub fn run_windows_app() -> Result<(), String> {
             1360,
             840,
             ptr::null_mut(),
-            ptr::null_mut(),
+            menu_bar,
             h_inst,
             ptr::null_mut(),
         );
         if hwnd.is_null() {
             return Err("CreateWindowExW failed".to_string());
         }
+        let _ = SetMenu(hwnd, menu_bar);
+        sync_menu_checks(hwnd, &*GLOBAL_RUNTIME);
 
         let dark_on: BOOL = 1;
         let _ = DwmSetWindowAttribute(
@@ -408,6 +512,80 @@ unsafe fn read_clipboard_string(hwnd: HWND) -> Option<String> {
     out
 }
 
+fn import_xtream_blocking(
+    rt: &mut WinRuntime,
+    name: &str,
+    server: &str,
+    user: &str,
+    pass: &str,
+) {
+    if let Ok((auth_u, cats_u, streams_u, xmltv_u)) = build_xtream_api_urls(server, user, pass) {
+        let auth = http_get_bytes(&auth_u, None, None, 20_000)
+            .ok()
+            .map(|(_, b)| String::from_utf8_lossy(&b).into_owned());
+        let cats = http_get_bytes(&cats_u, None, None, 25_000)
+            .map(|(_, b)| String::from_utf8_lossy(&b).into_owned())
+            .unwrap_or_else(|_| "[]".to_string());
+        if let Ok((_, s_bytes)) = http_get_bytes(&streams_u, None, None, 35_000) {
+            let streams = String::from_utf8_lossy(&s_bytes);
+            let ok = rt
+                .app
+                .store
+                .lock()
+                .map(|mut g| {
+                    g.import_xtream_json(
+                        None,
+                        name,
+                        server,
+                        user,
+                        pass,
+                        auth.as_deref(),
+                        &cats,
+                        &streams,
+                    )
+                    .is_ok()
+                })
+                .unwrap_or(false);
+            if ok {
+                if let Ok((_, epg_bytes)) = http_get_bytes(&xmltv_u, None, None, 35_000) {
+                    if let Ok(mut g) = rt.app.store.lock() {
+                        let _ = g.import_epg_bytes(&epg_bytes, WinAppState::unix_now() - 7 * 86_400);
+                    }
+                }
+                rt.app.reload_all();
+            }
+        }
+    }
+}
+
+fn import_m3u_url_blocking(rt: &mut WinRuntime, name: &str, url: &str, extra_epg: Option<&str>) {
+    if let Ok((_, bytes)) = http_get_bytes(url, None, None, 25_000) {
+        if url.ends_with(".xml") || url.ends_with(".xml.gz") {
+            if let Ok(mut g) = rt.app.store.lock() {
+                let _ = g.import_epg_bytes(&bytes, WinAppState::unix_now() - 7 * 86_400);
+            }
+            rt.app.reload_all();
+        } else {
+            let body = String::from_utf8_lossy(&bytes);
+            let maybe_epg = rt
+                .app
+                .store
+                .lock()
+                .ok()
+                .and_then(|mut g| g.import_playlist_text(None, name, Some(url), &body).ok())
+                .and_then(|sum| sum.epg_url);
+            if let Some(epg_url) = extra_epg.map(String::from).or(maybe_epg) {
+                if let Ok((_, epg_bytes)) = http_get_bytes(&epg_url, None, None, 30_000) {
+                    if let Ok(mut g) = rt.app.store.lock() {
+                        let _ = g.import_epg_bytes(&epg_bytes, WinAppState::unix_now() - 7 * 86_400);
+                    }
+                }
+            }
+            rt.app.reload_all();
+        }
+    }
+}
+
 unsafe fn import_from_clipboard(hwnd: HWND, rt: &mut WinRuntime) {
     let Some(clip) = read_clipboard_string(hwnd) else {
         rt.app.hud.status_banner = Some("Clipboard is empty".to_string());
@@ -418,73 +596,31 @@ unsafe fn import_from_clipboard(hwnd: HWND, rt: &mut WinRuntime) {
         return;
     }
 
-    // Supports:
-    // 1. Raw `#EXTM3U` or `#genre#` playlist text
-    // 2. `xtream://username:password@host:port` quick URI
-    // 3. `http(s)://...` M3U playlist or XMLTV `.xml` / `.xml.gz` EPG URL
     if trimmed.starts_with("#EXTM3U") || trimmed.contains("#EXTINF") || trimmed.contains(",#genre#") {
-        if let Ok(sum) = rt.app.store.import_playlist_text(None, "Clipboard Playlist", None, trimmed) {
-            if let Some(epg_url) = sum.epg_url.as_deref() {
-                if let Ok((_, epg_bytes)) = http_get_bytes(epg_url, None, None, 30_000) {
-                    let _ = rt.app.store.import_epg_bytes(&epg_bytes, WinAppState::unix_now() - 7 * 86_400);
+        let maybe_epg = rt
+            .app
+            .store
+            .lock()
+            .ok()
+            .and_then(|mut g| g.import_playlist_text(None, "Clipboard Playlist", None, trimmed).ok())
+            .and_then(|sum| sum.epg_url);
+        if let Some(epg_url) = maybe_epg {
+            if let Ok((_, epg_bytes)) = http_get_bytes(&epg_url, None, None, 30_000) {
+                if let Ok(mut g) = rt.app.store.lock() {
+                    let _ = g.import_epg_bytes(&epg_bytes, WinAppState::unix_now() - 7 * 86_400);
                 }
             }
-            rt.app.reload_all();
         }
+        rt.app.reload_all();
     } else if let Some(rest) = trimmed.strip_prefix("xtream://") {
         if let Some((creds, host)) = rest.split_once('@') {
             if let Some((user, pass)) = creds.split_once(':') {
                 let server = format!("http://{}", host);
-                if let Ok((auth_u, cats_u, streams_u, xmltv_u)) = build_xtream_api_urls(&server, user, pass) {
-                    let auth = http_get_bytes(&auth_u, None, None, 20_000)
-                        .ok()
-                        .map(|(_, b)| String::from_utf8_lossy(&b).into_owned());
-                    let cats = http_get_bytes(&cats_u, None, None, 25_000)
-                        .map(|(_, b)| String::from_utf8_lossy(&b).into_owned())
-                        .unwrap_or_else(|_| "[]".to_string());
-                    if let Ok((_, s_bytes)) = http_get_bytes(&streams_u, None, None, 35_000) {
-                        let streams = String::from_utf8_lossy(&s_bytes);
-                        if rt
-                            .app
-                            .store
-                            .import_xtream_json(
-                                None,
-                                "Xtream IPTV",
-                                &server,
-                                user,
-                                pass,
-                                auth.as_deref(),
-                                &cats,
-                                &streams,
-                            )
-                            .is_ok()
-                        {
-                            if let Ok((_, epg_bytes)) = http_get_bytes(&xmltv_u, None, None, 35_000) {
-                                let _ = rt.app.store.import_epg_bytes(&epg_bytes, WinAppState::unix_now() - 7 * 86_400);
-                            }
-                            rt.app.reload_all();
-                        }
-                    }
-                }
+                import_xtream_blocking(rt, "Xtream IPTV", &server, user, pass);
             }
         }
     } else if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
-        if let Ok((_, bytes)) = http_get_bytes(trimmed, None, None, 25_000) {
-            if trimmed.ends_with(".xml") || trimmed.ends_with(".xml.gz") {
-                let _ = rt.app.store.import_epg_bytes(&bytes, WinAppState::unix_now() - 7 * 86_400);
-                rt.app.reload_all();
-            } else {
-                let body = String::from_utf8_lossy(&bytes);
-                if let Ok(sum) = rt.app.store.import_playlist_text(None, "Imported URL", Some(trimmed), &body) {
-                    if let Some(epg_url) = sum.epg_url.as_deref() {
-                        if let Ok((_, epg_bytes)) = http_get_bytes(epg_url, None, None, 30_000) {
-                            let _ = rt.app.store.import_epg_bytes(&epg_bytes, WinAppState::unix_now() - 7 * 86_400);
-                        }
-                    }
-                    rt.app.reload_all();
-                }
-            }
-        }
+        import_m3u_url_blocking(rt, "Imported URL", trimmed, None);
     }
 }
 
@@ -507,9 +643,61 @@ unsafe extern "system" fn wnd_proc(
             InvalidateRect(hwnd, ptr::null(), 0);
             0
         }
+        WM_COMMAND => {
+            let cmd_id = w_param & 0xFFFF;
+            match cmd_id {
+                IDM_IMPORT_CLIPBOARD => import_from_clipboard(hwnd, rt),
+                IDM_PLAY_PAUSE => {
+                    rt.app.is_playing = !rt.app.is_playing;
+                    rt.media.set_paused(!rt.app.is_playing);
+                }
+                IDM_TOGGLE_EPG => rt.app.show_epg = !rt.app.show_epg,
+                IDM_TOGGLE_HUD => rt.app.show_hud = !rt.app.show_hud,
+                IDM_TOGGLE_MULTIVIEW => rt.app.is_multiview = !rt.app.is_multiview,
+                IDM_TOGGLE_FULLSCREEN => rt.app.is_fullscreen = !rt.app.is_fullscreen,
+                IDM_MCP_TOGGLE => {
+                    rt.app.toggle_mcp_server();
+                    sync_menu_checks(hwnd, rt);
+                }
+                IDM_MCP_ALLOW_LAN => {
+                    rt.app.set_mcp_allow_lan(!rt.app.mcp_allow_lan);
+                    sync_menu_checks(hwnd, rt);
+                }
+                _ => {}
+            }
+            InvalidateRect(hwnd, ptr::null(), 0);
+            0
+        }
         WM_TIMER => {
             if let Ok(h) = rt.shared_hud.lock() {
                 rt.app.hud = h.clone();
+            }
+            for eff in rt.app.poll_mcp_effects() {
+                match eff {
+                    WinMcpEffect::StartStream(route) => {
+                        rt.media.start(route.url, route.user_agent, route.referer);
+                    }
+                    WinMcpEffect::SetPaused(paused) => {
+                        rt.media.set_paused(paused);
+                    }
+                    WinMcpEffect::StopStream => {
+                        rt.media.stop();
+                    }
+                    WinMcpEffect::ImportM3uUrl { name, url, epg_url } => {
+                        import_m3u_url_blocking(rt, &name, &url, epg_url.as_deref());
+                    }
+                    WinMcpEffect::ImportXtream {
+                        name,
+                        server_url,
+                        username,
+                        password,
+                    } => {
+                        import_xtream_blocking(rt, &name, &server_url, &username, &password);
+                    }
+                    WinMcpEffect::SyncEpgUrl(url) => {
+                        import_m3u_url_blocking(rt, "EPG", &url, None);
+                    }
+                }
             }
             InvalidateRect(hwnd, ptr::null(), 0);
             0
@@ -539,8 +727,11 @@ unsafe extern "system" fn wnd_proc(
 
             if !rt.app.is_fullscreen && rt.add_btn_rect.contains(mx, my) {
                 import_from_clipboard(hwnd, rt);
+            } else if !rt.app.is_fullscreen && rt.mcp_btn_rect.contains(mx, my) {
+                rt.app.toggle_mcp_server();
+                sync_menu_checks(hwnd, rt);
             } else if !rt.app.is_fullscreen && layout.sidebar.contains(mx, my) {
-                let rel_y = my - 104;
+                let rel_y = my - 126;
                 if rel_y >= 0 {
                     let row = (rel_y / 30) as usize;
                     match row {
@@ -589,6 +780,7 @@ unsafe extern "system" fn wnd_proc(
         }
         WM_KEYDOWN => {
             let ctrl = (GetKeyState(VK_CONTROL) as u16 & 0x8000) != 0;
+            let shift = (GetKeyState(VK_SHIFT) as u16 & 0x8000) != 0;
             if rt.app.is_searching && w_param == VK_ESCAPE {
                 rt.app.is_searching = false;
                 rt.app.search_query.clear();
@@ -601,6 +793,10 @@ unsafe extern "system" fn wnd_proc(
                     'O' | 'V' => import_from_clipboard(hwnd, rt),
                     'G' => rt.app.show_epg = !rt.app.show_epg,
                     'I' => rt.app.show_hud = !rt.app.show_hud,
+                    'M' if shift => {
+                        rt.app.toggle_mcp_server();
+                        sync_menu_checks(hwnd, rt);
+                    }
                     'M' => rt.app.is_multiview = !rt.app.is_multiview,
                     'F' => rt.app.is_searching = true,
                     _ => {}
@@ -656,6 +852,7 @@ unsafe extern "system" fn wnd_proc(
             0
         }
         WM_DESTROY => {
+            rt.app.set_mcp_enabled(false);
             rt.media.stop();
             PostQuitMessage(0);
             0
@@ -690,7 +887,17 @@ unsafe fn paint_workspace(hdc: HDC, rt: &WinRuntime, w: i32, h: i32) {
             rgb(255, 255, 255),
         );
 
-        let mut sy = 104;
+        let mcp_bg = if rt.app.mcp_enabled { rgb(22, 101, 52) } else { rgb(30, 41, 59) };
+        let mcp_fg = if rt.app.mcp_enabled { rgb(187, 247, 208) } else { rgb(148, 163, 184) };
+        let mcp_lbl = if rt.app.mcp_enabled {
+            format!("  ● MCP ON (:{} /mcp)", rt.app.mcp_port)
+        } else {
+            "  ○ MCP Server: OFF".to_string()
+        };
+        fill_solid(hdc, rt.mcp_btn_rect, mcp_bg);
+        draw_text_line(hdc, rt.font_mono, &mcp_lbl, rt.mcp_btn_rect, mcp_fg);
+
+        let mut sy = 126;
         let all_sel = rt.app.filter == SidebarFilter::All;
         if all_sel {
             fill_solid(hdc, RectI32 { x: 8, y: sy, w: layout.sidebar.w - 16, h: 28 }, rgb(30, 41, 59));

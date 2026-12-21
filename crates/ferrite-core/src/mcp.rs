@@ -1,0 +1,1734 @@
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Copyright (c) 2026 James Ng
+//
+// Embedded zero-dependency Model Context Protocol (MCP) server for Ferrite.
+// Supports:
+//   - MCP Streamable HTTP (`2025-03-26`): `POST /mcp`, `GET /mcp`, `DELETE /mcp`
+//   - MCP HTTP + SSE (`2024-11-05`): `GET /sse` + `POST /messages`
+//   - CLI `--mcp-stdio` JSON-RPC 2.0 bridge forwarding stdin/stdout to the running Ferrite GUI
+//
+// Exposes 19 MCP tools and 4 MCP resources covering live playback & play options,
+// IPTV sources (M3U, Xtream Codes, custom playlists, XMLTV EPG), channels/groups CRUD,
+// and persistent application settings.
+
+use std::collections::{HashMap, VecDeque};
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{Shutdown, TcpListener, TcpStream};
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use crate::json::{parse_json, push_json_opt_str, push_json_str, JsonValue};
+use crate::store::CatalogStore;
+
+pub const MCP_PROTOCOL_VERSION: &str = "2025-03-26";
+pub const MCP_DEFAULT_PORT: u16 = 9876;
+
+#[derive(Debug, Clone)]
+pub struct McpPlayerSnapshot {
+    pub is_playing: bool,
+    pub is_muted: bool,
+    pub volume: f32,
+    pub engine_preference: String,
+    pub active_engine: String,
+    pub is_multiview: bool,
+    pub focused_slot: usize,
+    pub show_diagnostics_hud: bool,
+    pub show_epg: bool,
+    pub current_channel_id: Option<i64>,
+    pub current_channel_name: Option<String>,
+    pub current_group_name: Option<String>,
+    pub current_stream_url: Option<String>,
+    pub active_route_idx: usize,
+    pub catchup_title: Option<String>,
+    pub bitrate_mbps: f64,
+    pub resolution: Option<String>,
+}
+
+impl Default for McpPlayerSnapshot {
+    fn default() -> Self {
+        Self {
+            is_playing: false,
+            is_muted: false,
+            volume: 1.0,
+            engine_preference: "auto".to_string(),
+            active_engine: "IDLE".to_string(),
+            is_multiview: false,
+            focused_slot: 0,
+            show_diagnostics_hud: true,
+            show_epg: false,
+            current_channel_id: None,
+            current_channel_name: None,
+            current_group_name: None,
+            current_stream_url: None,
+            active_route_idx: 0,
+            catchup_title: None,
+            bitrate_mbps: 0.0,
+            resolution: None,
+        }
+    }
+}
+
+impl McpPlayerSnapshot {
+    pub fn to_json(&self, out: &mut String) {
+        out.push_str("{\"isPlaying\":");
+        out.push_str(if self.is_playing { "true" } else { "false" });
+        out.push_str(",\"isMuted\":");
+        out.push_str(if self.is_muted { "true" } else { "false" });
+        out.push_str(",\"volume\":");
+        out.push_str(&format!("{:.3}", self.volume.clamp(0.0, 1.0)));
+        out.push_str(",\"enginePreference\":");
+        push_json_str(out, &self.engine_preference);
+        out.push_str(",\"activeEngine\":");
+        push_json_str(out, &self.active_engine);
+        out.push_str(",\"multiViewEnabled\":");
+        out.push_str(if self.is_multiview { "true" } else { "false" });
+        out.push_str(",\"focusedSlot\":");
+        out.push_str(&self.focused_slot.to_string());
+        out.push_str(",\"showDiagnosticsHud\":");
+        out.push_str(if self.show_diagnostics_hud { "true" } else { "false" });
+        out.push_str(",\"showEpg\":");
+        out.push_str(if self.show_epg { "true" } else { "false" });
+        out.push_str(",\"currentChannelId\":");
+        match self.current_channel_id {
+            Some(id) => out.push_str(&id.to_string()),
+            None => out.push_str("null"),
+        }
+        out.push_str(",\"currentChannelName\":");
+        push_json_opt_str(out, self.current_channel_name.as_deref());
+        out.push_str(",\"currentGroupName\":");
+        push_json_opt_str(out, self.current_group_name.as_deref());
+        out.push_str(",\"currentStreamUrl\":");
+        push_json_opt_str(out, self.current_stream_url.as_deref());
+        out.push_str(",\"activeRouteIndex\":");
+        out.push_str(&self.active_route_idx.to_string());
+        out.push_str(",\"catchupTitle\":");
+        push_json_opt_str(out, self.catchup_title.as_deref());
+        out.push_str(",\"bitrateMbps\":");
+        out.push_str(&format!("{:.2}", self.bitrate_mbps));
+        out.push_str(",\"resolution\":");
+        push_json_opt_str(out, self.resolution.as_deref());
+        out.push('}');
+    }
+
+    pub fn update_from_json(&mut self, raw_json: &str) {
+        let Ok(parsed) = parse_json(raw_json) else {
+            return;
+        };
+        let Some(obj) = parsed.as_object() else {
+            return;
+        };
+        if let Some(v) = obj.get("isPlaying").and_then(JsonValue::as_bool) {
+            self.is_playing = v;
+        }
+        if let Some(v) = obj.get("isMuted").and_then(JsonValue::as_bool) {
+            self.is_muted = v;
+        }
+        if let Some(v) = obj.get("volume").and_then(JsonValue::as_f64) {
+            self.volume = (v as f32).clamp(0.0, 1.0);
+        }
+        if let Some(v) = obj.get("enginePreference").and_then(JsonValue::as_str) {
+            self.engine_preference = v.to_string();
+        }
+        if let Some(v) = obj.get("activeEngine").and_then(JsonValue::as_str) {
+            self.active_engine = v.to_string();
+        }
+        if let Some(v) = obj.get("multiViewEnabled").and_then(JsonValue::as_bool) {
+            self.is_multiview = v;
+        }
+        if let Some(v) = obj.get("focusedSlot").and_then(JsonValue::as_flexible_i64) {
+            self.focused_slot = v.max(0) as usize;
+        }
+        if let Some(v) = obj.get("showDiagnosticsHud").and_then(JsonValue::as_bool) {
+            self.show_diagnostics_hud = v;
+        }
+        if let Some(v) = obj.get("showEpg").and_then(JsonValue::as_bool) {
+            self.show_epg = v;
+        }
+        if let Some(val) = obj.get("currentChannelId") {
+            self.current_channel_id = val.as_flexible_i64().filter(|&id| id > 0);
+        }
+        if let Some(val) = obj.get("currentChannelName") {
+            self.current_channel_name = val.as_str().filter(|s| !s.is_empty()).map(String::from);
+        }
+        if let Some(val) = obj.get("currentGroupName") {
+            self.current_group_name = val.as_str().filter(|s| !s.is_empty()).map(String::from);
+        }
+        if let Some(val) = obj.get("currentStreamUrl") {
+            self.current_stream_url = val.as_str().filter(|s| !s.is_empty()).map(String::from);
+        }
+        if let Some(v) = obj.get("activeRouteIndex").and_then(JsonValue::as_flexible_i64) {
+            self.active_route_idx = v.max(0) as usize;
+        }
+        if let Some(val) = obj.get("catchupTitle") {
+            self.catchup_title = val.as_str().filter(|s| !s.is_empty()).map(String::from);
+        }
+        if let Some(v) = obj.get("bitrateMbps").and_then(JsonValue::as_f64) {
+            self.bitrate_mbps = v;
+        }
+        if let Some(val) = obj.get("resolution") {
+            self.resolution = val.as_str().filter(|s| !s.is_empty()).map(String::from);
+        }
+    }
+}
+
+pub enum McpCatalogBackend {
+    SqlitePath(PathBuf),
+    InMemory(Mutex<CatalogStore>),
+    SharedStore(Arc<Mutex<CatalogStore>>),
+}
+
+impl McpCatalogBackend {
+    fn with_store<R>(&self, f: impl FnOnce(&mut CatalogStore) -> Result<R, String>) -> Result<R, String> {
+        match self {
+            Self::SqlitePath(path) => {
+                let mut store = CatalogStore::open(path).map_err(|e| e.to_string())?;
+                f(&mut store)
+            }
+            Self::InMemory(mutex) => {
+                let mut guard = mutex.lock().map_err(|_| "Catalog mutex poisoned".to_string())?;
+                f(&mut guard)
+            }
+            Self::SharedStore(arc_mutex) => {
+                let mut guard = arc_mutex.lock().map_err(|_| "Catalog mutex poisoned".to_string())?;
+                f(&mut guard)
+            }
+        }
+    }
+}
+
+pub struct McpSharedContext {
+    backend: McpCatalogBackend,
+    pub player: Mutex<McpPlayerSnapshot>,
+    commands: Mutex<VecDeque<String>>,
+    sse_clients: Mutex<Vec<TcpStream>>,
+    pub bind_addr: String,
+    pub port: u16,
+    pub allow_lan: bool,
+}
+
+impl McpSharedContext {
+    pub fn new(backend: McpCatalogBackend, port: u16, allow_lan: bool) -> Self {
+        let host = if allow_lan { "0.0.0.0" } else { "127.0.0.1" };
+        Self {
+            backend,
+            player: Mutex::new(McpPlayerSnapshot::default()),
+            commands: Mutex::new(VecDeque::with_capacity(64)),
+            sse_clients: Mutex::new(Vec::new()),
+            bind_addr: format!("{}:{}", host, port),
+            port,
+            allow_lan,
+        }
+    }
+
+    pub fn push_command_json(&self, json_obj: String) {
+        if let Ok(mut q) = self.commands.lock() {
+            if q.len() >= 256 {
+                q.pop_front();
+            }
+            q.push_back(json_obj);
+        }
+    }
+
+    pub fn poll_commands_json(&self) -> String {
+        let Ok(mut q) = self.commands.lock() else {
+            return "[]".to_string();
+        };
+        if q.is_empty() {
+            return "[]".to_string();
+        }
+        let mut out = String::from("[");
+        let mut first = true;
+        while let Some(cmd) = q.pop_front() {
+            if !first {
+                out.push(',');
+            }
+            first = false;
+            out.push_str(&cmd);
+        }
+        out.push(']');
+        out
+    }
+
+    pub fn update_player_status_json(&self, status_json: &str) {
+        if let Ok(mut p) = self.player.lock() {
+            p.update_from_json(status_json);
+        }
+    }
+
+    fn broadcast_sse_message(&self, json_rpc_payload: &str) {
+        let Ok(mut clients) = self.sse_clients.lock() else {
+            return;
+        };
+        if clients.is_empty() {
+            return;
+        }
+        let frame = format!("event: message\ndata: {}\n\n", json_rpc_payload);
+        clients.retain_mut(|stream| stream.write_all(frame.as_bytes()).is_ok() && stream.flush().is_ok());
+    }
+}
+
+pub struct McpServer {
+    pub ctx: Arc<McpSharedContext>,
+    stop_flag: Arc<AtomicBool>,
+    listener_thread: Option<JoinHandle<()>>,
+}
+
+impl McpServer {
+    pub fn start_with_shared_store(
+        store: Arc<Mutex<CatalogStore>>,
+        port: u16,
+        allow_lan: bool,
+    ) -> Result<Self, String> {
+        let maybe_path = store
+            .lock()
+            .ok()
+            .and_then(|guard| guard.db_path().map(|p| p.to_path_buf()));
+        let backend = match maybe_path {
+            Some(path) => McpCatalogBackend::SqlitePath(path),
+            None => McpCatalogBackend::SharedStore(store),
+        };
+        Self::start_with_backend(backend, port, allow_lan)
+    }
+
+    pub fn start_with_db_path(
+        db_path: Option<PathBuf>,
+        port: u16,
+        allow_lan: bool,
+    ) -> Result<Self, String> {
+        let backend = match db_path {
+            Some(p) => McpCatalogBackend::SqlitePath(p),
+            None => McpCatalogBackend::InMemory(Mutex::new(
+                CatalogStore::open_in_memory().map_err(|e| e.to_string())?,
+            )),
+        };
+        Self::start_with_backend(backend, port, allow_lan)
+    }
+
+    pub fn start_with_backend(
+        backend: McpCatalogBackend,
+        port: u16,
+        allow_lan: bool,
+    ) -> Result<Self, String> {
+        let host = if allow_lan { "0.0.0.0" } else { "127.0.0.1" };
+        let listener = TcpListener::bind((host, port))
+            .map_err(|e| format!("Failed to bind MCP server on {}:{}: {}", host, port, e))?;
+        let actual_port = listener.local_addr().map(|a| a.port()).unwrap_or(port);
+        listener
+            .set_nonblocking(true)
+            .map_err(|e| format!("Failed to set nonblocking MCP listener: {}", e))?;
+
+        let ctx = Arc::new(McpSharedContext::new(backend, actual_port, allow_lan));
+        let stop_flag = Arc::new(AtomicBool::new(false));
+
+        let w_ctx = Arc::clone(&ctx);
+        let w_stop = Arc::clone(&stop_flag);
+
+        let handle = thread::Builder::new()
+            .name("ferrite-mcp-http".to_string())
+            .spawn(move || {
+                while !w_stop.load(Ordering::Relaxed) {
+                    match listener.accept() {
+                        Ok((stream, _peer)) => {
+                            let c_ctx = Arc::clone(&w_ctx);
+                            let c_stop = Arc::clone(&w_stop);
+                            let _ = thread::Builder::new()
+                                .name("ferrite-mcp-conn".to_string())
+                                .spawn(move || {
+                                    handle_http_connection(stream, &c_ctx, &c_stop);
+                                });
+                        }
+                        Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                            thread::sleep(Duration::from_millis(80));
+                        }
+                        Err(_) => {
+                            thread::sleep(Duration::from_millis(100));
+                        }
+                    }
+                }
+                if let Ok(mut clients) = w_ctx.sse_clients.lock() {
+                    for s in clients.drain(..) {
+                        let _ = s.shutdown(Shutdown::Both);
+                    }
+                }
+            })
+            .map_err(|e| format!("Failed to spawn MCP server thread: {}", e))?;
+
+        Ok(Self {
+            ctx,
+            stop_flag,
+            listener_thread: Some(handle),
+        })
+    }
+
+    pub fn port(&self) -> u16 {
+        self.ctx.port
+    }
+
+    pub fn endpoint_url(&self) -> String {
+        let host = if self.ctx.allow_lan {
+            detect_lan_ipv4().unwrap_or_else(|| "127.0.0.1".to_string())
+        } else {
+            "127.0.0.1".to_string()
+        };
+        format!("http://{}:{}/mcp", host, self.ctx.port)
+    }
+
+    pub fn poll_commands_json(&self) -> String {
+        self.ctx.poll_commands_json()
+    }
+
+    pub fn update_player_status_json(&self, status_json: &str) {
+        self.ctx.update_player_status_json(status_json);
+    }
+
+    pub fn stop(&mut self) {
+        self.stop_flag.store(true, Ordering::Relaxed);
+        if let Some(h) = self.listener_thread.take() {
+            let _ = h.join();
+        }
+    }
+}
+
+impl Drop for McpServer {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+fn detect_lan_ipv4() -> Option<String> {
+    let sock = std::net::UdpSocket::bind("0.0.0.0:0").ok()?;
+    sock.connect("8.8.8.8:80").ok()?;
+    let ip = sock.local_addr().ok()?.ip();
+    if ip.is_loopback() {
+        None
+    } else {
+        Some(ip.to_string())
+    }
+}
+
+// ============================================================================
+// CLI `--mcp-stdio` Bridge Mode (forwards stdin/stdout JSON-RPC to 127.0.0.1:port)
+// ============================================================================
+
+pub fn run_stdio_proxy(host: &str, port: u16) -> i32 {
+    let stdin = std::io::stdin();
+    let mut stdout = std::io::stdout();
+    for line_res in stdin.lock().lines() {
+        let Ok(line) = line_res else { break };
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        match forward_jsonrpc_over_http(host, port, trimmed) {
+            Ok(Some(resp_body)) if !resp_body.trim().is_empty() => {
+                // Ensure single-line JSON output per MCP stdio framing rules
+                let single_line = resp_body.replace(['\r', '\n'], "");
+                let _ = writeln!(stdout, "{}", single_line);
+                let _ = stdout.flush();
+            }
+            Ok(_) => {}
+            Err(err_msg) => {
+                // Echo back a clean JSON-RPC error if the request had an id
+                if let Ok(parsed) = parse_json(trimmed) {
+                    if let Some(obj) = parsed.as_object() {
+                        if let Some(id_val) = obj.get("id") {
+                            let mut err_out = String::from("{\"jsonrpc\":\"2.0\",\"id\":");
+                            id_val.to_json(&mut err_out);
+                            err_out.push_str(",\"error\":{\"code\":-32001,\"message\":");
+                            push_json_str(&mut err_out, &err_msg);
+                            err_out.push_str("}}");
+                            let _ = writeln!(stdout, "{}", err_out);
+                            let _ = stdout.flush();
+                        }
+                    }
+                }
+            }
+        }
+    }
+    0
+}
+
+fn forward_jsonrpc_over_http(host: &str, port: u16, json_body: &str) -> Result<Option<String>, String> {
+    let addr = format!("{}:{}", host, port);
+    let mut stream = TcpStream::connect(&addr).map_err(|_| {
+        format!(
+            "Ferrite MCP server is not reachable at http://{}/mcp. Launch Ferrite and enable 'MCP Server' in the menu.",
+            addr
+        )
+    })?;
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(20)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
+
+    let bytes = json_body.as_bytes();
+    let req = format!(
+        "POST /mcp HTTP/1.1\r\nHost: {}\r\nContent-Type: application/json\r\nAccept: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        addr,
+        bytes.len()
+    );
+    stream
+        .write_all(req.as_bytes())
+        .and_then(|_| stream.write_all(bytes))
+        .and_then(|_| stream.flush())
+        .map_err(|e| e.to_string())?;
+
+    let mut raw_resp = Vec::new();
+    stream.read_to_end(&mut raw_resp).map_err(|e| e.to_string())?;
+    let resp_str = String::from_utf8_lossy(&raw_resp);
+    let Some(split_idx) = resp_str.find("\r\n\r\n") else {
+        return Ok(None);
+    };
+    let hdr = &resp_str[..split_idx];
+    if hdr.starts_with("HTTP/1.1 202") || hdr.starts_with("HTTP/1.0 202") {
+        return Ok(None);
+    }
+    Ok(Some(resp_str[split_idx + 4..].trim().to_string()))
+}
+
+// ============================================================================
+// Minimal HTTP/1.1 + SSE Transport Handler
+// ============================================================================
+
+fn handle_http_connection(stream: TcpStream, ctx: &Arc<McpSharedContext>, stop: &AtomicBool) {
+    let _ = stream.set_nonblocking(false);
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(15)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(15)));
+
+    let Ok(mut write_stream) = stream.try_clone() else {
+        return;
+    };
+    let mut reader = BufReader::new(stream);
+
+    loop {
+        if stop.load(Ordering::Relaxed) {
+            break;
+        }
+        let mut request_line = String::new();
+        match reader.read_line(&mut request_line) {
+            Ok(0) | Err(_) => break,
+            Ok(_) => {}
+        }
+        let trimmed_req = request_line.trim();
+        if trimmed_req.is_empty() {
+            continue;
+        }
+
+        let mut parts = trimmed_req.split_whitespace();
+        let method = parts.next().unwrap_or("");
+        let raw_path = parts.next().unwrap_or("/");
+        let path_only = raw_path.split('?').next().unwrap_or(raw_path);
+
+        let mut content_length: usize = 0;
+        let mut accept_sse = false;
+        let mut close_conn = false;
+
+        loop {
+            let mut hdr_line = String::new();
+            if reader.read_line(&mut hdr_line).unwrap_or(0) == 0 {
+                break;
+            }
+            if hdr_line == "\r\n" || hdr_line == "\n" {
+                break;
+            }
+            if let Some((k, v)) = hdr_line.split_once(':') {
+                let kl = k.trim().to_ascii_lowercase();
+                let vl = v.trim();
+                if kl == "content-length" {
+                    content_length = vl.parse::<usize>().unwrap_or(0).min(16 * 1024 * 1024);
+                } else if kl == "accept" && vl.to_ascii_lowercase().contains("text/event-stream") {
+                    accept_sse = true;
+                } else if kl == "connection" && vl.eq_ignore_ascii_case("close") {
+                    close_conn = true;
+                }
+            }
+        }
+
+        let mut body = vec![0u8; content_length];
+        if content_length > 0 && reader.read_exact(&mut body).is_err() {
+            break;
+        }
+
+        if method.eq_ignore_ascii_case("OPTIONS") {
+            let resp = "HTTP/1.1 204 No Content\r\n\
+                Access-Control-Allow-Origin: *\r\n\
+                Access-Control-Allow-Methods: GET, POST, DELETE, OPTIONS\r\n\
+                Access-Control-Allow-Headers: Content-Type, Accept, Authorization, Mcp-Session-Id\r\n\
+                Content-Length: 0\r\n\r\n";
+            let _ = write_stream.write_all(resp.as_bytes());
+            let _ = write_stream.flush();
+            if close_conn {
+                break;
+            }
+            continue;
+        }
+
+        if method.eq_ignore_ascii_case("DELETE") {
+            let resp = "HTTP/1.1 200 OK\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: 0\r\n\r\n";
+            let _ = write_stream.write_all(resp.as_bytes());
+            let _ = write_stream.flush();
+            break;
+        }
+
+        if method.eq_ignore_ascii_case("GET")
+            && (path_only == "/sse" || (path_only == "/mcp" && accept_sse))
+        {
+            let sse_hdr = "HTTP/1.1 200 OK\r\n\
+                Content-Type: text/event-stream\r\n\
+                Cache-Control: no-cache\r\n\
+                Connection: keep-alive\r\n\
+                Access-Control-Allow-Origin: *\r\n\r\n\
+                event: endpoint\n\
+                data: /messages\n\n";
+            if write_stream.write_all(sse_hdr.as_bytes()).is_err() || write_stream.flush().is_err() {
+                break;
+            }
+            if let Ok(client_clone) = write_stream.try_clone() {
+                if let Ok(mut list) = ctx.sse_clients.lock() {
+                    list.push(client_clone);
+                }
+            }
+            while !stop.load(Ordering::Relaxed) {
+                thread::sleep(Duration::from_secs(12));
+                if write_stream.write_all(b": keepalive\n\n").is_err() || write_stream.flush().is_err() {
+                    break;
+                }
+            }
+            break;
+        }
+
+        if method.eq_ignore_ascii_case("GET") {
+            let info = format!(
+                "{{\"server\":\"ferrite-mcp\",\"version\":\"0.2.0\",\"protocolVersion\":\"{}\",\"endpoints\":{{\"streamableHttp\":\"/mcp\",\"sse\":\"/sse\"}}}}",
+                MCP_PROTOCOL_VERSION
+            );
+            let _ = write_http_json(&mut write_stream, "200 OK", &info, close_conn);
+            if close_conn {
+                break;
+            }
+            continue;
+        }
+
+        if method.eq_ignore_ascii_case("POST") {
+            let body_str = String::from_utf8_lossy(&body);
+            match handle_jsonrpc_payload(ctx, &body_str) {
+                Some(resp_json) => {
+                    if path_only.starts_with("/messages") {
+                        ctx.broadcast_sse_message(&resp_json);
+                    }
+                    if write_http_json(&mut write_stream, "200 OK", &resp_json, close_conn).is_err() {
+                        break;
+                    }
+                }
+                None => {
+                    let hdr = format!(
+                        "HTTP/1.1 202 Accepted\r\nAccess-Control-Allow-Origin: *\r\nMcp-Session-Id: ferrite-mcp\r\nContent-Length: 0\r\nConnection: {}\r\n\r\n",
+                        if close_conn { "close" } else { "keep-alive" }
+                    );
+                    if write_stream.write_all(hdr.as_bytes()).is_err() || write_stream.flush().is_err() {
+                        break;
+                    }
+                }
+            }
+            if close_conn {
+                break;
+            }
+            continue;
+        }
+
+        let _ = write_http_json(
+            &mut write_stream,
+            "405 Method Not Allowed",
+            "{\"error\":\"method_not_allowed\"}",
+            true,
+        );
+        break;
+    }
+}
+
+fn write_http_json(
+    stream: &mut TcpStream,
+    status: &str,
+    json_body: &str,
+    close_conn: bool,
+) -> std::io::Result<()> {
+    let bytes = json_body.as_bytes();
+    let hdr = format!(
+        "HTTP/1.1 {}\r\n\
+         Content-Type: application/json; charset=utf-8\r\n\
+         Access-Control-Allow-Origin: *\r\n\
+         Mcp-Session-Id: ferrite-mcp\r\n\
+         Content-Length: {}\r\n\
+         Connection: {}\r\n\r\n",
+        status,
+        bytes.len(),
+        if close_conn { "close" } else { "keep-alive" }
+    );
+    stream.write_all(hdr.as_bytes())?;
+    stream.write_all(bytes)?;
+    stream.flush()
+}
+
+// ============================================================================
+// JSON-RPC 2.0 & Official MCP Request Dispatcher
+// ============================================================================
+
+pub fn handle_jsonrpc_payload(ctx: &McpSharedContext, raw_payload: &str) -> Option<String> {
+    let parsed = match parse_json(raw_payload) {
+        Ok(v) => v,
+        Err(msg) => {
+            let mut out = String::from("{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32700,\"message\":");
+            push_json_str(&mut out, &format!("Parse error: {}", msg));
+            out.push_str("}}");
+            return Some(out);
+        }
+    };
+
+    match parsed {
+        JsonValue::Array(items) => {
+            let mut responses = Vec::new();
+            for item in &items {
+                if let Some(r) = dispatch_single_jsonrpc(ctx, item) {
+                    responses.push(r);
+                }
+            }
+            if responses.is_empty() {
+                None
+            } else {
+                Some(format!("[{}]", responses.join(",")))
+            }
+        }
+        single => dispatch_single_jsonrpc(ctx, &single),
+    }
+}
+
+fn dispatch_single_jsonrpc(ctx: &McpSharedContext, req: &JsonValue) -> Option<String> {
+    let Some(obj) = req.as_object() else {
+        return Some(
+            "{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32600,\"message\":\"Invalid Request\"}}"
+                .to_string(),
+        );
+    };
+
+    let id_opt = obj.get("id");
+    let method = obj.get("method").and_then(JsonValue::as_str).unwrap_or("");
+    let params = obj.get("params");
+
+    // JSON-RPC notifications (no `id` field) return no response body
+    if id_opt.is_none() || method.starts_with("notifications/") {
+        return None;
+    }
+    let id_val = id_opt.unwrap();
+
+    let result = match method {
+        "initialize" => Ok(build_initialize_result(params)),
+        "ping" => Ok("{}".to_string()),
+        "tools/list" => Ok(build_tools_list_json()),
+        "tools/call" => execute_tool_call(ctx, params),
+        "resources/list" => Ok(build_resources_list_json()),
+        "resources/read" => execute_resource_read(ctx, params),
+        "prompts/list" => Ok("{\"prompts\":[]}".to_string()),
+        _ => Err((-32601, format!("Method not found: {}", method))),
+    };
+
+    let mut out = String::from("{\"jsonrpc\":\"2.0\",\"id\":");
+    id_val.to_json(&mut out);
+    match result {
+        Ok(res_json) => {
+            out.push_str(",\"result\":");
+            out.push_str(&res_json);
+        }
+        Err((code, msg)) => {
+            out.push_str(",\"error\":{\"code\":");
+            out.push_str(&code.to_string());
+            out.push_str(",\"message\":");
+            push_json_str(&mut out, &msg);
+            out.push('}');
+        }
+    }
+    out.push('}');
+    Some(out)
+}
+
+fn build_initialize_result(params: Option<&JsonValue>) -> String {
+    // Negotiate client's requested protocolVersion when compatible
+    let client_ver = params
+        .and_then(JsonValue::as_object)
+        .and_then(|o| o.get("protocolVersion"))
+        .and_then(JsonValue::as_str)
+        .unwrap_or(MCP_PROTOCOL_VERSION);
+    let negotiated = match client_ver {
+        "2024-11-05" | "2025-03-26" | "2025-06-18" => client_ver,
+        _ => MCP_PROTOCOL_VERSION,
+    };
+
+    let mut out = String::from("{\"protocolVersion\":");
+    push_json_str(&mut out, negotiated);
+    out.push_str(
+        ",\"capabilities\":{\"tools\":{\"listChanged\":false},\"resources\":{\"listChanged\":false},\"prompts\":{\"listChanged\":false}}\
+         ,\"serverInfo\":{\"name\":\"ferrite-iptv\",\"version\":\"0.2.0\"}\
+         ,\"instructions\":\"Control Ferrite IPTV live playback, Multi-View, catch-up archive, M3U/Xtream sources, channels, EPG, and player settings.\"}",
+    );
+    out
+}
+
+fn tool_text_result(text: &str, is_error: bool) -> String {
+    let mut out = String::from("{\"content\":[{\"type\":\"text\",\"text\":");
+    push_json_str(&mut out, text);
+    out.push_str("}],\"isError\":");
+    out.push_str(if is_error { "true" } else { "false" });
+    out.push('}');
+    out
+}
+
+// ============================================================================
+// MCP Resources (`ferrite://status`, `ferrite://sources`, `ferrite://settings`, `ferrite://channels/favorites`)
+// ============================================================================
+
+fn build_resources_list_json() -> String {
+    String::from(
+        "{\"resources\":[\
+            {\"uri\":\"ferrite://status\",\"name\":\"Live Playback Status\",\"description\":\"Current channel, volume, active hardware engine, Multi-View state, and stream telemetry\",\"mimeType\":\"application/json\"},\
+            {\"uri\":\"ferrite://sources\",\"name\":\"IPTV Sources & Playlists\",\"description\":\"All configured M3U, Xtream Codes, and custom playlist sources\",\"mimeType\":\"application/json\"},\
+            {\"uri\":\"ferrite://channels/favorites\",\"name\":\"Favorite Channels\",\"description\":\"Starred favorite IPTV channels\",\"mimeType\":\"application/json\"},\
+            {\"uri\":\"ferrite://settings\",\"name\":\"Ferrite Application Settings\",\"description\":\"Persistent player, buffer, HUD, and MCP server settings\",\"mimeType\":\"application/json\"}\
+        ]}",
+    )
+}
+
+fn execute_resource_read(
+    ctx: &McpSharedContext,
+    params: Option<&JsonValue>,
+) -> Result<String, (i32, String)> {
+    let uri = params
+        .and_then(JsonValue::as_object)
+        .and_then(|o| o.get("uri"))
+        .and_then(JsonValue::as_str)
+        .ok_or_else(|| (-32602, "Missing `uri` parameter".to_string()))?;
+
+    let payload = match uri {
+        "ferrite://status" => {
+            let mut s = String::new();
+            if let Ok(p) = ctx.player.lock() {
+                p.to_json(&mut s);
+            } else {
+                s.push_str("{}");
+            }
+            s
+        }
+        "ferrite://sources" => ctx
+            .backend
+            .with_store(|store| {
+                let list = store.list_playlists().map_err(|e| e.to_string())?;
+                let mut s = String::from("[");
+                for (i, pl) in list.iter().enumerate() {
+                    if i > 0 {
+                        s.push(',');
+                    }
+                    pl.to_json(&mut s);
+                }
+                s.push(']');
+                Ok(s)
+            })
+            .map_err(|e| (-32000, e))?,
+        "ferrite://channels/favorites" => ctx
+            .backend
+            .with_store(|store| {
+                let list = store.list_channels(None, None, true).map_err(|e| e.to_string())?;
+                let mut s = String::from("[");
+                for (i, ch) in list.iter().enumerate() {
+                    if i > 0 {
+                        s.push(',');
+                    }
+                    ch.to_json(&mut s);
+                }
+                s.push(']');
+                Ok(s)
+            })
+            .map_err(|e| (-32000, e))?,
+        "ferrite://settings" => ctx
+            .backend
+            .with_store(|store| {
+                let st = store.get_settings().map_err(|e| e.to_string())?;
+                let mut s = String::new();
+                st.to_json(&mut s);
+                Ok(s)
+            })
+            .map_err(|e| (-32000, e))?,
+        _ => return Err((-32602, format!("Unknown resource URI: {}", uri))),
+    };
+
+    let mut out = String::from("{\"contents\":[{\"uri\":");
+    push_json_str(&mut out, uri);
+    out.push_str(",\"mimeType\":\"application/json\",\"text\":");
+    push_json_str(&mut out, &payload);
+    out.push_str("}]}");
+    Ok(out)
+}
+
+// ============================================================================
+// MCP Tools Registry & Execution (19 Tools)
+// ============================================================================
+
+fn build_tools_list_json() -> String {
+    String::from(
+        r#"{"tools":[
+{"name":"playback_status","description":"Get live playback status, current channel, active hardware decode engine, volume, Multi-View state, and stream diagnostics.","inputSchema":{"type":"object","properties":{}}},
+{"name":"playback_play_channel","description":"Start playing a channel by channel_id or fuzzy channel_name search, optionally targeting a backup stream route or Multi-View tile slot.","inputSchema":{"type":"object","properties":{"channel_id":{"type":"integer","description":"Exact channel ID"},"channel_name":{"type":"string","description":"Channel name search query if channel_id is omitted"},"route_index":{"type":"integer","description":"Optional backup stream line index (0-based)"},"slot":{"type":"integer","description":"Optional Multi-View slot index (0..3)"}}}},
+{"name":"playback_control","description":"Control live playback transport: play, pause, toggle_play_pause, stop, next_channel, previous_channel, return_to_live, or toggle_pip.","inputSchema":{"type":"object","properties":{"action":{"type":"string","enum":["play","pause","toggle_play_pause","stop","next_channel","previous_channel","return_to_live","toggle_pip"]}},"required":["action"]}},
+{"name":"playback_set_audio","description":"Set player audio volume (0.0 to 1.0) and/or mute state.","inputSchema":{"type":"object","properties":{"volume":{"type":"number","description":"Volume level from 0.0 to 1.0"},"muted":{"type":"boolean","description":"Mute or unmute audio"}}}},
+{"name":"playback_set_options","description":"Change play options including hardware engine preference (auto, rust, native_fallback), backup stream route_index, 4-stream multi_view_enabled, focused_slot, show_diagnostics_hud, or show_epg.","inputSchema":{"type":"object","properties":{"engine_preference":{"type":"string","enum":["auto","rust","native_fallback"]},"route_index":{"type":"integer"},"multi_view_enabled":{"type":"boolean"},"focused_slot":{"type":"integer"},"show_diagnostics_hud":{"type":"boolean"},"show_epg":{"type":"boolean"}}}},
+{"name":"playback_play_catchup","description":"Play an archived catch-up TV programme on a channel by programme_id or [start_ts, stop_ts] Unix timestamps.","inputSchema":{"type":"object","properties":{"channel_id":{"type":"integer"},"programme_id":{"type":"integer"},"start_ts":{"type":"integer"},"stop_ts":{"type":"integer"}},"required":["channel_id"]}},
+{"name":"sources_list","description":"List all configured IPTV sources/playlists (M3U, Xtream Codes, and custom playlists).","inputSchema":{"type":"object","properties":{}}},
+{"name":"sources_add_m3u","description":"Add an M3U/M3U8 or #genre# TXT IPTV source from a remote url or inline raw_text, or create an empty custom source.","inputSchema":{"type":"object","properties":{"name":{"type":"string","description":"Display name for the source"},"url":{"type":"string","description":"Remote M3U/M3U8 URL"},"raw_text":{"type":"string","description":"Inline #EXTM3U or #genre# playlist content"},"epg_url":{"type":"string","description":"Optional XMLTV (.xml or .xml.gz) guide URL"}},"required":["name"]}},
+{"name":"sources_add_xtream","description":"Add an Xtream Codes IPTV account (imports live categories, dual MPEG-TS/HLS lines, connection limits, catch-up rules, and XMLTV EPG).","inputSchema":{"type":"object","properties":{"name":{"type":"string"},"server_url":{"type":"string"},"username":{"type":"string"},"password":{"type":"string"}},"required":["name","server_url","username","password"]}},
+{"name":"sources_update","description":"Modify an existing IPTV source's name, source_url, epg_url, max_connections, or trigger a live refresh.","inputSchema":{"type":"object","properties":{"playlist_id":{"type":"integer"},"name":{"type":"string"},"source_url":{"type":"string"},"epg_url":{"type":"string"},"max_connections":{"type":"integer"},"refresh":{"type":"boolean"}},"required":["playlist_id"]}},
+{"name":"sources_remove","description":"Remove an IPTV source/playlist and all its channels.","inputSchema":{"type":"object","properties":{"playlist_id":{"type":"integer"}},"required":["playlist_id"]}},
+{"name":"epg_query_and_sync","description":"Query live Now Playing (mode=now_playing), a channel schedule (mode=schedule), search programmes via FTS5 (mode=search), or sync an XMLTV URL (mode=sync).","inputSchema":{"type":"object","properties":{"mode":{"type":"string","enum":["now_playing","schedule","search","sync"]},"channel_id":{"type":"integer"},"playlist_id":{"type":"integer"},"query":{"type":"string"},"epg_url":{"type":"string"},"limit":{"type":"integer"}},"required":["mode"]}},
+{"name":"channels_list","description":"List or search IPTV channels via FTS5, filter by playlist_id, group_name, favorites_only, include_hidden, or list channel groups (groups_only=true).","inputSchema":{"type":"object","properties":{"query":{"type":"string"},"playlist_id":{"type":"integer"},"group_name":{"type":"string"},"favorites_only":{"type":"boolean"},"include_hidden":{"type":"boolean"},"groups_only":{"type":"boolean"},"limit":{"type":"integer"}}}},
+{"name":"channels_get_details","description":"Get full metadata and all backup stream lines for a specific channel_id.","inputSchema":{"type":"object","properties":{"channel_id":{"type":"integer"}},"required":["channel_id"]}},
+{"name":"channels_add","description":"Add a new channel to an existing playlist_id (or automatically into 'Custom Channels').","inputSchema":{"type":"object","properties":{"playlist_id":{"type":"integer"},"name":{"type":"string"},"group_name":{"type":"string"},"stream_url":{"type":"string"},"logo_url":{"type":"string"},"tvg_id":{"type":"string"},"user_agent":{"type":"string"},"referer":{"type":"string"}},"required":["name","stream_url"]}},
+{"name":"channels_update","description":"Modify a channel's name, group_name, stream_url, logo_url, tvg_id, is_favorite, is_hidden, or preferred_stream_idx.","inputSchema":{"type":"object","properties":{"channel_id":{"type":"integer"},"name":{"type":"string"},"group_name":{"type":"string"},"stream_url":{"type":"string"},"logo_url":{"type":"string"},"tvg_id":{"type":"string"},"is_favorite":{"type":"boolean"},"is_hidden":{"type":"boolean"},"preferred_stream_idx":{"type":"integer"}},"required":["channel_id"]}},
+{"name":"channels_remove","description":"Delete a channel by channel_id.","inputSchema":{"type":"object","properties":{"channel_id":{"type":"integer"}},"required":["channel_id"]}},
+{"name":"settings_get","description":"View all Ferrite application, playback, and MCP server settings.","inputSchema":{"type":"object","properties":{}}},
+{"name":"settings_update","description":"Update Ferrite application settings (enginePreference, defaultVolume, liveSnapshotsEnabled, showDiagnosticsHud, targetBufferMs, customUserAgent, mcpPort, mcpAllowLan, mcpEnabled).","inputSchema":{"type":"object","properties":{"enginePreference":{"type":"string","enum":["auto","rust","native_fallback"]},"defaultVolume":{"type":"number"},"liveSnapshotsEnabled":{"type":"boolean"},"showDiagnosticsHud":{"type":"boolean"},"targetBufferMs":{"type":"integer"},"customUserAgent":{"type":"string"},"mcpPort":{"type":"integer"},"mcpAllowLan":{"type":"boolean"},"mcpEnabled":{"type":"boolean"}}}}
+]}"#,
+    )
+}
+
+fn unix_now() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+fn execute_tool_call(
+    ctx: &McpSharedContext,
+    params: Option<&JsonValue>,
+) -> Result<String, (i32, String)> {
+    let Some(p_obj) = params.and_then(JsonValue::as_object) else {
+        return Err((-32602, "Missing params object".to_string()));
+    };
+    let tool_name = p_obj
+        .get("name")
+        .and_then(JsonValue::as_str)
+        .ok_or_else(|| (-32602, "Missing tool `name`".to_string()))?;
+
+    let empty_args = HashMap::new();
+    let args = p_obj
+        .get("arguments")
+        .and_then(JsonValue::as_object)
+        .unwrap_or(&empty_args);
+
+    match handle_tool_impl(ctx, tool_name, args) {
+        Ok(payload) => Ok(tool_text_result(&payload, false)),
+        Err(err_msg) => Ok(tool_text_result(&format!("{{\"error\":{:?}}}", err_msg), true)),
+    }
+}
+
+fn handle_tool_impl(
+    ctx: &McpSharedContext,
+    tool_name: &str,
+    args: &HashMap<String, JsonValue>,
+) -> Result<String, String> {
+    match tool_name {
+        "playback_status" => {
+            let mut out = String::new();
+            if let Ok(p) = ctx.player.lock() {
+                p.to_json(&mut out);
+            } else {
+                out.push_str("{}");
+            }
+            Ok(out)
+        }
+
+        "playback_play_channel" => {
+            let route_idx = args.get("route_index").and_then(JsonValue::as_flexible_i64);
+            let slot = args.get("slot").and_then(JsonValue::as_flexible_i64);
+
+            let resolved = ctx.backend.with_store(|store| {
+                if let Some(cid) = args.get("channel_id").and_then(JsonValue::as_flexible_i64) {
+                    store
+                        .get_channel_by_id(cid)
+                        .map_err(|e| e.to_string())?
+                        .ok_or_else(|| format!("Channel ID {} not found", cid))
+                } else if let Some(q) = args.get("channel_name").and_then(JsonValue::as_str) {
+                    let hits = store.search_channels(q, 5).map_err(|e| e.to_string())?;
+                    if let Some(first) = hits.into_iter().next() {
+                        Ok(first)
+                    } else {
+                        let all = store
+                            .list_channels(None, None, false)
+                            .map_err(|e| e.to_string())?;
+                        let ql = q.to_ascii_lowercase();
+                        all.into_iter()
+                            .find(|c| c.name.to_ascii_lowercase().contains(&ql))
+                            .ok_or_else(|| format!("No channel matching '{}'", q))
+                    }
+                } else {
+                    Err("Provide either `channel_id` or `channel_name`".to_string())
+                }
+            })?;
+
+            if let Ok(mut p) = ctx.player.lock() {
+                p.is_playing = true;
+                p.current_channel_id = Some(resolved.id);
+                p.current_channel_name = Some(resolved.name.clone());
+                p.current_group_name = Some(resolved.group_name.clone());
+                p.current_stream_url = Some(resolved.active_url.clone());
+                if let Some(r) = route_idx {
+                    p.active_route_idx = r.max(0) as usize;
+                }
+                if let Some(s) = slot {
+                    p.focused_slot = s.clamp(0, 3) as usize;
+                }
+            }
+
+            let mut cmd = format!("{{\"cmd\":\"play_channel\",\"channelId\":{}", resolved.id);
+            if let Some(r) = route_idx {
+                cmd.push_str(&format!(",\"routeIndex\":{}", r.max(0)));
+            }
+            if let Some(s) = slot {
+                cmd.push_str(&format!(",\"slot\":{}", s.clamp(0, 3)));
+            }
+            cmd.push('}');
+            ctx.push_command_json(cmd);
+
+            let mut out = String::from("{\"status\":\"playing\",\"channel\":");
+            resolved.to_json(&mut out);
+            out.push('}');
+            Ok(out)
+        }
+
+        "playback_control" => {
+            let action = args
+                .get("action")
+                .and_then(JsonValue::as_str)
+                .ok_or_else(|| "Missing `action`".to_string())?;
+            match action {
+                "play" | "pause" | "toggle_play_pause" | "stop" | "next_channel"
+                | "previous_channel" | "return_to_live" | "toggle_pip" => {}
+                other => return Err(format!("Unsupported playback action: {}", other)),
+            }
+            if let Ok(mut p) = ctx.player.lock() {
+                match action {
+                    "play" => p.is_playing = true,
+                    "pause" | "stop" => p.is_playing = false,
+                    "toggle_play_pause" => p.is_playing = !p.is_playing,
+                    "return_to_live" => p.catchup_title = None,
+                    _ => {}
+                }
+            }
+            let mut cmd = String::from("{\"cmd\":\"playback_control\",\"action\":");
+            push_json_str(&mut cmd, action);
+            cmd.push('}');
+            ctx.push_command_json(cmd);
+            Ok(format!("{{\"status\":\"ok\",\"action\":\"{}\"}}", action))
+        }
+
+        "playback_set_audio" => {
+            let vol = args.get("volume").and_then(JsonValue::as_f64);
+            let muted = args.get("muted").and_then(JsonValue::as_bool);
+            if vol.is_none() && muted.is_none() {
+                return Err("Provide `volume` (0.0..1.0) and/or `muted`".to_string());
+            }
+            if let Ok(mut p) = ctx.player.lock() {
+                if let Some(v) = vol {
+                    p.volume = (v as f32).clamp(0.0, 1.0);
+                }
+                if let Some(m) = muted {
+                    p.is_muted = m;
+                }
+            }
+            let mut cmd = String::from("{\"cmd\":\"set_audio\"");
+            if let Some(v) = vol {
+                cmd.push_str(&format!(",\"volume\":{:.3}", v.clamp(0.0, 1.0)));
+            }
+            if let Some(m) = muted {
+                cmd.push_str(&format!(",\"muted\":{}", if m { "true" } else { "false" }));
+            }
+            cmd.push('}');
+            ctx.push_command_json(cmd);
+            Ok("{\"status\":\"ok\"}".to_string())
+        }
+
+        "playback_set_options" => {
+            let eng = args.get("engine_preference").and_then(JsonValue::as_str);
+            let route_idx = args.get("route_index").and_then(JsonValue::as_flexible_i64);
+            let mv = args.get("multi_view_enabled").and_then(JsonValue::as_bool);
+            let slot = args.get("focused_slot").and_then(JsonValue::as_flexible_i64);
+            let hud = args.get("show_diagnostics_hud").and_then(JsonValue::as_bool);
+            let epg = args.get("show_epg").and_then(JsonValue::as_bool);
+
+            if let Some(r_idx) = route_idx {
+                if let Ok(p) = ctx.player.lock() {
+                    if let Some(cid) = p.current_channel_id {
+                        let _ = ctx.backend.with_store(|store| {
+                            store
+                                .set_preferred_stream(cid, r_idx.max(0) as usize)
+                                .map_err(|e| e.to_string())
+                        });
+                    }
+                }
+            }
+
+            if let Ok(mut p) = ctx.player.lock() {
+                if let Some(e) = eng {
+                    p.engine_preference = e.to_string();
+                }
+                if let Some(r) = route_idx {
+                    p.active_route_idx = r.max(0) as usize;
+                }
+                if let Some(m) = mv {
+                    p.is_multiview = m;
+                }
+                if let Some(s) = slot {
+                    p.focused_slot = s.clamp(0, 3) as usize;
+                }
+                if let Some(h) = hud {
+                    p.show_diagnostics_hud = h;
+                }
+                if let Some(g) = epg {
+                    p.show_epg = g;
+                }
+            }
+
+            let mut cmd = String::from("{\"cmd\":\"set_options\"");
+            if let Some(e) = eng {
+                cmd.push_str(",\"enginePreference\":");
+                push_json_str(&mut cmd, e);
+            }
+            if let Some(r) = route_idx {
+                cmd.push_str(&format!(",\"routeIndex\":{}", r.max(0)));
+            }
+            if let Some(m) = mv {
+                cmd.push_str(&format!(
+                    ",\"multiViewEnabled\":{}",
+                    if m { "true" } else { "false" }
+                ));
+            }
+            if let Some(s) = slot {
+                cmd.push_str(&format!(",\"focusedSlot\":{}", s.clamp(0, 3)));
+            }
+            if let Some(h) = hud {
+                cmd.push_str(&format!(
+                    ",\"showDiagnosticsHud\":{}",
+                    if h { "true" } else { "false" }
+                ));
+            }
+            if let Some(g) = epg {
+                cmd.push_str(&format!(",\"showEpg\":{}", if g { "true" } else { "false" }));
+            }
+            cmd.push('}');
+            ctx.push_command_json(cmd);
+            Ok("{\"status\":\"ok\"}".to_string())
+        }
+
+        "playback_play_catchup" => {
+            let cid = args
+                .get("channel_id")
+                .and_then(JsonValue::as_flexible_i64)
+                .ok_or_else(|| "Missing `channel_id`".to_string())?;
+            let prog_id = args.get("programme_id").and_then(JsonValue::as_flexible_i64);
+            let start_arg = args.get("start_ts").and_then(JsonValue::as_flexible_i64);
+            let stop_arg = args.get("stop_ts").and_then(JsonValue::as_flexible_i64);
+            let now = unix_now();
+
+            let (title, start_ts, stop_ts, catchup_url) = ctx.backend.with_store(|store| {
+                if let Some(pid) = prog_id {
+                    let progs = store
+                        .list_channel_programmes(cid, now - 14 * 86_400, now + 86_400, now)
+                        .map_err(|e| e.to_string())?;
+                    let found = progs
+                        .into_iter()
+                        .find(|p| p.id == pid)
+                        .ok_or_else(|| format!("Programme {} not found on channel {}", pid, cid))?;
+                    let cu = found
+                        .catchup_url
+                        .ok_or_else(|| "Catch-up URL unavailable for this programme".to_string())?;
+                    Ok((found.title, found.start_ts, found.stop_ts, cu))
+                } else if let (Some(st), Some(et)) = (start_arg, stop_arg) {
+                    let cu = store
+                        .resolve_channel_catchup_url(cid, st, et, now)
+                        .map_err(|e| e.to_string())?
+                        .ok_or_else(|| "Channel does not support catch-up archive".to_string())?;
+                    Ok(("Catch-up Archive".to_string(), st, et, cu))
+                } else {
+                    Err("Provide either `programme_id` or both `start_ts` and `stop_ts`".to_string())
+                }
+            })?;
+
+            let mut cmd = format!(
+                "{{\"cmd\":\"play_catchup\",\"channelId\":{},\"startTs\":{},\"stopTs\":{},\"title\":",
+                cid, start_ts, stop_ts
+            );
+            push_json_str(&mut cmd, &title);
+            cmd.push_str(",\"catchupUrl\":");
+            push_json_str(&mut cmd, &catchup_url);
+            cmd.push('}');
+            ctx.push_command_json(cmd);
+
+            let mut out = String::from("{\"status\":\"playing_catchup\",\"catchupUrl\":");
+            push_json_str(&mut out, &catchup_url);
+            out.push_str(",\"title\":");
+            push_json_str(&mut out, &title);
+            out.push('}');
+            Ok(out)
+        }
+
+        "sources_list" => ctx.backend.with_store(|store| {
+            let list = store.list_playlists().map_err(|e| e.to_string())?;
+            let mut out = String::from("[");
+            for (i, pl) in list.iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                pl.to_json(&mut out);
+            }
+            out.push(']');
+            Ok(out)
+        }),
+
+        "sources_add_m3u" => {
+            let name = args
+                .get("name")
+                .and_then(JsonValue::as_str)
+                .unwrap_or("M3U Source");
+            let url = args
+                .get("url")
+                .and_then(JsonValue::as_str)
+                .filter(|s| !s.trim().is_empty());
+            let raw_text = args
+                .get("raw_text")
+                .and_then(JsonValue::as_str)
+                .filter(|s| !s.trim().is_empty());
+            let epg_url = args
+                .get("epg_url")
+                .and_then(JsonValue::as_str)
+                .filter(|s| !s.trim().is_empty());
+
+            if let Some(raw) = raw_text {
+                let sum = ctx.backend.with_store(|store| {
+                    let s = store
+                        .import_playlist_text(None, name, url, raw)
+                        .map_err(|e| e.to_string())?;
+                    if epg_url.is_some() {
+                        let _ = store.update_playlist(s.id, None, None, epg_url, None);
+                    }
+                    Ok(s)
+                })?;
+                ctx.push_command_json("{\"cmd\":\"reload_catalog\"}".to_string());
+                if let Some(eu) = epg_url.or(sum.epg_url.as_deref()) {
+                    let mut c = String::from("{\"cmd\":\"sync_epg_url\",\"url\":");
+                    push_json_str(&mut c, eu);
+                    c.push('}');
+                    ctx.push_command_json(c);
+                }
+                let mut out = String::new();
+                sum.to_json(&mut out);
+                Ok(out)
+            } else if let Some(u) = url {
+                let mut cmd = String::from("{\"cmd\":\"import_m3u_url\",\"name\":");
+                push_json_str(&mut cmd, name);
+                cmd.push_str(",\"url\":");
+                push_json_str(&mut cmd, u);
+                cmd.push_str(",\"epgUrl\":");
+                push_json_opt_str(&mut cmd, epg_url);
+                cmd.push('}');
+                ctx.push_command_json(cmd);
+                let mut out = String::from("{\"status\":\"queued_import\",\"name\":");
+                push_json_str(&mut out, name);
+                out.push_str(",\"url\":");
+                push_json_str(&mut out, u);
+                out.push('}');
+                Ok(out)
+            } else {
+                let sum = ctx.backend.with_store(|store| {
+                    store
+                        .create_empty_playlist(name, None, epg_url, 4)
+                        .map_err(|e| e.to_string())
+                })?;
+                ctx.push_command_json("{\"cmd\":\"reload_catalog\"}".to_string());
+                let mut out = String::new();
+                sum.to_json(&mut out);
+                Ok(out)
+            }
+        }
+
+        "sources_add_xtream" => {
+            let name = args
+                .get("name")
+                .and_then(JsonValue::as_str)
+                .ok_or_else(|| "Missing `name`".to_string())?;
+            let server_url = args
+                .get("server_url")
+                .and_then(JsonValue::as_str)
+                .ok_or_else(|| "Missing `server_url`".to_string())?;
+            let username = args
+                .get("username")
+                .and_then(JsonValue::as_str)
+                .ok_or_else(|| "Missing `username`".to_string())?;
+            let password = args
+                .get("password")
+                .and_then(JsonValue::as_str)
+                .ok_or_else(|| "Missing `password`".to_string())?;
+
+            let mut cmd = String::from("{\"cmd\":\"import_xtream\",\"name\":");
+            push_json_str(&mut cmd, name);
+            cmd.push_str(",\"serverUrl\":");
+            push_json_str(&mut cmd, server_url);
+            cmd.push_str(",\"username\":");
+            push_json_str(&mut cmd, username);
+            cmd.push_str(",\"password\":");
+            push_json_str(&mut cmd, password);
+            cmd.push('}');
+            ctx.push_command_json(cmd);
+
+            let mut out = String::from("{\"status\":\"queued_xtream_import\",\"name\":");
+            push_json_str(&mut out, name);
+            out.push_str(",\"serverUrl\":");
+            push_json_str(&mut out, server_url);
+            out.push('}');
+            Ok(out)
+        }
+
+        "sources_update" => {
+            let pid = args
+                .get("playlist_id")
+                .and_then(JsonValue::as_flexible_i64)
+                .ok_or_else(|| "Missing `playlist_id`".to_string())?;
+            let name = args.get("name").and_then(JsonValue::as_str);
+            let source_url = args.get("source_url").and_then(JsonValue::as_str);
+            let epg_url = args.get("epg_url").and_then(JsonValue::as_str);
+            let max_conn = args
+                .get("max_connections")
+                .and_then(JsonValue::as_flexible_i64)
+                .map(|n| n.max(1) as u32);
+            let refresh = args
+                .get("refresh")
+                .and_then(JsonValue::as_bool)
+                .unwrap_or(false);
+
+            let updated = ctx.backend.with_store(|store| {
+                store
+                    .update_playlist(pid, name, source_url, epg_url, max_conn)
+                    .map_err(|e| e.to_string())?
+                    .ok_or_else(|| format!("Playlist {} not found", pid))
+            })?;
+
+            ctx.push_command_json("{\"cmd\":\"reload_catalog\"}".to_string());
+            if refresh {
+                ctx.push_command_json(format!(
+                    "{{\"cmd\":\"refresh_playlist\",\"playlistId\":{}}}",
+                    pid
+                ));
+            }
+            let mut out = String::new();
+            updated.to_json(&mut out);
+            Ok(out)
+        }
+
+        "sources_remove" => {
+            let pid = args
+                .get("playlist_id")
+                .and_then(JsonValue::as_flexible_i64)
+                .ok_or_else(|| "Missing `playlist_id`".to_string())?;
+            ctx.backend.with_store(|store| {
+                store.delete_playlist(pid).map_err(|e| e.to_string())
+            })?;
+            ctx.push_command_json("{\"cmd\":\"reload_catalog\"}".to_string());
+            Ok(format!("{{\"deleted\":true,\"playlistId\":{}}}", pid))
+        }
+
+        "epg_query_and_sync" => {
+            let mode = args
+                .get("mode")
+                .and_then(JsonValue::as_str)
+                .ok_or_else(|| "Missing `mode`".to_string())?;
+            let now = unix_now();
+            match mode {
+                "now_playing" => {
+                    let pid = args
+                        .get("playlist_id")
+                        .and_then(JsonValue::as_flexible_i64)
+                        .filter(|&id| id > 0);
+                    ctx.backend.with_store(|store| {
+                        let list = store.list_now_playing(pid, now).map_err(|e| e.to_string())?;
+                        let mut out = String::from("[");
+                        for (i, item) in list.iter().enumerate() {
+                            if i > 0 {
+                                out.push(',');
+                            }
+                            item.to_json(&mut out);
+                        }
+                        out.push(']');
+                        Ok(out)
+                    })
+                }
+                "schedule" => {
+                    let cid = args
+                        .get("channel_id")
+                        .and_then(JsonValue::as_flexible_i64)
+                        .ok_or_else(|| "Missing `channel_id` for schedule mode".to_string())?;
+                    ctx.backend.with_store(|store| {
+                        let list = store
+                            .list_channel_programmes(cid, now - 3 * 86_400, now + 2 * 86_400, now)
+                            .map_err(|e| e.to_string())?;
+                        let mut out = String::from("[");
+                        for (i, item) in list.iter().enumerate() {
+                            if i > 0 {
+                                out.push(',');
+                            }
+                            item.to_json(&mut out);
+                        }
+                        out.push(']');
+                        Ok(out)
+                    })
+                }
+                "search" => {
+                    let q = args
+                        .get("query")
+                        .and_then(JsonValue::as_str)
+                        .ok_or_else(|| "Missing `query` for search mode".to_string())?;
+                    let limit = args
+                        .get("limit")
+                        .and_then(JsonValue::as_flexible_i64)
+                        .unwrap_or(50)
+                        .clamp(1, 250) as usize;
+                    ctx.backend.with_store(|store| {
+                        let hits = store
+                            .search_programmes(q, now, limit)
+                            .map_err(|e| e.to_string())?;
+                        let mut out = String::from("[");
+                        for (i, h) in hits.iter().enumerate() {
+                            if i > 0 {
+                                out.push(',');
+                            }
+                            h.to_json(&mut out);
+                        }
+                        out.push(']');
+                        Ok(out)
+                    })
+                }
+                "sync" => {
+                    let eu = args
+                        .get("epg_url")
+                        .and_then(JsonValue::as_str)
+                        .ok_or_else(|| "Missing `epg_url` for sync mode".to_string())?;
+                    let mut cmd = String::from("{\"cmd\":\"sync_epg_url\",\"url\":");
+                    push_json_str(&mut cmd, eu);
+                    cmd.push('}');
+                    ctx.push_command_json(cmd);
+                    let mut out = String::from("{\"status\":\"queued_epg_sync\",\"epgUrl\":");
+                    push_json_str(&mut out, eu);
+                    out.push('}');
+                    Ok(out)
+                }
+                other => Err(format!("Unknown epg mode: {}", other)),
+            }
+        }
+
+        "channels_list" => {
+            let groups_only = args
+                .get("groups_only")
+                .and_then(JsonValue::as_bool)
+                .unwrap_or(false);
+            let pid = args
+                .get("playlist_id")
+                .and_then(JsonValue::as_flexible_i64)
+                .filter(|&id| id > 0);
+            let limit = args
+                .get("limit")
+                .and_then(JsonValue::as_flexible_i64)
+                .unwrap_or(150)
+                .clamp(1, 1000) as usize;
+
+            ctx.backend.with_store(|store| {
+                if groups_only {
+                    let groups = store.list_groups(pid).map_err(|e| e.to_string())?;
+                    let mut out = String::from("[");
+                    for (i, g) in groups.iter().enumerate() {
+                        if i > 0 {
+                            out.push(',');
+                        }
+                        out.push_str("{\"name\":");
+                        push_json_str(&mut out, &g.name);
+                        out.push_str(",\"channelCount\":");
+                        out.push_str(&g.channel_count.to_string());
+                        out.push('}');
+                    }
+                    out.push(']');
+                    return Ok(out);
+                }
+
+                let channels = if let Some(q) = args
+                    .get("query")
+                    .and_then(JsonValue::as_str)
+                    .filter(|s| !s.trim().is_empty())
+                {
+                    store.search_channels(q, limit).map_err(|e| e.to_string())?
+                } else {
+                    let grp = args
+                        .get("group_name")
+                        .and_then(JsonValue::as_str)
+                        .filter(|s| !s.trim().is_empty());
+                    let fav = args
+                        .get("favorites_only")
+                        .and_then(JsonValue::as_bool)
+                        .unwrap_or(false);
+                    let hid = args
+                        .get("include_hidden")
+                        .and_then(JsonValue::as_bool)
+                        .unwrap_or(false);
+                    let mut list = store
+                        .list_channels_with_visibility(pid, grp, fav, hid)
+                        .map_err(|e| e.to_string())?;
+                    list.truncate(limit);
+                    list
+                };
+
+                let mut out = String::from("[");
+                for (i, ch) in channels.iter().enumerate() {
+                    if i > 0 {
+                        out.push(',');
+                    }
+                    ch.to_json(&mut out);
+                }
+                out.push(']');
+                Ok(out)
+            })
+        }
+
+        "channels_get_details" => {
+            let cid = args
+                .get("channel_id")
+                .and_then(JsonValue::as_flexible_i64)
+                .ok_or_else(|| "Missing `channel_id`".to_string())?;
+            ctx.backend.with_store(|store| {
+                let ch = store
+                    .get_channel_by_id(cid)
+                    .map_err(|e| e.to_string())?
+                    .ok_or_else(|| format!("Channel {} not found", cid))?;
+                let routes = store.get_channel_streams(cid).map_err(|e| e.to_string())?;
+                let mut out = String::from("{\"channel\":");
+                ch.to_json(&mut out);
+                out.push_str(",\"streams\":[");
+                for (i, r) in routes.iter().enumerate() {
+                    if i > 0 {
+                        out.push(',');
+                    }
+                    out.push_str("{\"index\":");
+                    out.push_str(&i.to_string());
+                    out.push_str(",\"url\":");
+                    push_json_str(&mut out, &r.url);
+                    out.push_str(",\"label\":");
+                    push_json_opt_str(&mut out, r.label.as_deref());
+                    out.push_str(",\"userAgent\":");
+                    push_json_opt_str(&mut out, r.user_agent.as_deref());
+                    out.push_str(",\"referer\":");
+                    push_json_opt_str(&mut out, r.referer.as_deref());
+                    out.push('}');
+                }
+                out.push_str("]}");
+                Ok(out)
+            })
+        }
+
+        "channels_add" => {
+            let pid = args.get("playlist_id").and_then(JsonValue::as_flexible_i64);
+            let name = args
+                .get("name")
+                .and_then(JsonValue::as_str)
+                .ok_or_else(|| "Missing `name`".to_string())?;
+            let group = args
+                .get("group_name")
+                .and_then(JsonValue::as_str)
+                .unwrap_or("Custom");
+            let url = args
+                .get("stream_url")
+                .and_then(JsonValue::as_str)
+                .ok_or_else(|| "Missing `stream_url`".to_string())?;
+            let logo = args.get("logo_url").and_then(JsonValue::as_str);
+            let tvg = args.get("tvg_id").and_then(JsonValue::as_str);
+            let ua = args.get("user_agent").and_then(JsonValue::as_str);
+            let rf = args.get("referer").and_then(JsonValue::as_str);
+
+            let created = ctx.backend.with_store(|store| {
+                store
+                    .add_channel(pid, name, group, url, logo, tvg, ua, rf)
+                    .map_err(|e| e.to_string())
+            })?;
+            ctx.push_command_json("{\"cmd\":\"reload_catalog\"}".to_string());
+
+            let mut out = String::new();
+            created.to_json(&mut out);
+            Ok(out)
+        }
+
+        "channels_update" => {
+            let cid = args
+                .get("channel_id")
+                .and_then(JsonValue::as_flexible_i64)
+                .ok_or_else(|| "Missing `channel_id`".to_string())?;
+            let name = args.get("name").and_then(JsonValue::as_str);
+            let grp = args.get("group_name").and_then(JsonValue::as_str);
+            let url = args.get("stream_url").and_then(JsonValue::as_str);
+            let logo = args.get("logo_url").and_then(JsonValue::as_str);
+            let tvg = args.get("tvg_id").and_then(JsonValue::as_str);
+            let fav = args.get("is_favorite").and_then(JsonValue::as_bool);
+            let hid = args.get("is_hidden").and_then(JsonValue::as_bool);
+            let pref = args
+                .get("preferred_stream_idx")
+                .and_then(JsonValue::as_flexible_i64)
+                .map(|i| i.max(0) as usize);
+
+            let updated = ctx.backend.with_store(|store| {
+                store
+                    .update_channel(cid, name, grp, url, logo, tvg, fav, hid, pref)
+                    .map_err(|e| e.to_string())?
+                    .ok_or_else(|| format!("Channel {} not found", cid))
+            })?;
+            ctx.push_command_json("{\"cmd\":\"reload_catalog\"}".to_string());
+
+            let mut out = String::new();
+            updated.to_json(&mut out);
+            Ok(out)
+        }
+
+        "channels_remove" => {
+            let cid = args
+                .get("channel_id")
+                .and_then(JsonValue::as_flexible_i64)
+                .ok_or_else(|| "Missing `channel_id`".to_string())?;
+            let removed = ctx.backend.with_store(|store| {
+                store.delete_channel(cid).map_err(|e| e.to_string())
+            })?;
+            if !removed {
+                return Err(format!("Channel {} not found", cid));
+            }
+            ctx.push_command_json("{\"cmd\":\"reload_catalog\"}".to_string());
+            Ok(format!("{{\"deleted\":true,\"channelId\":{}}}", cid))
+        }
+
+        "settings_get" => ctx.backend.with_store(|store| {
+            let st = store.get_settings().map_err(|e| e.to_string())?;
+            let mut out = String::new();
+            st.to_json(&mut out);
+            Ok(out)
+        }),
+
+        "settings_update" => {
+            let mut patch = String::new();
+            JsonValue::Object(args.clone()).to_json(&mut patch);
+            let updated = ctx.backend.with_store(|store| {
+                store.update_settings_json(&patch).map_err(|e| e.to_string())
+            })?;
+            let mut st_json = String::new();
+            updated.to_json(&mut st_json);
+            ctx.push_command_json(format!("{{\"cmd\":\"apply_settings\",\"settings\":{}}}", st_json));
+            Ok(st_json)
+        }
+
+        other => Err(format!("Unknown MCP tool: {}", other)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mcp_streamable_http_server_handles_initialize_tools_channels_sources_playback_and_settings() {
+        let mut server = McpServer::start_with_db_path(None, 0, false).expect("bind ephemeral MCP port");
+        let port = server.port();
+        assert!(port > 0);
+
+        // 1. Initialize handshake
+        let init_resp = forward_jsonrpc_over_http(
+            "127.0.0.1",
+            port,
+            r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"test","version":"1.0"}}}"#,
+        )
+        .unwrap()
+        .unwrap();
+        assert!(init_resp.contains("\"ferrite-iptv\""));
+        assert!(init_resp.contains("\"2025-03-26\""));
+
+        // 2. Notification returns HTTP 202 (None)
+        let notif = forward_jsonrpc_over_http(
+            "127.0.0.1",
+            port,
+            r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#,
+        )
+        .unwrap();
+        assert!(notif.is_none());
+
+        // 3. Add M3U source via tools/call
+        let add_src = forward_jsonrpc_over_http(
+            "127.0.0.1",
+            port,
+            r##"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"sources_add_m3u","arguments":{"name":"HK Live","raw_text":"#EXTM3U\n#EXTINF:-1 group-title=\"News\",RTHK 31 HD\nhttp://rthk.test/31.ts\n"}}}"##,
+        )
+        .unwrap()
+        .unwrap();
+        assert!(add_src.contains("HK Live"));
+        assert!(add_src.contains("\\\"channelCount\\\":1"));
+
+        // 4. Add a custom channel, modify it to favorite, and play it by fuzzy name!
+        let add_ch = forward_jsonrpc_over_http(
+            "127.0.0.1",
+            port,
+            r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"channels_add","arguments":{"playlist_id":1,"name":"ViuTV 99","group_name":"Entertainment","stream_url":"http://viu.test/99.m3u8"}}}"#,
+        )
+        .unwrap()
+        .unwrap();
+        assert!(add_ch.contains("ViuTV 99"));
+
+        let upd_ch = forward_jsonrpc_over_http(
+            "127.0.0.1",
+            port,
+            r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"channels_update","arguments":{"channel_id":2,"is_favorite":true,"name":"ViuTV 99 UHD"}}}"#,
+        )
+        .unwrap()
+        .unwrap();
+        assert!(upd_ch.contains("ViuTV 99 UHD"));
+
+        let play_ch = forward_jsonrpc_over_http(
+            "127.0.0.1",
+            port,
+            r#"{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"playback_play_channel","arguments":{"channel_name":"ViuTV"}}}"#,
+        )
+        .unwrap()
+        .unwrap();
+        assert!(play_ch.contains("\\\"status\\\":\\\"playing\\\""));
+
+        // 5. Update settings & verify UI command queue received play_channel + apply_settings
+        let set_upd = forward_jsonrpc_over_http(
+            "127.0.0.1",
+            port,
+            r#"{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"settings_update","arguments":{"defaultVolume":0.75,"liveSnapshotsEnabled":true}}}"#,
+        )
+        .unwrap()
+        .unwrap();
+        assert!(set_upd.contains("0.750"));
+
+        let drained = server.poll_commands_json();
+        assert!(drained.contains("\"play_channel\""));
+        assert!(drained.contains("\"apply_settings\""));
+        assert_eq!(server.poll_commands_json(), "[]");
+
+        // 6. Read resource `ferrite://status`
+        let res_read = forward_jsonrpc_over_http(
+            "127.0.0.1",
+            port,
+            r#"{"jsonrpc":"2.0","id":7,"method":"resources/read","params":{"uri":"ferrite://status"}}"#,
+        )
+        .unwrap()
+        .unwrap();
+        assert!(res_read.contains("ViuTV 99 UHD"));
+
+        server.stop();
+    }
+}

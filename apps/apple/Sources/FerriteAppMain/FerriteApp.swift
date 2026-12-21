@@ -4,11 +4,30 @@
 #if canImport(Ferrite)
 import Ferrite
 #endif
+import Foundation
 import SwiftUI
 
 @main
 struct FerriteApp: App {
-    @State private var viewModel = AppViewModel()
+    @State private var viewModel: AppViewModel
+
+    init() {
+        #if os(macOS)
+        let args = CommandLine.arguments
+        if args.contains("--mcp-stdio") {
+            var port: UInt16 = 9876
+            if let idx = args.firstIndex(of: "--mcp-port"),
+               idx + 1 < args.count,
+               let parsed = UInt16(args[idx + 1])
+            {
+                port = parsed
+            }
+            let code = RustCatalogBridge.runMcpStdioProxy(host: "127.0.0.1", port: port)
+            exit(code)
+        }
+        #endif
+        _viewModel = State(initialValue: AppViewModel())
+    }
 
     var body: some Scene {
         #if os(macOS)
@@ -68,6 +87,38 @@ struct FerriteApp: App {
                     viewModel.player.showDiagnosticsHUD.toggle()
                 }
                 .keyboardShortcut("i", modifiers: [.command])
+            }
+
+            CommandMenu("MCP Server") {
+                Toggle(
+                    "Enable MCP Server",
+                    isOn: Binding(
+                        get: { viewModel.isMcpEnabled },
+                        set: { viewModel.setMcpEnabled($0) }
+                    )
+                )
+                .keyboardShortcut("m", modifiers: [.command, .shift])
+
+                Toggle(
+                    "Allow LAN Connections",
+                    isOn: Binding(
+                        get: { viewModel.mcpAllowLan },
+                        set: { viewModel.setMcpAllowLan($0) }
+                    )
+                )
+
+                Divider()
+
+                Text(
+                    viewModel.isMcpEnabled
+                        ? "Active: \(viewModel.mcpEndpointURL)"
+                        : "Status: Stopped (port \(viewModel.mcpPort))"
+                )
+
+                Button("Copy MCP Endpoint URL") {
+                    viewModel.copyMcpEndpointToPasteboard()
+                }
+                .disabled(!viewModel.isMcpEnabled)
             }
         }
         #elseif os(tvOS)

@@ -88,8 +88,18 @@ data class EpgImportSummary(
     val matchedChannels: Int
 )
 
+data class AppSettingsRecord(
+    val mcpEnabled: Boolean,
+    val mcpPort: Int,
+    val mcpAllowLan: Boolean,
+    val enginePreference: String,
+    val defaultVolume: Float,
+    val showDiagnosticsHud: Boolean
+)
+
 class CatalogRepository(context: Context) : Closeable {
     private val handle: Long
+    private var mcpHandle: Long = 0L
 
     init {
         val dbFile = File(context.filesDir, "ferrite_catalog.db")
@@ -98,6 +108,7 @@ class CatalogRepository(context: Context) : Closeable {
     }
 
     override fun close() {
+        stopMcpServer()
         NativeBridge.nativeStoreClose(handle)
     }
 
@@ -259,6 +270,56 @@ class CatalogRepository(context: Context) : Closeable {
     fun deletePlaylist(playlistId: Long) {
         NativeBridge.nativeStoreDeletePlaylist(handle, playlistId)
     }
+
+    val isMcpRunning: Boolean
+        get() = mcpHandle != 0L
+
+    val mcpPort: Int
+        get() = if (mcpHandle != 0L) NativeBridge.nativeMcpPort(mcpHandle) else 9876
+
+    val mcpEndpointUrl: String
+        get() = if (mcpHandle != 0L) NativeBridge.nativeMcpEndpointUrl(mcpHandle) else "http://127.0.0.1:9876/mcp"
+
+    fun getSettings(): AppSettingsRecord =
+        parseSettings(ensureNoError(NativeBridge.nativeStoreGetSettingsJson(handle)))
+
+    fun updateSettings(patchJson: String): AppSettingsRecord =
+        parseSettings(ensureNoError(NativeBridge.nativeStoreUpdateSettingsJson(handle, patchJson)))
+
+    fun startMcpServer(port: Int = 9876, allowLan: Boolean = false): Boolean {
+        stopMcpServer()
+        val started = NativeBridge.nativeMcpStart(handle, port, allowLan)
+        mcpHandle = started
+        return started != 0L
+    }
+
+    fun stopMcpServer() {
+        if (mcpHandle != 0L) {
+            NativeBridge.nativeMcpStop(mcpHandle)
+            mcpHandle = 0L
+        }
+    }
+
+    fun pollMcpCommands(): JSONArray {
+        if (mcpHandle == 0L) return JSONArray()
+        val raw = NativeBridge.nativeMcpPollCommandsJson(mcpHandle)
+        return if (raw == "[]" || raw.isBlank()) JSONArray() else JSONArray(raw)
+    }
+
+    fun updateMcpStatus(statusJson: String) {
+        if (mcpHandle != 0L) {
+            NativeBridge.nativeMcpUpdateStatusJson(mcpHandle, statusJson)
+        }
+    }
+
+    private fun parseSettings(o: JSONObject) = AppSettingsRecord(
+        mcpEnabled = o.optBoolean("mcpEnabled", false),
+        mcpPort = o.optInt("mcpPort", 9876),
+        mcpAllowLan = o.optBoolean("mcpAllowLan", false),
+        enginePreference = o.optString("enginePreference", "auto"),
+        defaultVolume = o.optDouble("defaultVolume", 1.0).toFloat(),
+        showDiagnosticsHud = o.optBoolean("showDiagnosticsHud", true)
+    )
 
     private fun ensureNoError(json: String): JSONObject {
         val obj = JSONObject(json)

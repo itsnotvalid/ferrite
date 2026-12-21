@@ -71,14 +71,23 @@ public final class NativeBridge {
     public static native String nativeSessionStatsJson(long sessionHandle);
     public static native void nativeSessionDestroy(long sessionHandle);
 
-    public static void main(String[] args) {
+    public static native String nativeStoreGetSettingsJson(long storeHandle);
+    public static native String nativeStoreUpdateSettingsJson(long storeHandle, String patchJson);
+    public static native long nativeMcpStart(long storeHandle, int port, boolean allowLan);
+    public static native void nativeMcpStop(long mcpHandle);
+    public static native int nativeMcpPort(long mcpHandle);
+    public static native String nativeMcpEndpointUrl(long mcpHandle);
+    public static native String nativeMcpPollCommandsJson(long mcpHandle);
+    public static native void nativeMcpUpdateStatusJson(long mcpHandle, String statusJson);
+
+    public static void main(String[] args) throws Exception {
         // 1. Probe routing verification
         assert nativeProbeStream("http://x.test/live.ts", null, null) == 1;
         assert nativeProbeStream("https://x.test/index.m3u8", null, null) == 2;
         assert nativeProbeStream("https://x.test/live.flv", null, null) == 3;
         assert nativeProbeStream("rtp://@239.255.0.1:5000", null, null) == 4;
 
-        // 2. SQLite + FTS5 + Xtream + XMLTV EPG + Catch-up JNI roundtrip
+        // 2. SQLite + FTS5 + Xtream + XMLTV EPG + Catch-up + MCP Server JNI roundtrip
         long store = nativeStoreOpenInMemory();
         assert store != 0L;
 
@@ -111,6 +120,34 @@ public final class NativeBridge {
 
         String cu = nativeStoreResolveCatchupUrl(store, 1L, nowTs - 7200, nowTs - 3600, nowTs);
         assert cu != null && cu.contains("/timeshift/alice/pw123/60/") : "Unexpected catchup: " + cu;
+
+        // Verify persistent settings & live MCP server over JNI!
+        String settings = nativeStoreUpdateSettingsJson(store, "{\"mcpEnabled\":true,\"defaultVolume\":0.65}");
+        assert settings.contains("\"mcpEnabled\":true") && settings.contains("0.650") : "Bad settings: " + settings;
+
+        long mcp = nativeMcpStart(store, 0, false);
+        assert mcp != 0L;
+        int mcpPort = nativeMcpPort(mcp);
+        assert mcpPort > 0;
+        String endpoint = nativeMcpEndpointUrl(mcp);
+        assert endpoint.equals("http://127.0.0.1:" + mcpPort + "/mcp") : "Bad endpoint: " + endpoint;
+        nativeMcpUpdateStatusJson(mcp, "{\"isPlaying\":true,\"currentChannelName\":\"TVB News HD\"}");
+
+        java.net.HttpURLConnection conn = (java.net.HttpURLConnection) java.net.URI.create(endpoint).toURL().openConnection();
+        conn.setRequestMethod("POST");
+        conn.setDoOutput(true);
+        conn.setRequestProperty("Content-Type", "application/json");
+        byte[] reqBody = ("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\","
+            + "\"params\":{\"name\":\"playback_play_channel\",\"arguments\":{\"channel_name\":\"TVB News\"}}}")
+            .getBytes(StandardCharsets.UTF_8);
+        conn.getOutputStream().write(reqBody);
+        assert conn.getResponseCode() == 200;
+        String mcpResp = new String(conn.getInputStream().readAllBytes(), StandardCharsets.UTF_8);
+        assert mcpResp.contains("TVB News HD") : "Unexpected MCP HTTP response: " + mcpResp;
+
+        String queuedCmds = nativeMcpPollCommandsJson(mcp);
+        assert queuedCmds.contains("\"play_channel\"") : "Expected queued play_channel command, got " + queuedCmds;
+        nativeMcpStop(mcp);
 
         nativeStoreClose(store);
 

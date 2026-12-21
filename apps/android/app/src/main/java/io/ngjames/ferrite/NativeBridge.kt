@@ -125,4 +125,13 @@ object NativeBridge {
     ): Float
     @JvmStatic external fun nativeSessionStatsJson(sessionHandle: Long): String
     @JvmStatic external fun nativeSessionDestroy(sessionHandle: Long)
+
+    @JvmStatic external fun nativeStoreGetSettingsJson(storeHandle: Long): String
+    @JvmStatic external fun nativeStoreUpdateSettingsJson(storeHandle: Long, patchJson: String): String
+    @JvmStatic external fun nativeMcpStart(storeHandle: Long, port: Int, allowLan: Boolean): Long
+    @JvmStatic external fun nativeMcpStop(mcpHandle: Long)
+    @JvmStatic external fun nativeMcpPort(mcpHandle: Long): Int
+    @JvmStatic external fun nativeMcpEndpointUrl(mcpHandle: Long): String
+    @JvmStatic external fun nativeMcpPollCommandsJson(mcpHandle: Long): String
+    @JvmStatic external fun nativeMcpUpdateStatusJson(mcpHandle: Long, statusJson: String)
 }

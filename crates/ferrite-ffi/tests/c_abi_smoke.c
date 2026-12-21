@@ -95,6 +95,40 @@ int main(void) {
     assert(cu_url != NULL && strstr(cu_url, "/timeshift/bob/s3cr3t/60/") != NULL);
     ferrite_string_free(cu_url);
 
+    // 1b. Settings CRUD + Channel CRUD + Live MCP Server C-ABI verification
+    char *upd_settings = ferrite_store_update_settings_json(
+        store, "{\"mcpEnabled\":true,\"mcpPort\":9876,\"defaultVolume\":0.8}"
+    );
+    assert(upd_settings != NULL && strstr(upd_settings, "\"mcpEnabled\":true") != NULL);
+    ferrite_string_free(upd_settings);
+
+    char *added_ch = ferrite_store_add_channel_json(
+        store, 1, "RTHK 32 Live", "HK Public", "https://rthk.test/32.m3u8", NULL, "rthk.32"
+    );
+    assert(added_ch != NULL && strstr(added_ch, "RTHK 32 Live") != NULL);
+    ferrite_string_free(added_ch);
+
+    char *patched_ch = ferrite_store_update_channel_json(
+        store, 2, "{\"name\":\"RTHK 32 UHD\",\"isFavorite\":true}"
+    );
+    assert(patched_ch != NULL && strstr(patched_ch, "RTHK 32 UHD") != NULL);
+    ferrite_string_free(patched_ch);
+
+    FerriteMcpServerHandle *mcp = ferrite_mcp_server_start(store, 0, false);
+    assert(mcp != NULL);
+    uint16_t mcp_port = ferrite_mcp_server_port(mcp);
+    assert(mcp_port > 0);
+    char *mcp_url = ferrite_mcp_server_endpoint_url(mcp);
+    assert(mcp_url != NULL && strstr(mcp_url, "/mcp") != NULL);
+    ferrite_string_free(mcp_url);
+    ferrite_mcp_server_update_status_json(mcp, "{\"isPlaying\":true,\"volume\":0.8}");
+    char *mcp_cmds = ferrite_mcp_server_poll_commands_json(mcp);
+    assert(mcp_cmds != NULL && strcmp(mcp_cmds, "[]") == 0);
+    ferrite_string_free(mcp_cmds);
+    ferrite_mcp_server_stop(mcp);
+
+    assert(ferrite_store_delete_channel(store, 2) == 0);
+
     ferrite_store_free(store);
 
     // 2. Phase 3: Probe Routing (MPEG-TS, HLS, HTTP-FLV, UDP/RTP)

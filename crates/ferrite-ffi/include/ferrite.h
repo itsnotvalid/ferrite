@@ -34,6 +34,7 @@ typedef struct FerriteStoreHandle FerriteStoreHandle;
 typedef struct FerriteMediaSessionHandle FerriteMediaSessionHandle;
 typedef struct FerriteHlsSessionHandle FerriteHlsSessionHandle;
 typedef struct FerriteUdpSessionHandle FerriteUdpSessionHandle;
+typedef struct FerriteMcpServerHandle FerriteMcpServerHandle;
 
 typedef struct FerriteDemuxStats {
     uint64_t bytes_received;
@@ -243,6 +244,41 @@ int32_t ferrite_store_set_preferred_stream(
     size_t stream_idx
 );
 int32_t ferrite_store_delete_playlist(FerriteStoreHandle *store, int64_t playlist_id);
+
+// Persistent Application Settings & Extended Channel CRUD
+char *ferrite_store_get_settings_json(FerriteStoreHandle *store);
+char *ferrite_store_update_settings_json(FerriteStoreHandle *store, const char *patch_json);
+char *ferrite_store_add_channel_json(
+    FerriteStoreHandle *store,
+    int64_t playlist_id,
+    const char *name,
+    const char *group_name,
+    const char *stream_url,
+    const char *logo_url,
+    const char *tvg_id
+);
+char *ferrite_store_update_channel_json(
+    FerriteStoreHandle *store,
+    int64_t channel_id,
+    const char *patch_json
+);
+int32_t ferrite_store_delete_channel(FerriteStoreHandle *store, int64_t channel_id);
+
+// Embedded Model Context Protocol (MCP) Server & CLI `--mcp-stdio` Bridge
+int32_t ferrite_mcp_run_stdio_proxy(const char *host, uint16_t port);
+FerriteMcpServerHandle *ferrite_mcp_server_start(
+    FerriteStoreHandle *store,
+    uint16_t port,
+    bool allow_lan
+);
+void ferrite_mcp_server_stop(FerriteMcpServerHandle *mcp);
+uint16_t ferrite_mcp_server_port(const FerriteMcpServerHandle *mcp);
+char *ferrite_mcp_server_endpoint_url(const FerriteMcpServerHandle *mcp);
+char *ferrite_mcp_server_poll_commands_json(FerriteMcpServerHandle *mcp);
+void ferrite_mcp_server_update_status_json(
+    FerriteMcpServerHandle *mcp,
+    const char *status_json
+);
 
 #ifdef __cplusplus
 }

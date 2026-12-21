@@ -18,7 +18,7 @@ use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 
 use ferrite_core::json::{push_json_opt_str, push_json_str};
-use ferrite_core::{build_xtream_api_urls, CatalogStore};
+use ferrite_core::{build_xtream_api_urls, CatalogStore, McpServer};
 use ferrite_media::{
     parse_hls_manifest, probe_stream, select_best_variant, ContainerFormat, EngineRoute,
     HlsLiveTracker, HlsManifest, LiveRateController, PipelineEvent, TsMediaSession, UdpEndpoint,
@@ -156,7 +156,11 @@ unsafe fn jni_direct_buffer_mut<'a>(env: JNIEnv, buf: JObject) -> Option<&'a mut
 }
 
 struct JniStoreBox {
-    store: Mutex<CatalogStore>,
+    store: Arc<Mutex<CatalogStore>>,
+}
+
+struct JniMcpBox {
+    server: Mutex<McpServer>,
 }
 
 struct JniHlsBox {
@@ -385,7 +389,7 @@ pub unsafe extern "C" fn Java_io_ngjames_ferrite_NativeBridge_nativeStoreOpen(
         let path_str = jni_get_string(env, db_path)?;
         let store = CatalogStore::open(Path::new(&path_str)).ok()?;
         let boxed = Box::new(JniStoreBox {
-            store: Mutex::new(store),
+            store: Arc::new(Mutex::new(store)),
         });
         Some(Box::into_raw(boxed) as JLong)
     }))
@@ -402,7 +406,7 @@ pub unsafe extern "C" fn Java_io_ngjames_ferrite_NativeBridge_nativeStoreOpenInM
     catch_unwind(|| {
         let store = CatalogStore::open_in_memory().ok()?;
         let boxed = Box::new(JniStoreBox {
-            store: Mutex::new(store),
+            store: Arc::new(Mutex::new(store)),
         });
         Some(Box::into_raw(boxed) as JLong)
     })
@@ -1377,4 +1381,183 @@ pub unsafe extern "C" fn Java_io_ngjames_ferrite_NativeBridge_nativeSessionDestr
             }
         });
     }
+}
+
+// MARK: - Persistent App Settings & Embedded MCP Server JNI
+
+#[no_mangle]
+pub unsafe extern "C" fn Java_io_ngjames_ferrite_NativeBridge_nativeStoreGetSettingsJson(
+    env: JNIEnv,
+    _class: JClass,
+    store_handle: JLong,
+) -> JString {
+    if store_handle == 0 {
+        return jni_json_err(env, "null_store");
+    }
+    catch_unwind(AssertUnwindSafe(|| {
+        let boxed = &*(store_handle as *const JniStoreBox);
+        let Ok(store) = boxed.store.lock() else {
+            return jni_json_err(env, "store_poisoned");
+        };
+        match store.get_settings() {
+            Ok(settings) => {
+                let mut out = String::new();
+                settings.to_json(&mut out);
+                jni_new_string(env, &out)
+            }
+            Err(e) => jni_json_err(env, &e.to_string()),
+        }
+    }))
+    .unwrap_or_else(|_| jni_json_err(env, "panic_in_get_settings"))
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn Java_io_ngjames_ferrite_NativeBridge_nativeStoreUpdateSettingsJson(
+    env: JNIEnv,
+    _class: JClass,
+    store_handle: JLong,
+    patch_json: JString,
+) -> JString {
+    if store_handle == 0 {
+        return jni_json_err(env, "null_store");
+    }
+    catch_unwind(AssertUnwindSafe(|| {
+        let Some(patch) = jni_get_string(env, patch_json) else {
+            return jni_json_err(env, "empty_patch_json");
+        };
+        let boxed = &*(store_handle as *const JniStoreBox);
+        let Ok(store) = boxed.store.lock() else {
+            return jni_json_err(env, "store_poisoned");
+        };
+        match store.update_settings_json(&patch) {
+            Ok(settings) => {
+                let mut out = String::new();
+                settings.to_json(&mut out);
+                jni_new_string(env, &out)
+            }
+            Err(e) => jni_json_err(env, &e.to_string()),
+        }
+    }))
+    .unwrap_or_else(|_| jni_json_err(env, "panic_in_update_settings"))
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn Java_io_ngjames_ferrite_NativeBridge_nativeMcpStart(
+    _env: JNIEnv,
+    _class: JClass,
+    store_handle: JLong,
+    port: JInt,
+    allow_lan: JBoolean,
+) -> JLong {
+    if store_handle == 0 {
+        return 0;
+    }
+    catch_unwind(AssertUnwindSafe(|| {
+        let boxed_store = &*(store_handle as *const JniStoreBox);
+        let shared = Arc::clone(&boxed_store.store);
+        let p = (port.clamp(0, 65535)) as u16;
+        let server = McpServer::start_with_shared_store(shared, p, allow_lan != 0).ok()?;
+        let boxed = Box::new(JniMcpBox {
+            server: Mutex::new(server),
+        });
+        Some(Box::into_raw(boxed) as JLong)
+    }))
+    .ok()
+    .flatten()
+    .unwrap_or(0)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn Java_io_ngjames_ferrite_NativeBridge_nativeMcpStop(
+    _env: JNIEnv,
+    _class: JClass,
+    mcp_handle: JLong,
+) {
+    if mcp_handle != 0 {
+        let _ = catch_unwind(|| {
+            drop(Box::from_raw(mcp_handle as *mut JniMcpBox));
+        });
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn Java_io_ngjames_ferrite_NativeBridge_nativeMcpPort(
+    _env: JNIEnv,
+    _class: JClass,
+    mcp_handle: JLong,
+) -> JInt {
+    if mcp_handle == 0 {
+        return 0;
+    }
+    catch_unwind(AssertUnwindSafe(|| {
+        let boxed = &*(mcp_handle as *const JniMcpBox);
+        boxed
+            .server
+            .lock()
+            .map(|s| s.port() as JInt)
+            .unwrap_or(0)
+    }))
+    .unwrap_or(0)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn Java_io_ngjames_ferrite_NativeBridge_nativeMcpEndpointUrl(
+    env: JNIEnv,
+    _class: JClass,
+    mcp_handle: JLong,
+) -> JString {
+    if mcp_handle == 0 {
+        return ptr::null_mut();
+    }
+    catch_unwind(AssertUnwindSafe(|| {
+        let boxed = &*(mcp_handle as *const JniMcpBox);
+        let url = boxed
+            .server
+            .lock()
+            .map(|s| s.endpoint_url())
+            .unwrap_or_default();
+        jni_new_string(env, &url)
+    }))
+    .unwrap_or(ptr::null_mut())
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn Java_io_ngjames_ferrite_NativeBridge_nativeMcpPollCommandsJson(
+    env: JNIEnv,
+    _class: JClass,
+    mcp_handle: JLong,
+) -> JString {
+    if mcp_handle == 0 {
+        return jni_new_string(env, "[]");
+    }
+    catch_unwind(AssertUnwindSafe(|| {
+        let boxed = &*(mcp_handle as *const JniMcpBox);
+        let json = boxed
+            .server
+            .lock()
+            .map(|s| s.poll_commands_json())
+            .unwrap_or_else(|_| "[]".to_string());
+        jni_new_string(env, &json)
+    }))
+    .unwrap_or_else(|_| jni_new_string(env, "[]"))
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn Java_io_ngjames_ferrite_NativeBridge_nativeMcpUpdateStatusJson(
+    env: JNIEnv,
+    _class: JClass,
+    mcp_handle: JLong,
+    status_json: JString,
+) {
+    if mcp_handle == 0 {
+        return;
+    }
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        if let Some(raw) = jni_get_string(env, status_json) {
+            let boxed = &*(mcp_handle as *const JniMcpBox);
+            if let Ok(srv) = boxed.server.lock() {
+                srv.update_player_status_json(&raw);
+            }
+        }
+    }));
 }

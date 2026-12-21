@@ -180,3 +180,62 @@ public struct PlaybackDiagnostics: Sendable {
         return "\(width)×\(height)\(scan)\(depth)"
     }
 }
+
+public struct AppSettingsRecord: Codable, Equatable, Sendable {
+    public var mcpEnabled: Bool
+    public var mcpPort: Int
+    public var mcpAllowLan: Bool
+    public var enginePreference: String
+    public var defaultVolume: Float
+    public var liveSnapshotsEnabled: Bool
+    public var showDiagnosticsHud: Bool
+    public var targetBufferMs: Int
+    public var customUserAgent: String?
+}
+
+public struct McpCommandRecord: Decodable, Sendable {
+    public let cmd: String
+    public let channelId: Int64?
+    public let routeIndex: Int?
+    public let slot: Int?
+    public let action: String?
+    public let volume: Double?
+    public let muted: Bool?
+    public let enginePreference: String?
+    public let multiViewEnabled: Bool?
+    public let focusedSlot: Int?
+    public let showDiagnosticsHud: Bool?
+    public let showEpg: Bool?
+    public let startTs: Int64?
+    public let stopTs: Int64?
+    public let title: String?
+    public let catchupUrl: String?
+    public let name: String?
+    public let url: String?
+    public let epgUrl: String?
+    public let serverUrl: String?
+    public let username: String?
+    public let password: String?
+    public let playlistId: Int64?
+    public let settings: AppSettingsRecord?
+}
+
+public struct McpPlayerStatusPayload: Encodable, Sendable {
+    public let isPlaying: Bool
+    public let isMuted: Bool
+    public let volume: Float
+    public let enginePreference: String
+    public let activeEngine: String
+    public let multiViewEnabled: Bool
+    public let focusedSlot: Int
+    public let showDiagnosticsHud: Bool
+    public let showEpg: Bool
+    public let currentChannelId: Int64?
+    public let currentChannelName: String?
+    public let currentGroupName: String?
+    public let currentStreamUrl: String?
+    public let activeRouteIndex: Int
+    public let catchupTitle: String?
+    public let bitrateMbps: Double
+    public let resolution: String?
+}

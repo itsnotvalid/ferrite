@@ -52,13 +52,22 @@ class HybridAndroidPlayer(private val context: Context) : FerriteCodecEngine.Lis
 
     var isPlaying: Boolean = false
         private set
+    var volumeLevel: Float = 1.0f
+        set(value) {
+            field = value.coerceIn(0f, 1f)
+            applyEffectiveVolume()
+        }
     var isMuted: Boolean = false
         set(value) {
             field = value
-            val vol = if (value) 0f else 1f
-            rustEngine.setVolume(vol)
-            exoPlayer?.volume = vol
+            applyEffectiveVolume()
         }
+
+    private fun applyEffectiveVolume() {
+        val vol = if (isMuted) 0f else volumeLevel
+        rustEngine.setVolume(vol)
+        exoPlayer?.volume = vol
+    }
 
     var telemetry = PlaybackTelemetry()
         private set

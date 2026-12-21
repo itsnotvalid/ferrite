@@ -13,8 +13,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 
-use ferrite_core::json::{push_json_opt_str, push_json_str};
-use ferrite_core::{build_xtream_api_urls, CatalogStore};
+use ferrite_core::json::{parse_json, push_json_opt_str, push_json_str, JsonValue};
+use ferrite_core::{build_xtream_api_urls, run_stdio_proxy, CatalogStore, McpServer};
 use ferrite_media::{
     parse_hls_manifest, probe_stream, select_best_variant, ContainerFormat, EngineRoute,
     HlsLiveTracker, HlsManifest, LiveRateController, PipelineEvent, TsMediaSession, UdpEndpoint,
@@ -37,7 +37,11 @@ pub const FERRITE_ROUTE_RUST_FLV: i32 = 3;
 pub const FERRITE_ROUTE_RUST_UDP_RTP: i32 = 4;
 
 pub struct FerriteStoreHandle {
-    store: CatalogStore,
+    store: Arc<Mutex<CatalogStore>>,
+}
+
+pub struct FerriteMcpServerHandle {
+    server: McpServer,
 }
 
 pub struct FerriteMediaSessionHandle {
@@ -637,7 +641,9 @@ pub unsafe extern "C" fn ferrite_store_open(db_path: *const c_char) -> *mut Ferr
     catch_unwind(|| {
         let path_str = opt_cstr(db_path)?;
         let store = CatalogStore::open(Path::new(path_str)).ok()?;
-        Some(Box::into_raw(Box::new(FerriteStoreHandle { store })))
+        Some(Box::into_raw(Box::new(FerriteStoreHandle {
+            store: Arc::new(Mutex::new(store)),
+        })))
     })
     .ok()
     .flatten()
@@ -648,7 +654,9 @@ pub unsafe extern "C" fn ferrite_store_open(db_path: *const c_char) -> *mut Ferr
 pub unsafe extern "C" fn ferrite_store_open_in_memory() -> *mut FerriteStoreHandle {
     catch_unwind(|| {
         let store = CatalogStore::open_in_memory().ok()?;
-        Some(Box::into_raw(Box::new(FerriteStoreHandle { store })))
+        Some(Box::into_raw(Box::new(FerriteStoreHandle {
+            store: Arc::new(Mutex::new(store)),
+        })))
     })
     .ok()
     .flatten()
@@ -686,10 +694,10 @@ pub unsafe extern "C" fn ferrite_store_import_playlist_json(
         } else {
             None
         };
-        match (*store)
-            .store
-            .import_playlist_text(pid, name_str, src_str, body)
-        {
+        let Ok(mut guard) = (*store).store.lock() else {
+            return json_error("store_poisoned");
+        };
+        match guard.import_playlist_text(pid, name_str, src_str, body) {
             Ok(summary) => {
                 let mut out = String::new();
                 summary.to_json(&mut out);
@@ -732,9 +740,10 @@ pub unsafe extern "C" fn ferrite_store_import_xtream_json(
             None
         };
 
-        match (*store).store.import_xtream_json(
-            pid, name_str, srv, usr, pwd, auth, cats, streams,
-        ) {
+        let Ok(mut guard) = (*store).store.lock() else {
+            return json_error("store_poisoned");
+        };
+        match guard.import_xtream_json(pid, name_str, srv, usr, pwd, auth, cats, streams) {
             Ok(summary) => {
                 let mut out = String::new();
                 summary.to_json(&mut out);
@@ -761,7 +770,10 @@ pub unsafe extern "C" fn ferrite_store_import_epg_bytes_json(
     }
     catch_unwind(AssertUnwindSafe(|| {
         let payload = slice::from_raw_parts(bytes_ptr, bytes_len);
-        match (*store).store.import_epg_bytes(payload, retain_from_ts) {
+        let Ok(mut guard) = (*store).store.lock() else {
+            return json_error("store_poisoned");
+        };
+        match guard.import_epg_bytes(payload, retain_from_ts) {
             Ok(sum) => {
                 let out = format!(
                     "{{\"channelsParsed\":{},\"programmesImported\":{},\"matchedChannels\":{}}}",
@@ -782,19 +794,24 @@ pub unsafe extern "C" fn ferrite_store_list_playlists_json(
     if store.is_null() {
         return json_error("null_store");
     }
-    catch_unwind(AssertUnwindSafe(|| match (*store).store.list_playlists() {
-        Ok(list) => {
-            let mut out = String::from("[");
-            for (i, p) in list.iter().enumerate() {
-                if i > 0 {
-                    out.push(',');
+    catch_unwind(AssertUnwindSafe(|| {
+        let Ok(guard) = (*store).store.lock() else {
+            return json_error("store_poisoned");
+        };
+        match guard.list_playlists() {
+            Ok(list) => {
+                let mut out = String::from("[");
+                for (i, p) in list.iter().enumerate() {
+                    if i > 0 {
+                        out.push(',');
+                    }
+                    p.to_json(&mut out);
                 }
-                p.to_json(&mut out);
+                out.push(']');
+                into_c_string(out)
             }
-            out.push(']');
-            into_c_string(out)
+            Err(e) => json_error(&e.to_string()),
         }
-        Err(e) => json_error(&e.to_string()),
     }))
     .unwrap_or_else(|_| json_error("panic_in_list_playlists"))
 }
@@ -813,7 +830,10 @@ pub unsafe extern "C" fn ferrite_store_list_groups_json(
         } else {
             None
         };
-        match (*store).store.list_groups(pid) {
+        let Ok(guard) = (*store).store.lock() else {
+            return json_error("store_poisoned");
+        };
+        match guard.list_groups(pid) {
             Ok(groups) => {
                 let mut out = String::from("[");
                 for (i, g) in groups.iter().enumerate() {
@@ -852,7 +872,10 @@ pub unsafe extern "C" fn ferrite_store_list_channels_json(
             None
         };
         let grp = opt_cstr(group_name).filter(|s| !s.is_empty());
-        match (*store).store.list_channels(pid, grp, favorites_only) {
+        let Ok(guard) = (*store).store.lock() else {
+            return json_error("store_poisoned");
+        };
+        match guard.list_channels(pid, grp, favorites_only) {
             Ok(channels) => {
                 let mut out = String::with_capacity(channels.len() * 192 + 2);
                 out.push('[');
@@ -882,7 +905,10 @@ pub unsafe extern "C" fn ferrite_store_search_channels_json(
     }
     catch_unwind(AssertUnwindSafe(|| {
         let q = opt_cstr(query).unwrap_or("");
-        match (*store).store.search_channels(q, limit) {
+        let Ok(guard) = (*store).store.lock() else {
+            return json_error("store_poisoned");
+        };
+        match guard.search_channels(q, limit) {
             Ok(channels) => {
                 let mut out = String::with_capacity(channels.len() * 192 + 2);
                 out.push('[');
@@ -910,7 +936,10 @@ pub unsafe extern "C" fn ferrite_store_get_streams_json(
         return json_error("null_store");
     }
     catch_unwind(AssertUnwindSafe(|| {
-        match (*store).store.get_channel_streams(channel_id) {
+        let Ok(guard) = (*store).store.lock() else {
+            return json_error("store_poisoned");
+        };
+        match guard.get_channel_streams(channel_id) {
             Ok(routes) => {
                 let mut out = String::from("[");
                 for (i, r) in routes.iter().enumerate() {
@@ -953,7 +982,10 @@ pub unsafe extern "C" fn ferrite_store_list_now_playing_json(
         } else {
             None
         };
-        match (*store).store.list_now_playing(pid, now_ts) {
+        let Ok(guard) = (*store).store.lock() else {
+            return json_error("store_poisoned");
+        };
+        match guard.list_now_playing(pid, now_ts) {
             Ok(items) => {
                 let mut out = String::with_capacity(items.len() * 140 + 2);
                 out.push('[');
@@ -984,10 +1016,10 @@ pub unsafe extern "C" fn ferrite_store_list_channel_programmes_json(
         return json_error("null_store");
     }
     catch_unwind(AssertUnwindSafe(|| {
-        match (*store)
-            .store
-            .list_channel_programmes(channel_id, from_ts, to_ts, now_ts)
-        {
+        let Ok(guard) = (*store).store.lock() else {
+            return json_error("store_poisoned");
+        };
+        match guard.list_channel_programmes(channel_id, from_ts, to_ts, now_ts) {
             Ok(list) => {
                 let mut out = String::with_capacity(list.len() * 180 + 2);
                 out.push('[');
@@ -1018,7 +1050,10 @@ pub unsafe extern "C" fn ferrite_store_search_programmes_json(
     }
     catch_unwind(AssertUnwindSafe(|| {
         let q = opt_cstr(query).unwrap_or("");
-        match (*store).store.search_programmes(q, now_ts, limit) {
+        let Ok(guard) = (*store).store.lock() else {
+            return json_error("store_poisoned");
+        };
+        match guard.search_programmes(q, now_ts, limit) {
             Ok(hits) => {
                 let mut out = String::with_capacity(hits.len() * 180 + 2);
                 out.push('[');
@@ -1049,14 +1084,14 @@ pub unsafe extern "C" fn ferrite_store_resolve_catchup_url(
         return ptr::null_mut();
     }
     catch_unwind(AssertUnwindSafe(|| {
-        match (*store)
-            .store
-            .resolve_channel_catchup_url(channel_id, start_ts, stop_ts, now_ts)
-        {
-            Ok(Some(url)) => into_c_string(url),
-            _ => ptr::null_mut(),
+        let guard = (*store).store.lock().ok()?;
+        match guard.resolve_channel_catchup_url(channel_id, start_ts, stop_ts, now_ts) {
+            Ok(Some(url)) => Some(into_c_string(url)),
+            _ => None,
         }
     }))
+    .ok()
+    .flatten()
     .unwrap_or(ptr::null_mut())
 }
 
@@ -1070,7 +1105,10 @@ pub unsafe extern "C" fn ferrite_store_set_favorite(
         return -1;
     }
     catch_unwind(AssertUnwindSafe(|| {
-        match (*store).store.set_favorite(channel_id, is_favorite) {
+        let Ok(guard) = (*store).store.lock() else {
+            return -2;
+        };
+        match guard.set_favorite(channel_id, is_favorite) {
             Ok(()) => 0,
             Err(_) => -1,
         }
@@ -1088,7 +1126,10 @@ pub unsafe extern "C" fn ferrite_store_set_preferred_stream(
         return -1;
     }
     catch_unwind(AssertUnwindSafe(|| {
-        match (*store).store.set_preferred_stream(channel_id, stream_idx) {
+        let Ok(guard) = (*store).store.lock() else {
+            return -2;
+        };
+        match guard.set_preferred_stream(channel_id, stream_idx) {
             Ok(()) => 0,
             Err(_) => -1,
         }
@@ -1105,12 +1146,293 @@ pub unsafe extern "C" fn ferrite_store_delete_playlist(
         return -1;
     }
     catch_unwind(AssertUnwindSafe(|| {
-        match (*store).store.delete_playlist(playlist_id) {
+        let Ok(mut guard) = (*store).store.lock() else {
+            return -2;
+        };
+        match guard.delete_playlist(playlist_id) {
             Ok(()) => 0,
             Err(_) => -1,
         }
     }))
     .unwrap_or(-2)
+}
+
+// MARK: - Persistent App Settings & Extended Channel CRUD
+
+#[no_mangle]
+pub unsafe extern "C" fn ferrite_store_get_settings_json(
+    store: *mut FerriteStoreHandle,
+) -> *mut c_char {
+    if store.is_null() {
+        return json_error("null_store");
+    }
+    catch_unwind(AssertUnwindSafe(|| {
+        let Ok(guard) = (*store).store.lock() else {
+            return json_error("store_poisoned");
+        };
+        match guard.get_settings() {
+            Ok(settings) => {
+                let mut out = String::new();
+                settings.to_json(&mut out);
+                into_c_string(out)
+            }
+            Err(e) => json_error(&e.to_string()),
+        }
+    }))
+    .unwrap_or_else(|_| json_error("panic_in_get_settings"))
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn ferrite_store_update_settings_json(
+    store: *mut FerriteStoreHandle,
+    patch_json: *const c_char,
+) -> *mut c_char {
+    if store.is_null() {
+        return json_error("null_store");
+    }
+    catch_unwind(AssertUnwindSafe(|| {
+        let Some(patch) = opt_cstr(patch_json) else {
+            return json_error("invalid_patch_json");
+        };
+        let Ok(guard) = (*store).store.lock() else {
+            return json_error("store_poisoned");
+        };
+        match guard.update_settings_json(patch) {
+            Ok(settings) => {
+                let mut out = String::new();
+                settings.to_json(&mut out);
+                into_c_string(out)
+            }
+            Err(e) => json_error(&e.to_string()),
+        }
+    }))
+    .unwrap_or_else(|_| json_error("panic_in_update_settings"))
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn ferrite_store_add_channel_json(
+    store: *mut FerriteStoreHandle,
+    playlist_id: i64,
+    name: *const c_char,
+    group_name: *const c_char,
+    stream_url: *const c_char,
+    logo_url: *const c_char,
+    tvg_id: *const c_char,
+) -> *mut c_char {
+    if store.is_null() {
+        return json_error("null_store");
+    }
+    catch_unwind(AssertUnwindSafe(|| {
+        let ch_name = opt_cstr(name).unwrap_or("Custom Channel");
+        let grp_name = opt_cstr(group_name).unwrap_or("Custom");
+        let Some(url) = opt_cstr(stream_url).filter(|s| !s.trim().is_empty()) else {
+            return json_error("empty_stream_url");
+        };
+        let logo = opt_cstr(logo_url).filter(|s| !s.is_empty());
+        let tvg = opt_cstr(tvg_id).filter(|s| !s.is_empty());
+        let pid = if playlist_id > 0 {
+            Some(playlist_id)
+        } else {
+            None
+        };
+        let Ok(mut guard) = (*store).store.lock() else {
+            return json_error("store_poisoned");
+        };
+        match guard.add_channel(pid, ch_name, grp_name, url, logo, tvg, None, None) {
+            Ok(rec) => {
+                let mut out = String::new();
+                rec.to_json(&mut out);
+                into_c_string(out)
+            }
+            Err(e) => json_error(&e.to_string()),
+        }
+    }))
+    .unwrap_or_else(|_| json_error("panic_in_add_channel"))
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn ferrite_store_update_channel_json(
+    store: *mut FerriteStoreHandle,
+    channel_id: i64,
+    patch_json: *const c_char,
+) -> *mut c_char {
+    if store.is_null() {
+        return json_error("null_store");
+    }
+    catch_unwind(AssertUnwindSafe(|| {
+        let Some(raw) = opt_cstr(patch_json) else {
+            return json_error("invalid_patch_json");
+        };
+        let Ok(parsed) = parse_json(raw) else {
+            return json_error("malformed_patch_json");
+        };
+        let Some(obj) = parsed.as_object() else {
+            return json_error("expected_json_object");
+        };
+        let name = obj.get("name").and_then(JsonValue::as_str);
+        let group_name = obj
+            .get("groupName")
+            .or_else(|| obj.get("group_name"))
+            .and_then(JsonValue::as_str);
+        let stream_url = obj
+            .get("streamUrl")
+            .or_else(|| obj.get("stream_url"))
+            .and_then(JsonValue::as_str);
+        let logo_url = obj
+            .get("logoUrl")
+            .or_else(|| obj.get("logo_url"))
+            .and_then(JsonValue::as_str);
+        let tvg_id = obj
+            .get("tvgId")
+            .or_else(|| obj.get("tvg_id"))
+            .and_then(JsonValue::as_str);
+        let is_fav = obj
+            .get("isFavorite")
+            .or_else(|| obj.get("is_favorite"))
+            .and_then(JsonValue::as_bool);
+        let is_hid = obj
+            .get("isHidden")
+            .or_else(|| obj.get("is_hidden"))
+            .and_then(JsonValue::as_bool);
+        let pref_idx = obj
+            .get("preferredStreamIdx")
+            .or_else(|| obj.get("preferred_stream_idx"))
+            .and_then(JsonValue::as_flexible_i64)
+            .map(|v| v.max(0) as usize);
+
+        let Ok(mut guard) = (*store).store.lock() else {
+            return json_error("store_poisoned");
+        };
+        match guard.update_channel(
+            channel_id, name, group_name, stream_url, logo_url, tvg_id, is_fav, is_hid, pref_idx,
+        ) {
+            Ok(Some(rec)) => {
+                let mut out = String::new();
+                rec.to_json(&mut out);
+                into_c_string(out)
+            }
+            Ok(None) => json_error("channel_not_found"),
+            Err(e) => json_error(&e.to_string()),
+        }
+    }))
+    .unwrap_or_else(|_| json_error("panic_in_update_channel"))
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn ferrite_store_delete_channel(
+    store: *mut FerriteStoreHandle,
+    channel_id: i64,
+) -> i32 {
+    if store.is_null() {
+        return -1;
+    }
+    catch_unwind(AssertUnwindSafe(|| {
+        let Ok(mut guard) = (*store).store.lock() else {
+            return -2;
+        };
+        match guard.delete_channel(channel_id) {
+            Ok(true) => 0,
+            Ok(false) => 1,
+            Err(_) => -1,
+        }
+    }))
+    .unwrap_or(-2)
+}
+
+// MARK: - Embedded MCP Server & CLI `--mcp-stdio` Bridge
+
+#[no_mangle]
+pub unsafe extern "C" fn ferrite_mcp_run_stdio_proxy(host: *const c_char, port: u16) -> i32 {
+    catch_unwind(|| {
+        let host_str = opt_cstr(host)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("127.0.0.1");
+        let actual_port = if port == 0 {
+            ferrite_core::MCP_DEFAULT_PORT
+        } else {
+            port
+        };
+        run_stdio_proxy(host_str, actual_port)
+    })
+    .unwrap_or(1)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn ferrite_mcp_server_start(
+    store: *mut FerriteStoreHandle,
+    port: u16,
+    allow_lan: bool,
+) -> *mut FerriteMcpServerHandle {
+    if store.is_null() {
+        return ptr::null_mut();
+    }
+    catch_unwind(AssertUnwindSafe(|| {
+        let shared = Arc::clone(&(*store).store);
+        let server = McpServer::start_with_shared_store(shared, port, allow_lan).ok()?;
+        Some(Box::into_raw(Box::new(FerriteMcpServerHandle { server })))
+    }))
+    .ok()
+    .flatten()
+    .unwrap_or(ptr::null_mut())
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn ferrite_mcp_server_stop(mcp: *mut FerriteMcpServerHandle) {
+    if !mcp.is_null() {
+        let _ = catch_unwind(AssertUnwindSafe(|| {
+            let mut boxed = Box::from_raw(mcp);
+            boxed.server.stop();
+        }));
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn ferrite_mcp_server_port(mcp: *const FerriteMcpServerHandle) -> u16 {
+    if mcp.is_null() {
+        return 0;
+    }
+    catch_unwind(AssertUnwindSafe(|| (*mcp).server.port())).unwrap_or(0)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn ferrite_mcp_server_endpoint_url(
+    mcp: *const FerriteMcpServerHandle,
+) -> *mut c_char {
+    if mcp.is_null() {
+        return ptr::null_mut();
+    }
+    catch_unwind(AssertUnwindSafe(|| {
+        into_c_string((*mcp).server.endpoint_url())
+    }))
+    .unwrap_or(ptr::null_mut())
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn ferrite_mcp_server_poll_commands_json(
+    mcp: *mut FerriteMcpServerHandle,
+) -> *mut c_char {
+    if mcp.is_null() {
+        return into_c_string("[]".to_string());
+    }
+    catch_unwind(AssertUnwindSafe(|| {
+        into_c_string((*mcp).server.poll_commands_json())
+    }))
+    .unwrap_or_else(|_| into_c_string("[]".to_string()))
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn ferrite_mcp_server_update_status_json(
+    mcp: *mut FerriteMcpServerHandle,
+    status_json: *const c_char,
+) {
+    if mcp.is_null() {
+        return;
+    }
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        if let Some(raw) = opt_cstr(status_json) {
+            (*mcp).server.update_player_status_json(raw);
+        }
+    }));
 }
 
 #[cfg(test)]

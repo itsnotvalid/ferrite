@@ -16,6 +16,16 @@ mod win32_net;
 mod win32_ui;
 
 fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    if args.iter().any(|a| a == "--mcp-stdio") {
+        let port = args
+            .windows(2)
+            .find(|w| w[0] == "--mcp-port")
+            .and_then(|w| w[1].parse::<u16>().ok())
+            .unwrap_or(ferrite_core::MCP_DEFAULT_PORT);
+        std::process::exit(ferrite_core::run_stdio_proxy("127.0.0.1", port));
+    }
+
     #[cfg(target_os = "windows")]
     {
         if let Err(err) = win32_ui::run_windows_app() {

@@ -253,6 +253,39 @@ public struct MainWorkspaceView: View {
                 )
                 .font(.caption)
                 .help("Captures 1 hardware-decoded keyframe for visible channels (respects 1-connection limits).")
+
+                Toggle(
+                    "MCP Server (:\(viewModel.mcpPort))",
+                    isOn: Binding(
+                        get: { viewModel.isMcpEnabled },
+                        set: { viewModel.setMcpEnabled($0) }
+                    )
+                )
+                .font(.caption)
+                .help("Exposes an embedded Model Context Protocol (MCP) server to control playback, sources, channels, and settings.")
+
+                if viewModel.isMcpEnabled {
+                    Toggle(
+                        "Allow LAN MCP Access",
+                        isOn: Binding(
+                            get: { viewModel.mcpAllowLan },
+                            set: { viewModel.setMcpAllowLan($0) }
+                        )
+                    )
+                    .font(.caption2)
+
+                    Button {
+                        viewModel.copyMcpEndpointToPasteboard()
+                    } label: {
+                        Label(viewModel.mcpEndpointURL, systemImage: "doc.on.doc")
+                            .font(.system(size: 10, weight: .medium, design: .monospaced))
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                    }
+                    .buttonStyle(.plain)
+                    .foregroundStyle(.secondary)
+                    .help("Click to copy MCP Streamable HTTP endpoint URL")
+                }
             }
 
             if !viewModel.playlists.isEmpty {

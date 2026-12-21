@@ -16,9 +16,19 @@ fn main() {
         std::any::type_name::<ferrite_media::TsMediaSession>(),
     );
 
+    let args: Vec<String> = std::env::args().collect();
+    if args.iter().any(|a| a == "--mcp-stdio") {
+        let port = args
+            .windows(2)
+            .find(|w| w[0] == "--mcp-port")
+            .and_then(|w| w[1].parse::<u16>().ok())
+            .unwrap_or(ferrite_core::MCP_DEFAULT_PORT);
+        std::process::exit(ferrite_core::run_stdio_proxy("127.0.0.1", port));
+    }
+
     #[cfg(target_os = "linux")]
     {
-        if std::env::args().any(|a| a == "--check-runtime") {
+        if args.iter().any(|a| a == "--check-runtime") {
             let curl_v = curl_net::CurlApi::get()
                 .map(|c| c.version_string())
                 .unwrap_or_else(|e| format!("ERR: {}", e));

@@ -320,6 +320,39 @@ public final class RustCatalogBridge: @unchecked Sendable {
         }
     }
 
+    // MARK: - Persistent App Settings & Embedded MCP Server
+
+    public func getSettings() throws -> AppSettingsRecord {
+        try withHandle { h in
+            try decodeFFIJSON(ferrite_store_get_settings_json(h))
+        }
+    }
+
+    @discardableResult
+    public func updateSettings(patchJSON: String) throws -> AppSettingsRecord {
+        try withHandle { h in
+            let ptr = patchJSON.withCString { pCStr in
+                ferrite_store_update_settings_json(h, pCStr)
+            }
+            return try decodeFFIJSON(ptr)
+        }
+    }
+
+    public func startMcpServer(port: UInt16, allowLan: Bool) -> RustMcpServerBridge? {
+        try? withHandle { h in
+            guard let mcpPtr = ferrite_mcp_server_start(h, port, allowLan) else {
+                return nil
+            }
+            return RustMcpServerBridge(handle: mcpPtr)
+        }
+    }
+
+    public static func runMcpStdioProxy(host: String = "127.0.0.1", port: UInt16 = 9876) -> Int32 {
+        host.withCString { hCStr in
+            ferrite_mcp_run_stdio_proxy(hCStr, port)
+        }
+    }
+
     // MARK: - Private Helpers
 
     private func fetchUTF8Text(from url: URL, timeout: TimeInterval) async throws -> String {
@@ -358,5 +391,75 @@ public final class RustCatalogBridge: @unchecked Sendable {
             }
         }
         return try JSONDecoder().decode(T.self, from: data)
+    }
+}
+
+/// Thread-safe Swift wrapper around `FerriteMcpServerHandle`.
+public final class RustMcpServerBridge: @unchecked Sendable {
+    private let lock = NSLock()
+    private var handle: OpaquePointer?
+    private let encoder = JSONEncoder()
+    private let decoder = JSONDecoder()
+
+    fileprivate init(handle: OpaquePointer) {
+        self.handle = handle
+    }
+
+    deinit {
+        stop()
+    }
+
+    public var port: UInt16 {
+        lock.lock()
+        defer { lock.unlock() }
+        guard let h = handle else { return 0 }
+        return ferrite_mcp_server_port(h)
+    }
+
+    public var endpointURL: String {
+        lock.lock()
+        defer { lock.unlock() }
+        guard let h = handle, let ptr = ferrite_mcp_server_endpoint_url(h) else {
+            return "http://127.0.0.1:9876/mcp"
+        }
+        defer { ferrite_string_free(ptr) }
+        return String(cString: ptr)
+    }
+
+    public func pollCommands() -> [McpCommandRecord] {
+        lock.lock()
+        let rawPtr: UnsafeMutablePointer<CChar>? = handle.flatMap { ferrite_mcp_server_poll_commands_json($0) }
+        lock.unlock()
+
+        guard let rawPtr else { return [] }
+        defer { ferrite_string_free(rawPtr) }
+        let jsonStr = String(cString: rawPtr)
+        if jsonStr == "[]" || jsonStr.isEmpty {
+            return []
+        }
+        return (try? decoder.decode([McpCommandRecord].self, from: Data(jsonStr.utf8))) ?? []
+    }
+
+    public func updatePlayerStatus(_ status: McpPlayerStatusPayload) {
+        guard let jsonData = try? encoder.encode(status),
+              let jsonStr = String(data: jsonData, encoding: .utf8)
+        else {
+            return
+        }
+        lock.lock()
+        defer { lock.unlock() }
+        guard let h = handle else { return }
+        jsonStr.withCString { cStr in
+            ferrite_mcp_server_update_status_json(h, cStr)
+        }
+    }
+
+    public func stop() {
+        lock.lock()
+        if let h = handle {
+            ferrite_mcp_server_stop(h)
+            handle = nil
+        }
+        lock.unlock()
     }
 }

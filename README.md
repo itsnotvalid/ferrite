@@ -38,6 +38,52 @@
 
 ---
 
+## Embedded Model Context Protocol (MCP) Server
+
+Ferrite embeds a zero-dependency **Model Context Protocol (`2025-03-26` Streamable HTTP + `2024-11-05` HTTP/SSE + `--mcp-stdio`)** server directly inside `ferrite-core` so AI coding assistants and home-theater agents (e.g. Antigravity, Cursor, VS Code) can control live playback, manage IPTV sources/channels, query EPG & catch-up schedules, and update persistent settings.
+
+### Toggling the MCP Server in the App Menu
+- **macOS**: Top menu bar **`MCP Server → Enable MCP Server`** (`⇧⌘M`) or Sidebar `Preferences → MCP Server (:9876)`
+- **Windows**: Top menu bar **`MCP Server → Enable MCP Server (:9876)`** (`Ctrl+Shift+M`) or Sidebar `MCP Server` toggle
+- **Linux**: Left Sidebar **`○ MCP Server: OFF / ● MCP Server: ON (:9876 /mcp)`** toggle button
+- **iOS / iPadOS**: Sidebar `Preferences → MCP Server (:9876)` (+ `Allow LAN MCP Access`)
+- **Apple TV (`tvOS`) & Android / Android TV**: Quick-actions **`MCP Server`** / **`MCP`** toggle (with LAN mode available to control living-room TVs over Wi-Fi/Ethernet)
+
+### Connecting an MCP Client
+
+**Option A — Streamable HTTP (`2025-03-26`, works locally or over LAN):**
+```json
+{
+  "mcpServers": {
+    "ferrite": {
+      "url": "http://127.0.0.1:9876/mcp"
+    }
+  }
+}
+```
+*(Legacy HTTP+SSE clients can connect to `http://127.0.0.1:9876/sse`.)*
+
+**Option B — Desktop `stdio` Bridge (`--mcp-stdio`):**
+```json
+{
+  "mcpServers": {
+    "ferrite": {
+      "command": "/Applications/Ferrite.app/Contents/MacOS/Ferrite",
+      "args": ["--mcp-stdio"]
+    }
+  }
+}
+```
+*(Use `ferrite --mcp-stdio` on Linux or `Ferrite.exe --mcp-stdio` on Windows.)*
+
+### Available MCP Tools (19) & Resources (4)
+- **Playback & Play Options**: `playback_get_status`, `playback_play_channel` (by ID or fuzzy FTS5 channel name), `playback_control` (`play`, `pause`, `toggle_play_pause`, `stop`, `next_channel`, `previous_channel`, `return_to_live`, `toggle_pip`), `playback_set_audio` (`volume`, `muted`), `playback_set_options` (`engine_preference`, backup `route_index`, 4-stream `multi_view_enabled` & `focused_slot`, `show_diagnostics_hud`, `show_epg`), `playback_play_catchup`.
+- **Sources & EPG**: `sources_list`, `sources_add_m3u` (URL, raw `#EXTM3U` text, or empty custom source), `sources_add_xtream`, `sources_update`, `sources_remove`, `epg_query_and_sync` (`now_playing`, `channel_schedule`, `search` FTS5, `sync` `.xml`/`.xml.gz`).
+- **Channels & Groups**: `channels_list_groups`, `channels_list` (filter by source/group/favorites or FTS5 `search_query`), `channels_get_streams`, `channels_add`, `channels_update` (rename, regroup, re-URL, favorite, hide, preferred route), `channels_remove`.
+- **Settings & Resources**: `settings_get`, `settings_update`, plus `ferrite://status`, `ferrite://sources`, `ferrite://channels/favorites`, and `ferrite://settings`.
+
+---
+
 ## Building & Testing
 
 ### 1. Run Rust Workspace, C-ABI & JVM JNI Verification (Linux or macOS)

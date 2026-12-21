@@ -3,6 +3,11 @@
 
 import Foundation
 import Observation
+#if os(macOS)
+import AppKit
+#elseif os(iOS)
+import UIKit
+#endif
 
 public enum SidebarFilter: Hashable {
     case allChannels
@@ -16,6 +21,14 @@ public final class AppViewModel {
     public let catalog: RustCatalogBridge?
     public let primaryPlayer = HybridPlayerCoordinator()
     public let snapshots = ChannelSnapshotService()
+
+    // Embedded Model Context Protocol (MCP) Server state
+    public var isMcpEnabled: Bool = false
+    public var mcpAllowLan: Bool = false
+    public var mcpPort: UInt16 = 9876
+    public var mcpEndpointURL: String = "http://127.0.0.1:9876/mcp"
+    private var mcpServer: RustMcpServerBridge?
+    private var mcpPollTask: Task<Void, Never>?
 
     // Phase 3: Multi-View (up to 4 simultaneous hardware-decoded tiles)
     public var isMultiViewEnabled: Bool = false
@@ -64,6 +77,7 @@ public final class AppViewModel {
             self?.advanceAfterCatchup(channel: channel, finished: finishedCtx)
         }
 
+        loadPersistedSettings()
         reloadAll()
         startLiveGuideClock()
     }
@@ -429,6 +443,304 @@ public final class AppViewModel {
                 guard !Task.isCancelled, let self else { return }
                 self.reloadNowPlaying()
             }
+        }
+    }
+
+    // MARK: - Persistent Settings & Embedded MCP Server Control
+
+    private func loadPersistedSettings() {
+        guard let settings = try? catalog?.getSettings() else {
+            #if os(tvOS)
+            mcpAllowLan = true
+            #endif
+            return
+        }
+        mcpPort = UInt16(clamping: max(1024, min(65535, settings.mcpPort)))
+        #if os(tvOS)
+        mcpAllowLan = true
+        #else
+        mcpAllowLan = settings.mcpAllowLan
+        #endif
+        applyRuntimeSettings(settings)
+        if settings.mcpEnabled {
+            startEmbeddedMcpServer()
+        }
+    }
+
+    private func applyRuntimeSettings(_ settings: AppSettingsRecord) {
+        primaryPlayer.volume = settings.defaultVolume
+        primaryPlayer.showDiagnosticsHUD = settings.showDiagnosticsHud
+        snapshots.isEnabled = settings.liveSnapshotsEnabled
+        let mappedPref = mapEnginePreference(settings.enginePreference)
+        if primaryPlayer.enginePreference != mappedPref {
+            primaryPlayer.setEnginePreference(mappedPref)
+        }
+    }
+
+    private func mapEnginePreference(_ raw: String) -> EnginePreference {
+        switch raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+        case "rust", "force_rust", "force rust core":
+            return .forceRust
+        case "native_fallback", "avplayer", "force_avplayer", "force avplayer":
+            return .forceAVPlayer
+        default:
+            return .autoHybrid
+        }
+    }
+
+    private func enginePreferenceCode(_ pref: EnginePreference) -> String {
+        switch pref {
+        case .autoHybrid:
+            return "auto"
+        case .forceRust:
+            return "rust"
+        case .forceAVPlayer:
+            return "native_fallback"
+        }
+    }
+
+    public func toggleMcpServer() {
+        setMcpEnabled(!isMcpEnabled)
+    }
+
+    public func setMcpEnabled(_ enabled: Bool) {
+        guard enabled != isMcpEnabled else { return }
+        if enabled {
+            startEmbeddedMcpServer()
+            if isMcpEnabled {
+                _ = try? catalog?.updateSettings(patchJSON: "{\"mcpEnabled\":true}")
+            }
+        } else {
+            stopEmbeddedMcpServer()
+            _ = try? catalog?.updateSettings(patchJSON: "{\"mcpEnabled\":false}")
+        }
+    }
+
+    public func setMcpAllowLan(_ allowLan: Bool) {
+        guard allowLan != mcpAllowLan else { return }
+        mcpAllowLan = allowLan
+        _ = try? catalog?.updateSettings(patchJSON: "{\"mcpAllowLan\":\(allowLan ? "true" : "false")}")
+        if isMcpEnabled {
+            stopEmbeddedMcpServer()
+            startEmbeddedMcpServer()
+        }
+    }
+
+    public func copyMcpEndpointToPasteboard() {
+        #if os(macOS)
+        let pb = NSPasteboard.general
+        pb.clearContents()
+        pb.setString(mcpEndpointURL, forType: .string)
+        #elseif os(iOS)
+        UIPasteboard.general.string = mcpEndpointURL
+        #endif
+    }
+
+    private func startEmbeddedMcpServer() {
+        stopEmbeddedMcpServer()
+        guard let server = catalog?.startMcpServer(port: mcpPort, allowLan: mcpAllowLan) else {
+            isMcpEnabled = false
+            bannerError = "Failed to bind MCP Server on port \(mcpPort) (port may already be in use)."
+            return
+        }
+        mcpServer = server
+        mcpPort = server.port
+        mcpEndpointURL = server.endpointURL
+        isMcpEnabled = true
+        pushCurrentStatusToMcp()
+
+        mcpPollTask = Task { [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: 250_000_000)
+                guard !Task.isCancelled, let self, let srv = self.mcpServer else { return }
+                let commands = srv.pollCommands()
+                for cmd in commands {
+                    self.executeMcpCommand(cmd)
+                }
+                self.pushCurrentStatusToMcp()
+            }
+        }
+    }
+
+    private func stopEmbeddedMcpServer() {
+        mcpPollTask?.cancel()
+        mcpPollTask = nil
+        mcpServer?.stop()
+        mcpServer = nil
+        isMcpEnabled = false
+    }
+
+    private func pushCurrentStatusToMcp() {
+        guard let mcpServer else { return }
+        let p = player
+        let ch = p.currentChannel
+        let currentURL: String?
+        if let cu = p.activeCatchup {
+            currentURL = cu.catchupUrl
+        } else if p.availableRoutes.indices.contains(p.activeRouteIndex) {
+            currentURL = p.availableRoutes[p.activeRouteIndex].url
+        } else {
+            currentURL = ch?.activeUrl
+        }
+        let resSummary = p.diagnostics.resolutionSummary
+        let payload = McpPlayerStatusPayload(
+            isPlaying: p.isPlaying,
+            isMuted: p.isMuted,
+            volume: p.volume,
+            enginePreference: enginePreferenceCode(p.enginePreference),
+            activeEngine: p.diagnostics.activeEngine.rawValue,
+            multiViewEnabled: isMultiViewEnabled,
+            focusedSlot: focusedSlotIndex,
+            showDiagnosticsHud: p.showDiagnosticsHUD,
+            showEpg: isShowingEPGInspector,
+            currentChannelId: ch?.id,
+            currentChannelName: ch?.name,
+            currentGroupName: ch?.groupName,
+            currentStreamUrl: currentURL,
+            activeRouteIndex: p.activeRouteIndex,
+            catchupTitle: p.activeCatchup?.title,
+            bitrateMbps: p.diagnostics.bitrateMbps,
+            resolution: resSummary == "—" ? nil : resSummary
+        )
+        mcpServer.updatePlayerStatus(payload)
+    }
+
+    private func executeMcpCommand(_ cmd: McpCommandRecord) {
+        switch cmd.cmd {
+        case "play_channel":
+            guard let cid = cmd.channelId else { return }
+            if let slot = cmd.slot, isMultiViewEnabled, multiViewSlots.indices.contains(slot) {
+                focusMultiViewSlot(slot)
+            }
+            let found = channels.first(where: { $0.id == cid })
+                ?? (try? catalog?.listChannels(playlistId: nil, groupName: nil, favoritesOnly: false))?
+                    .first(where: { $0.id == cid })
+            guard let channel = found else { return }
+            let routes = (try? catalog?.getStreams(channelId: channel.id)) ?? []
+            player.play(channel: channel, routes: routes, routeIndex: cmd.routeIndex)
+            reloadSelectedChannelSchedule()
+
+        case "playback_control":
+            switch cmd.action {
+            case "play":
+                if !player.isPlaying { player.togglePlayPause() }
+            case "pause":
+                if player.isPlaying { player.togglePlayPause() }
+            case "toggle_play_pause":
+                player.togglePlayPause()
+            case "stop":
+                player.stop()
+            case "next_channel":
+                zapRelative(delta: 1)
+            case "previous_channel":
+                zapRelative(delta: -1)
+            case "return_to_live":
+                player.returnToLive()
+            case "toggle_pip":
+                player.togglePiP()
+            default:
+                break
+            }
+
+        case "set_audio":
+            if let vol = cmd.volume {
+                player.volume = Float(min(1.0, max(0.0, vol)))
+            }
+            if let muted = cmd.muted {
+                player.isMuted = muted
+            }
+
+        case "set_options":
+            if let mv = cmd.multiViewEnabled, mv != isMultiViewEnabled {
+                toggleMultiView()
+            }
+            if let slot = cmd.focusedSlot, isMultiViewEnabled {
+                focusMultiViewSlot(slot)
+            }
+            if let eng = cmd.enginePreference {
+                player.setEnginePreference(mapEnginePreference(eng))
+            }
+            if let rIdx = cmd.routeIndex {
+                player.switchRoute(to: rIdx, persistIn: catalog)
+            }
+            if let hud = cmd.showDiagnosticsHud {
+                player.showDiagnosticsHUD = hud
+            }
+            if let epg = cmd.showEpg {
+                isShowingEPGInspector = epg
+            }
+
+        case "play_catchup":
+            guard let cid = cmd.channelId,
+                  let catchupURL = cmd.catchupUrl
+            else { return }
+            let found = channels.first(where: { $0.id == cid })
+                ?? (try? catalog?.listChannels(playlistId: nil, groupName: nil, favoritesOnly: false))?
+                    .first(where: { $0.id == cid })
+            guard let channel = found else { return }
+            let routes = (try? catalog?.getStreams(channelId: channel.id)) ?? []
+            let ctx = CatchupPlaybackContext(
+                programmeId: 0,
+                title: cmd.title ?? "Catch-up Archive",
+                startTs: cmd.startTs ?? 0,
+                stopTs: cmd.stopTs ?? 0,
+                catchupUrl: catchupURL
+            )
+            player.playCatchup(channel: channel, routes: routes, context: ctx)
+            reloadSelectedChannelSchedule()
+
+        case "import_m3u_url":
+            guard let urlStr = cmd.url else { return }
+            let name = cmd.name ?? "MCP Playlist"
+            let extraEpg = cmd.epgUrl
+            Task {
+                await importFromURL(name: name, urlString: urlStr)
+                if let extraEpg, !extraEpg.isEmpty {
+                    await syncEPGURLs([extraEpg])
+                }
+            }
+
+        case "import_xtream":
+            guard let srv = cmd.serverUrl,
+                  let usr = cmd.username,
+                  let pwd = cmd.password
+            else { return }
+            let name = cmd.name ?? "Xtream IPTV"
+            Task {
+                await importFromXtream(name: name, serverURL: srv, username: usr, password: pwd)
+            }
+
+        case "sync_epg_url":
+            if let urlStr = cmd.url, !urlStr.isEmpty {
+                Task {
+                    await syncEPGURLs([urlStr])
+                }
+            }
+
+        case "refresh_playlist":
+            if let pid = cmd.playlistId, let pl = playlists.first(where: { $0.id == pid }) {
+                Task {
+                    await refreshPlaylist(pl)
+                }
+            }
+
+        case "reload_catalog":
+            reloadAll()
+
+        case "apply_settings":
+            if let st = cmd.settings {
+                applyRuntimeSettings(st)
+                if st.mcpEnabled != isMcpEnabled {
+                    if st.mcpEnabled {
+                        startEmbeddedMcpServer()
+                    } else {
+                        stopEmbeddedMcpServer()
+                    }
+                }
+            }
+
+        default:
+            break
         }
     }
 }
