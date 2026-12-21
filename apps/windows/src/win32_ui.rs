@@ -44,6 +44,8 @@ type BOOL = i32;
 
 const WS_OVERLAPPEDWINDOW: DWORD = 0x00CF_0000;
 const WS_CLIPCHILDREN: DWORD = 0x0200_0000;
+const WS_CHILD: DWORD = 0x4000_0000;
+const WS_DISABLED: DWORD = 0x0800_0000;
 const WS_VISIBLE: DWORD = 0x1000_0000;
 const CW_USEDEFAULT: i32 = -2147483648i32;
 
@@ -355,6 +357,8 @@ unsafe fn draw_text_aligned(
 }
 
 struct WinRuntime {
+    video_window: HWND,
+    video_rect: Option<RectI32>,
     app: WinAppState,
     shared_hud: Arc<Mutex<WinPlaybackHud>>,
     media: WinHybridMediaController,
@@ -399,7 +403,7 @@ impl WinRuntime {
     }
 
     fn restart_current_stream(&mut self, smart_probe: bool) {
-        if self.app.is_playing && !self.app.active_routes.is_empty() {
+        if self.media.play_requested() && !self.app.active_routes.is_empty() {
             self.media.set_network_policy(self.app.network_policy());
             self.media.start_routes(
                 self.app.active_routes.clone(),
@@ -846,6 +850,8 @@ pub fn run_windows_app() -> Result<(), String> {
         let menu_bar = build_main_menu_bar();
 
         let boxed = Box::new(WinRuntime {
+            video_window: ptr::null_mut(),
+            video_rect: None,
             app,
             shared_hud,
             media,
@@ -909,7 +915,15 @@ pub fn run_windows_app() -> Result<(), String> {
         if hwnd.is_null() {
             return Err("CreateWindowExW failed".to_string());
         }
-        (*GLOBAL_RUNTIME).media.set_target_hwnd(hwnd as u64);
+        // Keep the renderer inside the video stage and leave mouse input with the main window.
+        let video = CreateWindowExW(
+            0, wide_nul("STATIC").as_ptr(), ptr::null(), WS_CHILD | WS_DISABLED | WS_CLIPCHILDREN,
+            0, 0, 320, 180, hwnd, ptr::null_mut(), h_inst, ptr::null_mut(),
+        );
+        if !video.is_null() {
+            (*GLOBAL_RUNTIME).video_window = video;
+            (*GLOBAL_RUNTIME).media.set_target_hwnd(video as u64);
+        }
         let _ = SetMenu(hwnd, menu_bar);
         sync_menu_checks(hwnd, &*GLOBAL_RUNTIME);
         sync_dwm_theme(hwnd, &(*GLOBAL_RUNTIME).app.theme_mode);
@@ -1259,7 +1273,7 @@ unsafe extern "system" fn wnd_proc(
             if w_param == SIZE_MINIMIZED {
                 if rt.app.background_play_offscreen {
                     rt.media.set_offscreen_audio_only(true);
-                } else if rt.app.is_playing && !rt.app.paused_for_offscreen {
+                } else if rt.media.play_requested() && !rt.app.paused_for_offscreen {
                     rt.app.paused_for_offscreen = true;
                     rt.media.set_paused(true);
                 }
@@ -1341,8 +1355,7 @@ unsafe extern "system" fn wnd_proc(
                     sync_dwm_theme(hwnd, &rt.app.theme_mode);
                 }
                 IDM_PLAY_PAUSE => {
-                    rt.app.is_playing = !rt.app.is_playing;
-                    rt.media.set_paused(!rt.app.is_playing);
+                    rt.media.set_paused(rt.media.play_requested());
                 }
                 IDM_TOGGLE_EPG => rt.app.show_epg = !rt.app.show_epg,
                 IDM_TOGGLE_HUD => rt.app.show_hud = !rt.app.show_hud,
@@ -1563,10 +1576,6 @@ unsafe extern "system" fn wnd_proc(
             0
         }
         WM_TIMER => {
-            if let Ok(h) = rt.shared_hud.lock() {
-                rt.app.hud = h.clone();
-                rt.app.active_route_idx = h.active_route_index;
-            }
             if let Some((_, ref mut ticks)) = rt.ui_toast {
                 if *ticks > 0 {
                     *ticks -= 1;
@@ -1601,6 +1610,11 @@ unsafe extern "system" fn wnd_proc(
                     }
                     _ => {}
                 }
+            }
+            if let Ok(h) = rt.shared_hud.lock() {
+                rt.app.hud = h.clone();
+                rt.app.active_route_idx = h.active_route_index;
+                rt.app.is_playing = rt.media.play_requested() && h.startup_ms.is_some();
             }
             for eff in rt.app.poll_mcp_effects() {
                 match eff {
@@ -1931,8 +1945,7 @@ unsafe extern "system" fn wnd_proc(
                         }
                     }
                     VK_SPACE => {
-                        rt.app.is_playing = !rt.app.is_playing;
-                        rt.media.set_paused(!rt.app.is_playing);
+                        rt.media.set_paused(rt.media.play_requested());
                     }
                     VK_F11 | VK_RETURN if w_param == VK_F11 => {
                         rt.app.is_fullscreen = !rt.app.is_fullscreen;
@@ -1982,9 +1995,26 @@ unsafe extern "system" fn wnd_proc(
     }
 }
 
-unsafe fn paint_workspace(hdc: HDC, rt: &WinRuntime, w: i32, h: i32) {
+unsafe fn paint_workspace(hdc: HDC, rt: &mut WinRuntime, w: i32, h: i32) {
     let layout = compute_workspace_layout(w, h, rt.app.is_fullscreen, rt.app.show_epg);
     let pal = theme_palette(&rt.app.theme_mode);
+    if rt.app.hud.has_video_output() && !rt.video_window.is_null() {
+        let mut stage = layout.video_stage;
+        let bottom = layout.control_bar.y.min(h);
+        if rt.app.show_hud {
+            stage.y = layout.hud_box.y + layout.hud_box.h + 4;
+        } else if rt.ui_toast.is_some() {
+            stage.y += 48;
+        }
+        stage.h = (bottom - stage.y).max(1);
+        stage.w = stage.w.min(w - stage.x).max(1);
+        if rt.video_rect != Some(stage) {
+            rt.video_rect = Some(stage);
+            SetWindowPos(rt.video_window, ptr::null_mut(), stage.x, stage.y, stage.w, stage.h, SWP_SHOWWINDOW);
+        }
+    } else if rt.video_rect.take().is_some() {
+        ShowWindow(rt.video_window, 0);
+    }
 
     fill_solid(hdc, RectI32 { x: 0, y: 0, w, h }, pal.window_bg);
 
@@ -2569,7 +2599,7 @@ unsafe fn paint_workspace(hdc: HDC, rt: &WinRuntime, w: i32, h: i32) {
         .unwrap_or("No Channel Selected");
     let ctrl_line = format!(
         "{}  {}   ·   ↑/↓ Zap   Space Play   C Subtitles   F Fav   Ctrl+P PiP   F11 Fullscreen",
-        if rt.app.is_playing { "❚❚" } else { "▶" },
+        if rt.app.is_playing && rt.app.hud.startup_ms.is_some() { "❚❚" } else { "▶" },
         cur_name
     );
     draw_text_line(

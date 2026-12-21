@@ -1,10 +1,8 @@
 // SPDX-License-Identifier: LicenseRef-MITNC-1.0
 // Copyright (c) 2026 James Ng
 //
-// Native Windows hybrid media pipeline linking Direct3D 11 (`d3d11.dll`), Windows Media Foundation
-// (`mfplat.dll`, `mfreadwrite.dll`), and `ferrite-media` (`TsMediaSession` + `HlsLiveTracker` + `UdpEndpoint`).
-// Supports Hardware (`D3D11VA` MFT) / Software MFT decode switching, off-screen audio-only continuation,
-// live CEA-608 / Teletext / WebVTT / SRT subtitle demuxing, Dual-Stack IPv4/IPv6 UDP, and SmartRouter failover.
+// Native playback through Media Foundation or libmpv. The Rust demuxer supplies
+// diagnostics for transports that do not have a Windows renderer.
 
 #![cfg(target_os = "windows")]
 
@@ -25,7 +23,7 @@ use ferrite_media::{
     SubtitleFormat, TsMediaSession, UdpEndpoint, VideoCodec,
 };
 
-use crate::state::{avcc_to_annex_b, WinPlaybackHud};
+use crate::state::WinPlaybackHud;
 use crate::win32_net::{http_get_bytes_with_policy, http_stream_chunks_with_policy};
 
 type HRESULT = i32;
@@ -112,6 +110,7 @@ unsafe fn com_release(ptr: *mut c_void) {
 #[link(name = "ole32")]
 extern "system" {
     fn CoInitializeEx(pv_reserved: *mut c_void, dw_co_init: u32) -> HRESULT;
+    fn CoUninitialize();
     fn CoTaskMemFree(pv: *mut c_void);
 }
 
@@ -149,15 +148,6 @@ extern "system" {
     ) -> HRESULT;
 }
 
-#[link(name = "mfreadwrite")]
-extern "system" {
-    fn MFCreateSourceReaderFromURL(
-        pwsz_url: *const u16,
-        p_attributes: *mut c_void,
-        pp_source_reader: *mut *mut c_void,
-    ) -> HRESULT;
-}
-
 #[derive(Debug, Clone, Copy)]
 pub struct GpuCapabilities {
     pub d3d11_video_ready: bool,
@@ -169,10 +159,10 @@ pub struct GpuCapabilities {
     pub sw_av1_mft: bool,
 }
 
-fn init_d3d11_and_probe_mfts() -> (GpuCapabilities, *mut c_void, *mut c_void, *mut c_void) {
+fn probe_mfts() -> GpuCapabilities {
     unsafe {
-        let _ = CoInitializeEx(ptr::null_mut(), COINIT_MULTITHREADED);
-        let mf_ok = MFStartup(MF_VERSION, 0) >= 0;
+        let com_ok = CoInitializeEx(ptr::null_mut(), COINIT_MULTITHREADED) >= 0;
+        let mf_ok = com_ok && MFStartup(MF_VERSION, 0) >= 0;
 
         let mut d3d_dev: *mut c_void = ptr::null_mut();
         let mut d3d_ctx: *mut c_void = ptr::null_mut();
@@ -210,7 +200,16 @@ fn init_d3d11_and_probe_mfts() -> (GpuCapabilities, *mut c_void, *mut c_void, *m
             sw_av1_mft: mf_ok && has_video_mft(MF_VIDEO_FORMAT_AV1, sw_flags),
         };
 
-        (caps, d3d_dev, d3d_ctx, dxgi_mgr)
+        com_release(dxgi_mgr);
+        com_release(d3d_ctx);
+        com_release(d3d_dev);
+        if mf_ok {
+            let _ = MFShutdown();
+        }
+        if com_ok {
+            CoUninitialize();
+        }
+        caps
     }
 }
 
@@ -237,6 +236,12 @@ unsafe fn has_video_mft(subtype: GUID, flags: u32) -> bool {
         CoTaskMemFree(activates as *mut c_void);
     }
     hr >= 0 && count > 0
+}
+
+impl WinPlaybackHud {
+    pub fn has_video_output(&self) -> bool {
+        self.startup_ms.is_some() && !self.video_summary.is_empty()
+    }
 }
 
 pub struct WinHybridMediaController {
@@ -369,6 +374,14 @@ impl WinHybridMediaController {
         }
     }
 
+    pub fn finished(&self) -> bool {
+        self.worker.as_ref().is_none_or(JoinHandle::is_finished)
+    }
+
+    pub fn play_requested(&self) -> bool {
+        !self.finished() && !self.paused_flag.load(Ordering::Relaxed)
+    }
+
     pub fn stop(&mut self) {
         self.stop_flag.store(true, Ordering::Relaxed);
         if let Ok(mut guard) = self.mpv_engine.lock() {
@@ -381,11 +394,7 @@ impl WinHybridMediaController {
             let _ = w.join();
         }
         if let Ok(mut hud) = self.shared_hud.lock() {
-            hud.engine_label = "IDLE".to_string();
-            hud.hdr_format.clear();
-            hud.active_subtitle.clear();
-            hud.audio_codec_name.clear();
-            hud.audio_track_index = 0;
+            *hud = WinPlaybackHud { engine_label: "IDLE".into(), ..Default::default() };
         }
     }
 
@@ -413,10 +422,10 @@ impl WinHybridMediaController {
         preferred_idx: usize,
         allow_smart_probe: bool,
     ) {
+        self.stop();
         if routes.is_empty() {
             return;
         }
-        self.stop();
         self.stop_flag = Arc::new(AtomicBool::new(false));
         self.paused_flag.store(false, Ordering::Relaxed);
         if let Ok(mut slot) = self.pending_audio_track.lock() {
@@ -471,8 +480,17 @@ impl WinHybridMediaController {
                     pending_track,
                     pending_sub,
                     mpv_slot,
-                    hud,
+                    Arc::clone(&hud),
                 );
+                if let Ok(mut h) = hud.lock() {
+                    h.startup_ms = None;
+                    h.rate = 0.0;
+                }
+            })
+            .map_err(|_| {
+                if let Ok(mut hud) = self.shared_hud.lock() {
+                    hud.status_banner = Some("Could not start playback worker".into());
+                }
             })
             .ok();
     }
@@ -531,9 +549,13 @@ fn run_windows_hybrid_worker(
     let target_hwnd = hwnd_arc.lock().ok().and_then(|v| *v);
 
     let primary_route = &routes[preferred_idx.min(routes.len().saturating_sub(1))];
-    let use_mpv = (engine_pref == "mpv"
-        || (engine_pref == "auto"
-            && ferrite_media::requires_ffmpeg_fallback_for_path(&primary_route.url)))
+    let remote = primary_route.url.starts_with("https://") || primary_route.url.starts_with("http://");
+    let use_mpv = target_hwnd.is_some()
+        && (!remote || (primary_route.referer.as_deref().unwrap_or_default().is_empty()
+            && policy.ip_stack == ferrite_core::IpStackMode::Auto))
+        && (engine_pref == "mpv"
+            || (engine_pref == "auto"
+                && ferrite_media::requires_ffmpeg_fallback_for_path(&primary_route.url)))
         && MpvRuntimeEngine::is_library_available();
 
     // Optional IINA-style runtime libmpv (FFmpeg libavcodec + libplacebo + libdovi + audio-spdif) backend
@@ -552,6 +574,7 @@ fn run_windows_hybrid_worker(
         if let Ok(mpv) = MpvRuntimeEngine::new(&cfg) {
             if mpv.load_file(&r.url).is_ok() {
                 if let Ok(mut slot) = mpv_slot.lock() {
+                    mpv.set_paused(paused.load(Ordering::Relaxed));
                     *slot = Some(mpv);
                 }
                 if let Ok(mut h) = hud_arc.lock() {
@@ -560,7 +583,7 @@ fn run_windows_hybrid_worker(
                     } else {
                         "LIBMPV + FFMPEG (5.1/7.1 BED)".to_string()
                     };
-                    h.video_summary = "libmpv / FFmpeg universal decoder".to_string();
+                    h.active_route_index = preferred_idx.min(routes.len() - 1);
                     h.audio_summary = audio_out.to_uppercase();
                     h.decode_badge = if cfg.hwdec { "HW".to_string() } else { "SW".to_string() };
                     h.network_badge = format!(
@@ -568,23 +591,51 @@ fn run_windows_hybrid_worker(
                         policy.ip_stack.as_code().to_uppercase(),
                         preferred_idx + 1
                     );
-                    h.status_banner = None;
+                    h.status_banner = Some("Opening media…".into());
                 }
+                let mut start = Instant::now();
+                let mut last_position = None;
+                let mut started = false;
                 while !stop.load(Ordering::Relaxed) {
                     thread::sleep(std::time::Duration::from_millis(100));
+                    let Ok(slot) = mpv_slot.lock() else { break };
+                    let Some(mpv) = slot.as_ref() else { break };
+                    if mpv.get_property("eof-reached").as_deref() == Some("yes")
+                        || (started && mpv.get_property("idle-active").as_deref() == Some("yes"))
+                    {
+                        break;
+                    }
+                    if !started {
+                        let pos = mpv.get_property("time-pos").and_then(|p| p.parse::<f64>().ok());
+                        if paused.load(Ordering::Relaxed) {
+                            start = Instant::now();
+                            last_position = None;
+                        } else if pos.is_some_and(|p| crate::native_player::clock_advanced(&mut last_position, p)) {
+                            started = true;
+                            if let Ok(mut h) = hud_arc.lock() {
+                                h.startup_ms = Some(start.elapsed().as_millis() as u64);
+                                h.video_summary = mpv.get_property("video-format").unwrap_or_default();
+                                h.status_banner = None;
+                            }
+                        } else if start.elapsed().as_secs() >= 15 {
+                            break;
+                        }
+                    }
                 }
                 if let Ok(mut slot) = mpv_slot.lock() {
                     if let Some(m) = slot.take() {
                         m.stop();
                     }
                 }
-                return;
+                if started || stop.load(Ordering::Relaxed) {
+                    return;
+                }
             }
         }
     }
 
     let mut cur_idx = preferred_idx.min(routes.len().saturating_sub(1));
-    let mut via_proxy = policy.proxy_mode == ProxyRoutingMode::All && policy.proxy.is_some();
+    let mut via_proxy = false;
 
     if allow_smart_probe
         && policy.smart_routing
@@ -601,8 +652,8 @@ fn run_windows_hybrid_worker(
     while !stop.load(Ordering::Relaxed) {
         tried.insert(cur_idx);
         let r = &routes[cur_idx];
-        let net_badge = if via_proxy || policy.effective_proxy_for_url(&r.url, Some(&router)).is_some()
-        {
+        let proxy = via_proxy || policy.effective_proxy_for_url(&r.url, Some(&router)).is_some();
+        let net_badge = if proxy {
             format!(
                 "{} · PROXY · R#{}",
                 policy.ip_stack.as_code().to_uppercase(),
@@ -617,6 +668,8 @@ fn run_windows_hybrid_worker(
         };
 
         let ok = run_windows_single_route(
+            target_hwnd,
+            proxy,
             &r.url,
             r.user_agent.as_deref(),
             r.referer.as_deref(),
@@ -648,6 +701,7 @@ fn run_windows_hybrid_worker(
 
         if let Some(next_idx) = next_opt {
             cur_idx = next_idx;
+            via_proxy = false;
         } else {
             break;
         }
@@ -656,6 +710,8 @@ fn run_windows_hybrid_worker(
 
 #[allow(clippy::too_many_arguments)]
 fn run_windows_single_route(
+    target_hwnd: Option<u64>,
+    via_proxy: bool,
     url: &str,
     user_agent: Option<&str>,
     referer: Option<&str>,
@@ -676,7 +732,6 @@ fn run_windows_single_route(
     hud_arc: &Arc<Mutex<WinPlaybackHud>>,
 ) -> bool {
     let start_instant = Instant::now();
-    let (gpu_caps, d3d_dev, d3d_ctx, dxgi_mgr) = init_d3d11_and_probe_mfts();
     let engine_pref = engine_pref_arc
         .lock()
         .map(|s| s.clone())
@@ -689,65 +744,49 @@ fn run_windows_single_route(
     let force_hw = decode_mode == "hardware";
 
     let route = probe_stream(url, None, &[]);
-    let is_local_path = url.starts_with("file://")
-        || url.as_bytes().get(1) == Some(&b':')
-        || url.starts_with("\\\\");
-    let direct_mf_reason = if engine_pref == "native" {
-        Some("native_engine".to_string())
-    } else if is_local_path {
-        Some("local_media".to_string())
-    } else if let EngineRoute::NativePlayerFallback(ref rsn) = route {
-        Some(rsn.as_code_str().to_string())
-    } else {
-        None
-    };
-
-    if let Some(reason) = direct_mf_reason {
-        let mut ok = false;
+    let local = url.starts_with("file://") || std::path::Path::new(url).is_absolute();
+    // The native URL loader cannot enforce Ferrite's custom transport settings.
+    let native_allowed = local
+        || ((url.starts_with("https://") || url.starts_with("http://"))
+            && user_agent.unwrap_or_default().is_empty()
+            && referer.unwrap_or_default().is_empty()
+            && !via_proxy
+            && policy.ip_stack == ferrite_core::IpStackMode::Auto);
+    let play_native = || {
         if let Ok(mut h) = hud_arc.lock() {
-            h.engine_label = format!("MF ENGINE ({})", reason.to_uppercase());
-            h.video_summary = if is_local_path {
-                "Local Media (Media Foundation)".to_string()
-            } else {
-                "Windows Media Foundation URL Engine".to_string()
+            *h = WinPlaybackHud {
+                engine_label: "MEDIA FOUNDATION".into(),
+                network_badge: net_badge.to_string(),
+                active_route_index: route_idx,
+                status_banner: Some("Opening media…".into()),
+                ..Default::default()
             };
-            h.decode_badge = if force_sw { "SW".to_string() } else { "HW".to_string() };
-            h.network_badge = net_badge.to_string();
-            h.active_route_index = route_idx;
-            h.status_banner = None;
         }
-        unsafe {
-            let mf_url = url.strip_prefix("file:///").unwrap_or(url);
-            let url_w: Vec<u16> = mf_url.encode_utf16().chain(std::iter::once(0)).collect();
-            let mut reader: *mut c_void = ptr::null_mut();
-            let hr = MFCreateSourceReaderFromURL(url_w.as_ptr(), ptr::null_mut(), &mut reader);
-            if hr >= 0 && !reader.is_null() {
-                ok = true;
-                if let Ok(mut h) = hud_arc.lock() {
-                    h.startup_ms = Some(start_instant.elapsed().as_millis() as u64);
-                }
-                while !stop.load(Ordering::Relaxed) {
-                    thread::sleep(std::time::Duration::from_millis(100));
-                }
-                com_release(reader);
-            }
-            com_release(dxgi_mgr);
-            com_release(d3d_ctx);
-            com_release(d3d_dev);
-            let _ = MFShutdown();
+        let error = match target_hwnd {
+            _ if !native_allowed => "Native player cannot use this transport".into(),
+            None => "No video window available".into(),
+            Some(hwnd) => match crate::native_player::play(url, hwnd, stop, paused, hud_arc) {
+                Ok(()) => return true,
+                Err(e) => format!("Playback failed: {}", e.message()),
+            },
+        };
+        if let Ok(mut h) = hud_arc.lock() {
+            h.status_banner = Some(error);
+            h.startup_ms = None;
+            h.video_summary.clear();
+            h.audio_summary.clear();
         }
-        return ok;
+        false
+    };
+    if local || engine_pref == "native" || matches!(route, EngineRoute::NativePlayerFallback(_))
+        || (engine_pref == "auto" && native_allowed)
+    {
+        return play_native();
     }
 
+    let gpu_caps = probe_mfts();
     if let Ok(mut h) = hud_arc.lock() {
-        h.engine_label = if force_sw {
-            "RUST + SW MF MFT".to_string()
-        } else if gpu_caps.d3d11_video_ready {
-            "RUST + D3D11VA MFT".to_string()
-        } else {
-            "RUST + MF PIPELINE".to_string()
-        };
-        h.decode_badge = if force_sw { "SW".to_string() } else { "HW".to_string() };
+        h.engine_label = "RUST DEMUX".into();
         h.network_badge = net_badge.to_string();
         h.active_route_index = route_idx;
         h.video_summary = "Probing stream…".to_string();
@@ -756,7 +795,7 @@ fn run_windows_single_route(
         h.active_subtitle.clear();
         h.audio_codec_name.clear();
         h.startup_ms = None;
-        h.status_banner = None;
+        h.status_banner = Some("Stream diagnostics only — no renderer".into());
     }
 
     let mut session = TsMediaSession::new(url, 550.0);
@@ -764,9 +803,7 @@ fn run_windows_single_route(
         let _ = session.select_subtitle_track(None);
     }
 
-    let mut cached_param_sets: Vec<Vec<u8>> = Vec::new();
     let mut subtitle_cues: Vec<SubtitleCue> = Vec::new();
-    let mut first_keyframe_seen = false;
     let mut active_is_hw = !force_sw && gpu_caps.d3d11_video_ready;
     let mut base_pts_90k: Option<i64> = None;
     let mut highest_pts_90k: Option<i64> = None;
@@ -797,7 +834,7 @@ fn run_windows_single_route(
                         VideoCodec::Av1 => gpu_caps.hw_av1_mft,
                     };
                     let sw_supported = match vf.codec {
-                        VideoCodec::H264 => gpu_caps.sw_h264_mft || true,
+                        VideoCodec::H264 => gpu_caps.sw_h264_mft,
                         VideoCodec::Hevc => gpu_caps.sw_hevc_mft,
                         VideoCodec::Av1 => gpu_caps.sw_av1_mft,
                     };
@@ -814,18 +851,12 @@ fn run_windows_single_route(
                     active_is_hw = !force_sw && hw_supported;
 
                     if let Some(fmt) = &vf.new_format {
-                        cached_param_sets = fmt.parameter_sets.clone();
-                        let backend_tag = if active_is_hw { "D3D11VA" } else { "SW MFT" };
                         let codec_str = match vf.codec {
-                            VideoCodec::H264 => format!("H.264 ({})", backend_tag),
-                            VideoCodec::Hevc => format!("HEVC ({})", backend_tag),
-                            VideoCodec::Av1 => format!("AV1 ({})", backend_tag),
+                            VideoCodec::H264 => "H.264",
+                            VideoCodec::Hevc => "HEVC",
+                            VideoCodec::Av1 => "AV1",
                         };
-                        let scan = if fmt.is_interlaced {
-                            if active_is_hw { "i→p D3D11VP" } else { "i→p SW" }
-                        } else {
-                            "p"
-                        };
+                        let scan = if fmt.is_interlaced { "i" } else { "p" };
                         let badge = fmt.hdr_badge();
                         let hdr_suffix = if badge != "SDR" {
                             format!(" · {}", badge)
@@ -835,11 +866,6 @@ fn run_windows_single_route(
                             String::new()
                         };
                         if let Ok(mut h) = hud_arc.lock() {
-                            h.engine_label = if active_is_hw {
-                                "RUST + D3D11VA MFT".to_string()
-                            } else {
-                                "RUST + SW MF MFT".to_string()
-                            };
                             h.hdr_format = badge;
                             h.video_summary = format!(
                                 "{} · {}x{}{}{}",
@@ -848,38 +874,18 @@ fn run_windows_single_route(
                         }
                     }
 
-                    if !now_offscreen && vf.codec != VideoCodec::Av1 {
-                        let _annex_b_au =
-                            avcc_to_annex_b(&cached_param_sets, &vf.avcc_hvcc_data, vf.is_keyframe);
-                    }
-
                     if base_pts_90k.is_none() {
                         base_pts_90k = Some(vf.pts_90k);
                     }
                     highest_pts_90k =
                         Some(highest_pts_90k.map_or(vf.pts_90k, |cur| cur.max(vf.pts_90k)));
-
-                    if vf.is_keyframe && !first_keyframe_seen {
-                        first_keyframe_seen = true;
-                        let zap_ms = start_instant.elapsed().as_millis() as u64;
-                        router.record_route_result(
-                            url,
-                            true,
-                            zap_ms,
-                            policy.effective_proxy_for_url(url, Some(router)).is_some(),
-                            policy.ip_stack.as_code(),
-                        );
-                        if let Ok(mut h) = hud_arc.lock() {
-                            h.startup_ms = Some(zap_ms);
-                        }
-                    }
                 }
                 PipelineEvent::AudioFrame(af) => {
                     if let Some(fmt) = &af.new_format {
                         if let Ok(mut h) = hud_arc.lock() {
                             h.audio_codec_name = af.codec.display_name().to_string();
                             h.audio_summary = format!(
-                                "{} · {} kHz · {}ch (WASAPI)",
+                                "{} · {} kHz · {}ch",
                                 af.codec.display_name(),
                                 fmt.sample_rate / 1000,
                                 fmt.channels
@@ -960,11 +966,11 @@ fn run_windows_single_route(
                 h.subtitle_tracks_count = sess.subtitle_tracks().len();
                 h.active_subtitle = active_sub;
                 h.decode_badge = if now_offscreen {
-                    "AUDIO".to_string()
+                    "OFFSCREEN".to_string()
                 } else if active_is_hw {
-                    "HW".to_string()
+                    "HW PROBE".to_string()
                 } else {
-                    "SW".to_string()
+                    "SW PROBE".to_string()
                 };
             }
         }
@@ -972,8 +978,6 @@ fn run_windows_single_route(
     };
 
     let mut fallback_reason: Option<String> = None;
-    let mut stream_succeeded = false;
-
     match route {
         EngineRoute::RustPipeline(ContainerFormat::UdpRtp) => {
             let fam = IpFamilyPreference::from_code(policy.ip_stack.as_code());
@@ -985,7 +989,6 @@ fn run_windows_single_route(
                     while !stop.load(Ordering::Relaxed) {
                         match sock.recv(&mut buf) {
                             Ok(n) if n > 0 => {
-                                stream_succeeded = true;
                                 let evs = session.push_udp_datagram(&buf[..n]);
                                 if let Some(fb) = process_events(&evs, &mut session) {
                                     fallback_reason = Some(fb);
@@ -1087,7 +1090,6 @@ fn run_windows_single_route(
                                         policy,
                                         Some(router),
                                     ) {
-                                        stream_succeeded = true;
                                         session.notify_segment_boundary(seg.discontinuity);
                                         let evs = session.push_chunk(&seg_bytes);
                                         if let Some(fb) = process_events(&evs, &mut session) {
@@ -1188,7 +1190,6 @@ fn run_windows_single_route(
                 stop,
                 |_ct| {},
                 |chunk| {
-                    stream_succeeded = true;
                     let evs = session.push_chunk(chunk);
                     if let Some(fb) = process_events(&evs, &mut session) {
                         fallback_reason = Some(fb);
@@ -1207,36 +1208,5 @@ fn run_windows_single_route(
         }
     }
 
-    if let Some(reason) = fallback_reason {
-        if !stop.load(Ordering::Relaxed) {
-            if let Ok(mut h) = hud_arc.lock() {
-                h.engine_label = format!("MF FALLBACK ({})", reason);
-                h.video_summary = "Windows Media Foundation URL Engine".to_string();
-            }
-            unsafe {
-                let url_w: Vec<u16> = url.encode_utf16().chain(std::iter::once(0)).collect();
-                let mut reader: *mut c_void = ptr::null_mut();
-                let hr = MFCreateSourceReaderFromURL(url_w.as_ptr(), ptr::null_mut(), &mut reader);
-                if hr >= 0 && !reader.is_null() {
-                    stream_succeeded = true;
-                    if let Ok(mut h) = hud_arc.lock() {
-                        h.startup_ms = Some(start_instant.elapsed().as_millis() as u64);
-                    }
-                    while !stop.load(Ordering::Relaxed) {
-                        thread::sleep(std::time::Duration::from_millis(100));
-                    }
-                    com_release(reader);
-                }
-            }
-        }
-    }
-
-    unsafe {
-        com_release(dxgi_mgr);
-        com_release(d3d_ctx);
-        com_release(d3d_dev);
-        let _ = MFShutdown();
-    }
-
-    stream_succeeded || first_keyframe_seen
+    fallback_reason.is_some() && !stop.load(Ordering::Relaxed) && play_native()
 }

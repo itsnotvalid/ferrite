@@ -1,0 +1,296 @@
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Mutex};
+use std::time::{Duration, Instant};
+use windows::core::{implement, Error, Interface, Result, BSTR};
+use windows::Win32::Foundation::{E_FAIL, HWND, RECT};
+use windows::Win32::Media::MediaFoundation::*;
+use windows::Win32::System::Com::{
+    CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED,
+};
+use windows::Win32::UI::WindowsAndMessaging::GetClientRect;
+
+use crate::state::WinPlaybackHud;
+
+pub fn clock_advanced(previous: &mut Option<f64>, position: f64) -> bool {
+    position.is_finite()
+        && previous
+            .replace(position)
+            .is_some_and(|last| position > last)
+}
+
+#[implement(IMFMediaEngineNotify)]
+struct Notify(mpsc::Sender<MF_MEDIA_ENGINE_EVENT>);
+
+impl IMFMediaEngineNotify_Impl for Notify_Impl {
+    fn EventNotify(&self, event: u32, _: usize, _: u32) -> Result<()> {
+        let event = MF_MEDIA_ENGINE_EVENT(event as i32);
+        if matches!(
+            event,
+            MF_MEDIA_ENGINE_EVENT_PLAYING
+                | MF_MEDIA_ENGINE_EVENT_PAUSE
+                | MF_MEDIA_ENGINE_EVENT_FIRSTFRAMEREADY
+                | MF_MEDIA_ENGINE_EVENT_ERROR
+                | MF_MEDIA_ENGINE_EVENT_ENDED
+        ) {
+            let _ = self.0.send(event);
+        }
+        Ok(())
+    }
+}
+
+pub fn play(
+    url: &str,
+    window: u64,
+    stop: &AtomicBool,
+    paused: &AtomicBool,
+    hud: &Mutex<WinPlaybackHud>,
+) -> Result<()> {
+    // COM and Media Foundation must be balanced on the playback worker, including failed opens.
+    unsafe {
+        CoInitializeEx(None, COINIT_MULTITHREADED).ok()?;
+        let result = MFStartup(MF_VERSION, MFSTARTUP_FULL).and_then(|_| {
+            let result = run(url, window, stop, paused, hud);
+            let _ = MFShutdown();
+            result
+        });
+        CoUninitialize();
+        result
+    }
+}
+
+unsafe fn run(
+    url: &str,
+    window: u64,
+    stop: &AtomicBool,
+    paused: &AtomicBool,
+    hud: &Mutex<WinPlaybackHud>,
+) -> Result<()> {
+    let (tx, events) = mpsc::channel();
+    let callback: IMFMediaEngineNotify = Notify(tx).into();
+    let mut attrs = None;
+    MFCreateAttributes(&mut attrs, 2)?;
+    let attrs = attrs.ok_or_else(|| Error::from_hresult(E_FAIL))?;
+    attrs.SetUnknown(&MF_MEDIA_ENGINE_CALLBACK, &callback)?;
+    attrs.SetUINT64(&MF_MEDIA_ENGINE_PLAYBACK_HWND, window)?;
+    let factory: IMFMediaEngineClassFactory =
+        CoCreateInstance(&CLSID_MFMediaEngineClassFactory, None, CLSCTX_INPROC_SERVER)?;
+    let player = factory.CreateInstance(0, &attrs)?;
+    let result = (|| {
+        let video: IMFMediaEngineEx = player.cast()?;
+        let mut start = Instant::now();
+        player.SetSource(&BSTR::from(url))?;
+        player.Play()?;
+        let mut playing = false;
+        let mut frame_ready = false;
+        let mut started = false;
+        let mut last_position = None;
+        let mut suspended = false;
+        let mut bounds = RECT::default();
+        while !stop.load(Ordering::Relaxed) {
+            let pause = paused.load(Ordering::Relaxed);
+            if pause != suspended {
+                if pause {
+                    player.Pause()?;
+                } else {
+                    start = Instant::now();
+                    player.Play()?;
+                }
+                suspended = pause;
+            }
+            if player.HasVideo().as_bool() {
+                let mut rect = RECT::default();
+                GetClientRect(HWND(window as _), &mut rect)?;
+                if rect != bounds && rect.right > 0 && rect.bottom > 0 {
+                    video.UpdateVideoStream(None, Some(&rect), None)?;
+                    bounds = rect;
+                }
+            }
+            match events.recv_timeout(Duration::from_millis(50)) {
+                Ok(MF_MEDIA_ENGINE_EVENT_ERROR) => {
+                    return Err(Error::new(E_FAIL, "Media source failed"))
+                }
+                Ok(MF_MEDIA_ENGINE_EVENT_ENDED) if started => return Ok(()),
+                Ok(MF_MEDIA_ENGINE_EVENT_ENDED) => {
+                    return Err(Error::new(E_FAIL, "No media played"))
+                }
+                Ok(event @ (MF_MEDIA_ENGINE_EVENT_PLAYING | MF_MEDIA_ENGINE_EVENT_PAUSE)) => {
+                    playing = event == MF_MEDIA_ENGINE_EVENT_PLAYING;
+                    if let Ok(mut h) = hud.lock() {
+                        h.rate = if playing { 1.0 } else { 0.0 };
+                    }
+                }
+                Ok(MF_MEDIA_ENGINE_EVENT_FIRSTFRAMEREADY) => frame_ready = true,
+                _ => {}
+            }
+            if !started && playing && !pause {
+                let has_video = player.HasVideo().as_bool();
+                let ready = if has_video {
+                    frame_ready
+                } else {
+                    player.HasAudio().as_bool()
+                };
+                if clock_advanced(&mut last_position, player.GetCurrentTime()) && ready {
+                    started = true;
+                    if let Ok(mut h) = hud.lock() {
+                        h.startup_ms = Some(start.elapsed().as_millis() as u64);
+                        if has_video {
+                            let (mut width, mut height) = (0, 0);
+                            h.video_summary = if player
+                                .GetNativeVideoSize(Some(&mut width), Some(&mut height))
+                                .is_ok()
+                            {
+                                format!("{width}×{height}")
+                            } else {
+                                "Media Foundation".into()
+                            };
+                        }
+                        if player.HasAudio().as_bool() {
+                            h.audio_summary = "Media Foundation".into();
+                        }
+                        h.status_banner = None;
+                    }
+                }
+            }
+            if !started && !pause && start.elapsed() > Duration::from_secs(15) {
+                return Err(Error::new(E_FAIL, "Playback startup timed out"));
+            }
+        }
+        Ok(())
+    })();
+    let _ = player.Shutdown();
+    result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::win32_media::WinHybridMediaController;
+    use ferrite_core::{NetworkPolicy, SmartRouter};
+    use std::sync::Arc;
+    use windows::core::w;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        CreateWindowExW, DestroyWindow, DispatchMessageW, PeekMessageW, MSG, PM_REMOVE, WS_POPUP,
+    };
+
+    fn wait_until(ready: impl Fn() -> bool) {
+        let until = Instant::now() + Duration::from_secs(20);
+        while !ready() {
+            assert!(Instant::now() < until, "playback operation timed out");
+            unsafe {
+                let mut msg = MSG::default();
+                while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                    DispatchMessageW(&msg);
+                }
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    #[test]
+    fn clock_requires_progress_even_when_playback_starts_at_an_offset() {
+        let mut previous = None;
+        for position in [42.0, 42.0, f64::NAN, 41.0] {
+            assert!(!clock_advanced(&mut previous, position));
+        }
+        assert!(clock_advanced(&mut previous, 41.1));
+    }
+
+    #[test]
+    fn native_playback_rejects_missing_window_and_custom_transport_without_starting() {
+        let hud = Arc::new(Mutex::new(WinPlaybackHud::default()));
+        let mut player = WinHybridMediaController::new(hud.clone(), SmartRouter::new());
+        let proxy = NetworkPolicy::from_settings_fields(
+            "auto",
+            false,
+            "all",
+            "http://proxy.invalid:8080",
+            "",
+        );
+        let restricted = "cannot use this transport";
+        for (policy, agent, referer, reason) in [
+            (NetworkPolicy::default(), None, None, "No video window"),
+            (
+                NetworkPolicy::default(),
+                None,
+                Some("custom".into()),
+                restricted,
+            ),
+            (
+                NetworkPolicy::default(),
+                Some("custom".into()),
+                None,
+                restricted,
+            ),
+            (proxy, None, None, restricted),
+        ] {
+            player.set_network_policy(policy);
+            player.start("https://example.invalid/clip.mp4".into(), agent, referer);
+            wait_until(|| player.finished());
+            let h = hud.lock().unwrap();
+            assert!(h.status_banner.as_ref().unwrap().contains(reason));
+            assert!(!h.has_video_output());
+            assert_eq!(h.startup_ms, None);
+        }
+    }
+
+    #[test]
+    #[ignore = "requires a short local video with audio in FERRITE_TEST_VIDEO and a Windows desktop"]
+    fn plays_local_video_to_completion() {
+        let path = std::env::var("FERRITE_TEST_VIDEO").unwrap();
+        let window = unsafe {
+            CreateWindowExW(
+                Default::default(),
+                w!("STATIC"),
+                w!(""),
+                WS_POPUP,
+                0,
+                0,
+                320,
+                180,
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap()
+        };
+        let hud = Arc::new(Mutex::new(WinPlaybackHud::default()));
+        let mut player = WinHybridMediaController::new(hud.clone(), SmartRouter::new());
+        player.set_target_hwnd(window.0 as u64);
+        player.start(path.clone(), None, None);
+        wait_until(|| player.finished() || hud.lock().unwrap().has_video_output());
+        {
+            let h = hud.lock().unwrap();
+            assert!(h.has_video_output(), "{h:?}");
+            assert!(h.startup_ms.is_some());
+            assert!(!h.audio_summary.is_empty());
+            assert!(h.status_banner.is_none());
+        }
+        player.set_paused(true);
+        wait_until(|| hud.lock().unwrap().rate == 0.0);
+        assert!(!player.finished());
+        player.set_paused(false);
+        wait_until(|| hud.lock().unwrap().rate == 1.0);
+        wait_until(|| player.finished());
+        assert!(hud.lock().unwrap().status_banner.is_none());
+        assert!(!hud.lock().unwrap().has_video_output());
+        assert!(!player.play_requested());
+
+        player.start(format!("{path}.missing.mp4"), None, None);
+        wait_until(|| player.finished());
+        {
+            let h = hud.lock().unwrap();
+            assert!(!h.has_video_output());
+            assert!(h.startup_ms.is_none());
+            assert!(h.status_banner.as_ref().unwrap().contains("failed"));
+        }
+        player.start(path, None, None);
+        wait_until(|| hud.lock().unwrap().has_video_output());
+        player.stop();
+        assert!(!hud.lock().unwrap().has_video_output());
+        assert!(hud.lock().unwrap().startup_ms.is_none());
+        unsafe { DestroyWindow(window).unwrap() };
+    }
+}

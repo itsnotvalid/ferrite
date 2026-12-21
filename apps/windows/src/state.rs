@@ -209,6 +209,7 @@ pub fn compute_workspace_layout(
 
 /// Converts 4-byte big-endian AVCC/HVCC length-prefixed NAL units emitted by `ferrite-media`
 /// into Annex-B (`00 00 00 01`) access units expected by Windows Media Foundation MFTs.
+#[allow(dead_code)]
 pub fn avcc_to_annex_b(parameter_sets: &[Vec<u8>], avcc_hvcc: &[u8], prepend_ps: bool) -> Vec<u8> {
     let ps_bytes: usize = if prepend_ps {
         parameter_sets.iter().map(|p| 4 + p.len()).sum()
@@ -375,6 +376,12 @@ impl WinAppState {
             None => CatalogStore::open_in_memory().map_err(|e| e.to_string())?,
         };
         let settings = raw_store.get_settings().unwrap_or_default();
+        // Older versions persisted the default as enabled. Only a local toggle may start reception.
+        if settings.send_to_tv_enabled
+            && raw_store.set_setting("send_to_tv_enabled", "false").is_err()
+        {
+            eprintln!("Send to TV is off. Could not save this setting.");
+        }
         let store = std::sync::Arc::new(std::sync::Mutex::new(raw_store));
 
         let mut s = Self {
@@ -447,13 +454,6 @@ impl WinAppState {
         s.reload_all();
         if settings.mcp_enabled {
             s.set_mcp_enabled(true);
-        }
-        if db_path.is_some() && settings.send_to_tv_enabled {
-            let inbox = db_path
-                .and_then(|p| p.parent())
-                .map(|dir| dir.join("inbox"))
-                .unwrap_or_else(std::env::temp_dir);
-            s.set_send_to_tv_enabled(true, inbox);
         }
         Ok(s)
     }
@@ -631,7 +631,7 @@ impl WinAppState {
         let mpv_tag = if mpv_ready { "libmpv ready" } else { "fallback" };
         vec![
             format!(
-                "01. Send to TV Server (:{}) : {}",
+                "01. Send to TV Server (:{}, this session) : {}",
                 self.send_to_tv_port,
                 if self.send_to_tv_enabled { "ON" } else { "OFF" }
             ),
@@ -1600,6 +1600,32 @@ mod tests {
         assert_eq!(added.port, 1400);
         app.set_mcp_enabled(false);
         assert!(!app.mcp_enabled);
+    }
+
+    #[test]
+    fn disk_catalog_never_starts_the_lan_receiver_on_open() {
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("ferrite-startup-{nonce}"));
+        std::fs::create_dir(&dir).unwrap();
+        let db = dir.join("catalog.db");
+        for saved in [None, Some("true"), Some("false")] {
+            if let Some(value) = saved {
+                CatalogStore::open(&db)
+                    .unwrap()
+                    .set_setting("send_to_tv_enabled", value)
+                    .unwrap();
+            }
+            let app = WinAppState::open(Some(&db)).unwrap();
+            assert!(!app.send_to_tv_enabled);
+            assert!(app.send_to_tv_server.is_none());
+            let settings = app.store.lock().unwrap().get_settings().unwrap();
+            assert!(!settings.send_to_tv_enabled);
+            assert!(!dir.join("inbox").exists());
+        }
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

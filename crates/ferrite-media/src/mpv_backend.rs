@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: LicenseRef-MITNC-1.0
 // Copyright (c) 2026 James Ng
 
-//! IINA-style optional runtime `libmpv` dynamic loader (`dlopen` / `LoadLibraryA`).
+//! IINA-style optional runtime `libmpv` dynamic loader (`dlopen` / `LoadLibraryExW`).
 //! Zero build-time crate or linker dependencies — automatically lights up when `libmpv`
 //! is installed on macOS (Homebrew/bundle), Linux, or Windows.
 
@@ -17,7 +17,7 @@ extern "C" {
 
 #[cfg(windows)]
 extern "system" {
-    fn LoadLibraryA(lp_lib_file_name: *const c_char) -> *mut c_void;
+    fn LoadLibraryExW(path: *const u16, file: *mut c_void, flags: u32) -> *mut c_void;
     fn GetProcAddress(h_module: *mut c_void, lp_proc_name: *const c_char) -> *mut c_void;
     fn FreeLibrary(h_module: *mut c_void) -> c_int;
 }
@@ -97,21 +97,51 @@ unsafe impl Send for MpvRuntimeEngine {}
 unsafe impl Sync for MpvRuntimeEngine {}
 
 unsafe fn open_lib(name: &str) -> *mut c_void {
-    let Ok(c_name) = CString::new(name) else {
-        return ptr::null_mut();
-    };
     #[cfg(unix)]
     {
+        let Ok(c_name) = CString::new(name) else {
+            return ptr::null_mut();
+        };
         dlopen(c_name.as_ptr(), RTLD_LAZY)
     }
     #[cfg(windows)]
     {
-        LoadLibraryA(c_name.as_ptr())
+        use std::os::windows::ffi::OsStrExt;
+        const LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR: u32 = 0x100;
+        const LOAD_LIBRARY_SEARCH_SYSTEM32: u32 = 0x800;
+        if name.contains('\0') || std::path::Path::new(name).file_name() != Some(name.as_ref()) {
+            return ptr::null_mut();
+        }
+        let Ok(exe) = std::env::current_exe() else {
+            return ptr::null_mut();
+        };
+        // Keep the working directory and PATH out of dependency resolution too.
+        let path = exe.with_file_name(name);
+        let wide: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+        LoadLibraryExW(
+            wide.as_ptr(),
+            ptr::null_mut(),
+            LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32,
+        )
     }
     #[cfg(not(any(unix, windows)))]
     {
-        let _ = c_name;
+        let _ = name;
         ptr::null_mut()
+    }
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn top_level_dll_must_be_beside_the_executable() {
+    // A bare-name lookup would find this Windows DLL in System32.
+    let name = "version.dll";
+    assert!(!std::env::current_exe().unwrap().with_file_name(name).exists());
+    let handle = unsafe { open_lib(name) };
+    unsafe { close_lib(handle) };
+    assert!(handle.is_null());
+    for invalid in ["../version.dll", "version.dll\0suffix"] {
+        assert!(unsafe { open_lib(invalid) }.is_null());
     }
 }
 

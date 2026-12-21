@@ -9,6 +9,8 @@
 pub mod state;
 
 #[cfg(target_os = "windows")]
+mod native_player;
+#[cfg(target_os = "windows")]
 mod win32_media;
 #[cfg(target_os = "windows")]
 mod win32_net;

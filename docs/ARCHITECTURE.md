@@ -29,7 +29,7 @@ ferrite/
 ├── apps/
 │   ├── apple/                        # SwiftUI + CoreMedia/VideoToolbox/Metal/AirPlay 2 (macOS, iOS, tvOS)
 │   ├── android/                      # Kotlin + HW/SW MediaCodec/AudioTrack passthrough/ExoPlayer
-│   ├── windows/                      # Pure-Rust Win32 GUI + WinHTTP/SOCKS5 + D3D11VA / libmpv-2.dll
+│   ├── windows/                      # Pure-Rust Win32 GUI + WinHTTP/SOCKS5 + Media Foundation / libmpv-2.dll
 │   └── linux/                        # Pure-Rust runtime-bound GTK 4 + libcurl + GStreamer / libmpv.so
 ├── scripts/
 │   ├── build-apple.sh                # macOS DMGs, XCFramework, iOS & tvOS IPAs (--enable-vvc/--enable-patent-hdr)
@@ -71,7 +71,7 @@ flowchart TB
     end
 
     subgraph Desktop["Native Rust Desktop Clients"]
-        WIN["ferrite-windows (x86_64 & ARM64)<br/>Win32 Dark-Cinema GUI + WinHTTP/SOCKS5 + winsqlite3.dll<br/>D3D11VA HW / SW MFTs + Auto libmpv-2.dll (FFmpeg / audio-spdif)"]
+        WIN["ferrite-windows (x86_64 & ARM64)<br/>Win32 Dark-Cinema GUI + WinHTTP/SOCKS5 + winsqlite3.dll<br/>Media Foundation Media Engine + optional libmpv-2.dll (FFmpeg / audio-spdif)"]
         LIN["ferrite-linux (x86_64 & arm64)<br/>GTK 4 (Wayland/X11) + libcurl + libsqlite3<br/>GStreamer VA-API/NVDEC + audio/x-iec958 + Auto libmpv.so (FFmpeg)"]
     end
 
@@ -98,8 +98,8 @@ flowchart LR
     VNorm -->|"ITU-T T.35 GA94 SEI / OBU"| SubDec
 
     VNorm --> DecSw{"Decode Mode / Runtime<br/>FFmpeg Fallback Gate"}
-    DecSw -->|"Hardware"| HW["VideoToolbox HW · MediaCodec HW<br/>VA-API/NVDEC/V4L2 · D3D11VA MFT"]
-    DecSw -->|"Software"| SW["VideoToolbox SW · c2.android/OMX SW<br/>avdec_*/dav1ddec · Software MFT"]
+    DecSw -->|"Hardware"| HW["VideoToolbox HW · MediaCodec HW<br/>VA-API/NVDEC/V4L2 · Media Foundation"]
+    DecSw -->|"Software"| SW["VideoToolbox SW · c2.android/OMX SW<br/>avdec_*/dav1ddec · Media Foundation"]
     DecSw -->|"Legacy / TrueHD / DV P5/P8 / Disc"| MPV["Runtime libmpv / FFmpeg (gst-libav)<br/>audio-spdif or auto-safe 5.1/7.1 Bed"]
     DecSw -->|"Off-Screen Audio"| Off["Suspend GPU Video Decode<br/>Resume on Next Keyframe"]
 
@@ -111,7 +111,7 @@ flowchart LR
 ### Key Media, Subtitle, Cast & Network Design Decisions
 
 1. **Hardware / Software Decode Switch & Off-Screen Video Suspension**:
-   - Every platform exposes `decode_mode` (`"auto"`, `"hardware"`, `"software"`). On Apple, `"software"` routes progressive and interlaced frames through a CPU `VTDecompressionSession` (`kVTVideoDecoderSpecification_EnableHardwareAcceleratedVideoDecoder = false`) with a progressive passthrough flag in `MetalDeinterlaceEngine`. On Android, `MediaCodecList` partitions silicon-vendor `isHardwareAccelerated` codecs from `c2.android.*` / `OMX.google.*` software decoders. On Linux and Windows, GStreamer and Media Foundation switch between `VA-API`/`NVDEC`/`D3D11VA` hardware elements and `avdec_*`/`dav1ddec`/software MFTs.
+   - Every platform exposes `decode_mode` (`"auto"`, `"hardware"`, `"software"`). On Apple, `"software"` routes progressive and interlaced frames through a CPU `VTDecompressionSession` (`kVTVideoDecoderSpecification_EnableHardwareAcceleratedVideoDecoder = false`) with a progressive passthrough flag in `MetalDeinterlaceEngine`. On Android, `MediaCodecList` partitions silicon-vendor `isHardwareAccelerated` codecs from `c2.android.*` / `OMX.google.*` software decoders. Linux uses GStreamer hardware or software decoders. On Windows, the Media Foundation Media Engine (`IMFMediaEngine`) selects decoders and renders directly to a dedicated child video window, while the Rust demuxer reports stream diagnostics for transports without a native Windows renderer.
    - When `background_play_offscreen` is enabled and a window/scene transitions off-screen (`ScenePhase` on Apple, `SurfaceHolder.surfaceDestroyed` on Android, `!gtk_widget_get_mapped` on Linux, `SIZE_MINIMIZED` on Windows), GPU video presentation is suspended while the audio clock continues uninterrupted, re-synchronizing cleanly on the next video keyframe upon foregrounding.
 2. **Unified `90 kHz` Subtitle Timeline (`CEA-608`, `Teletext`, `DVB`, `WebVTT`, `SRT`)**:
    - [`subtitles.rs`](../crates/ferrite-media/src/subtitles.rs) normalizes embedded `ATSC A/53 GA94` CEA-608 SEI/OBU closed captions, `ETS 300 706` Hamming-decoded EBU Teletext subtitle pages, HLS `#EXT-X-MEDIA:TYPE=SUBTITLES` WebVTT segments (honoring `X-TIMESTAMP-MAP=MPEGTS:<ticks>,LOCAL:<clock>`), and external `.srt` files onto the same unwrapped `90 kHz` PTS clock, delivered over C-ABI JSON or zero-GC `JNI_EVENT_SUBTITLE = 6` `DirectByteBuffer` packets with user-adjustable millisecond lip-sync offset (`subtitle_delay_ms`).
@@ -162,7 +162,7 @@ All v0.3 capabilities use **100% pure-Rust crates** (zero C build-script depende
   - `containers.rs`: **33 default video formats** (`#[cfg(feature = "vvc")]` adds `H.266`/`VVC`) / **17 SW/bed audio formats + `IEC 61937` passthrough** (`AC-4` passthrough-only) / **15 subtitle formats**, `.strm`/`.strmlnk` resolver (with Kodi pipe headers), unencrypted `BDMV`/`VIDEO_TS`/ISO UDF resolver (`DiscEncryptionStatus` rejecting `AACS`/`BD+`/`CSS` without bundling decryption libraries), **Symphonia** pure-Rust container/metadata prober (`inspect_container_with_symphonia`, `inspect_container_bytes`), plus fast `EBML/MKV` & `ISO-BMFF/MP4` track/metadata/chapter parsers with Intro/Credits chapter matching.
   - `probe.rs`, `ts.rs`, `video.rs`: SIMD `memchr` MPEG-TS `0x47` sync & Annex-B NAL start-code splitting, zero-copy `bytes::BytesMut` TS residual buffer with O(1) `advance()`, hardware-accelerated `crc32fast` (`crc32_ieee`), `serde_json` **`EngineCapabilities`**, and `ferrite_engine_capabilities_json()`.
   - `audio.rs` & `video.rs`: `supports_software_decode()`, `supports_iec61937_passthrough()`, `pack_iec61937_burst()`, JOC-stripped `E-AC-3` bed `dec3` cookie, single-layer DV P5/P8 `is_supported_single_layer_dovi_profile()` (`UNSPEC63` P7 FEL stripped → `Hdr10`), and `#[cfg(feature = "patent-hdr")]` gating for `HDR Vivid` and `SL-HDR`.
-  - `mpv_backend.rs`: IINA-style optional runtime `dlopen` / `LoadLibraryA` loader for `libmpv` (`MpvConfig`, `MpvRuntimeEngine`) — configures `audio-spdif` passthrough vs `auto-safe` 5.1/7.1 bed decode, DV P5/P8 tone-mapping (`hdr-compute-peak=auto`, `vd-lavc-film-grain=auto`), `vd=-vvc,-libvvdec` when `not(feature = "vvc")`, and `requires_ffmpeg_fallback_for_path()` — zero build-time linker dependencies.
+  - `mpv_backend.rs`: IINA-style optional runtime `dlopen` / `LoadLibraryExW` (restricted strictly to the executable directory with `LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32` on Windows) loader for `libmpv` (`MpvConfig`, `MpvRuntimeEngine`) — configures `audio-spdif` passthrough vs `auto-safe` 5.1/7.1 bed decode, DV P5/P8 tone-mapping (`hdr-compute-peak=auto`, `vd-lavc-film-grain=auto`), `vd=-vvc,-libvvdec` when `not(feature = "vvc")`, and `requires_ffmpeg_fallback_for_path()`.
   - `subtitles.rs` & `probe.rs`: Extended to all 15 subtitle formats (`ASS/SSA`, `MicroDVD`, `MPL2`, `SAMI`, `TMP`, `TTML`, `VobSub`, `PGS/SUP`, `DVDSub`, `XSUB`), OpenSubtitles 64-bit hash helper, and `.m2ts`/`.mkv`/`.webm`/`.mov`/`.avi`/`.wmv`/`.mxf`/`.ogv`/`.rmvb`/`.vob`/`.iso`/`.wtv` detection.
 - **`crates/ferrite-core/`**:
   - `http_client.rs`: Pure-Rust HTTP/1.1 client over `connect_stream_with_policy` (`GET`/`POST`/`PUT`/`PROPFIND`, redirects, chunked, gzip) + `curl` HTTPS fallback respecting `NetworkPolicy`.

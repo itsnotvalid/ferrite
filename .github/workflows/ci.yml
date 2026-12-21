@@ -104,6 +104,11 @@ jobs:
           if (-not (Test-Path "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe")) {
             choco install innosetup --no-progress -y
           }
+      - name: Run Windows unit tests
+        shell: pwsh
+        run: |
+          cargo test -p ferrite-media
+          cargo test -p ferrite-windows
       - name: Build Windows x86_64 & ARM64 Installers and Portable ZIPs
         shell: pwsh
         run: |

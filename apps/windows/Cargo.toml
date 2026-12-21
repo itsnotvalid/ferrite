@@ -15,6 +15,10 @@ path = "src/main.rs"
 ferrite-core = { path = "../../crates/ferrite-core" }
 ferrite-media = { path = "../../crates/ferrite-media" }
 
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.62", features = ["Win32_Media_MediaFoundation", "Win32_System_Com", "Win32_UI_WindowsAndMessaging"] }
+windows-core = "0.62"
+
 [features]
 default = []
 vvc = ["ferrite-media/vvc"]
