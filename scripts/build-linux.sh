@@ -156,11 +156,13 @@ Installed-Size: ${INSTALLED_KB}
 Depends: libc6, libsqlite3-0, zlib1g, libgtk-4-1, libgstreamer1.0-0, libgstreamer-plugins-base1.0-0, libcurl4 | libcurl3t64-gnutls
 Recommends: gstreamer1.0-plugins-good, gstreamer1.0-plugins-bad, gstreamer1.0-libav, gstreamer1.0-vaapi
 Maintainer: James Ng <ngjames@users.noreply.github.com>
-Homepage: https://github.com/ngjames/tvmate
-Description: Fast IPTV player with low-latency Rust demuxer and VA-API hardware decode
+Homepage: https://github.com/ngjames/ferrite
+Description: Fast cross-platform IPTV player with Rust demuxer, HDR, 15 audio codecs, and MCP server
  Ferrite is a clean-room IPTV player featuring SQLite FTS5 instant search,
- Xtream Codes and XMLTV EPG catch-up support, MPEG-TS/HLS/FLV/RTP demuxing,
- and GStreamer VA-API hardware video decoding with automatic playbin3 fallback.
+ Xtream Codes and XMLTV EPG 6-mode catch-up support, MPEG-TS/HLS/FLV/RTP demuxing,
+ H.264/HEVC/AV1 + 7 HDR formats, 15 broadcast/surround/lossless audio formats with
+ live PMT track switching, an embedded MCP server, and GStreamer VA-API/NVDEC/V4L2
+ hardware video decoding with automatic playbin3 fallback.
 EOF
         DEB_OUT="$DIST_DIR/ferrite_${VERSION}_${DEB_ARCH}.deb"
         dpkg-deb --build --root-owner-group "$DEB_ROOT" "$DEB_OUT"
@@ -176,16 +178,18 @@ EOF
 Name:           ferrite
 Version:        ${VERSION}
 Release:        1%{?dist}
-Summary:        Fast IPTV player with low-latency Rust demuxer and VA-API hardware decode
+Summary:        Fast IPTV player with low-latency Rust demuxer, HDR, 15 audio codecs, and VA-API decode
 License:        LicenseRef-MITNC-1.0
-URL:            https://github.com/ngjames/tvmate
+URL:            https://github.com/ngjames/ferrite
 BuildArch:      ${RPM_ARCH}
 AutoReqProv:    no
 Requires:       gtk4, gstreamer1, gstreamer1-plugins-base, sqlite-libs, zlib, libcurl
 
 %description
 Ferrite is a clean-room IPTV player featuring SQLite FTS5 instant search,
-Xtream Codes and XMLTV EPG catch-up support, and VA-API hardware video decoding.
+Xtream Codes and XMLTV EPG catch-up support, H.264/HEVC/AV1 + 7 HDR formats,
+15 audio formats with live PMT track switching, an embedded MCP server,
+and VA-API/NVDEC/V4L2 hardware video decoding.
 
 %install
 mkdir -p %{buildroot}/usr/bin

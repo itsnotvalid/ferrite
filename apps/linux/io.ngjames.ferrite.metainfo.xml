@@ -12,12 +12,14 @@
   <launchable type="desktop-id">io.ngjames.ferrite.desktop</launchable>
   <description>
     <p>
-      Ferrite is a clean-room IPTV player featuring an instant SQLite FTS5 channel and XMLTV guide catalog,
-      Xtream Codes and catch-up archive support, HTTP-TS / HLS / HTTP-FLV / UDP-RTP demuxing, and native
+      Ferrite is a clean-room cross-platform IPTV player featuring an instant SQLite FTS5 channel and XMLTV guide catalog,
+      Xtream Codes and 6-mode catch-up archive replay, HTTP-TS / HLS / HTTP-FLV / UDP-RTP demuxing, H.264 / HEVC / AV1
+      video with 7 HDR formats (Dolby Vision, HDR10+, HDR10, HLG, HDR Vivid, SL-HDR, SDR), 15 broadcast/surround/lossless
+      audio codecs with live PMT track switching, an embedded Model Context Protocol (MCP) server, and native
       VA-API / NVDEC / V4L2 GStreamer hardware video acceleration with automatic playbin3 fallback.
     </p>
   </description>
-  <url type="homepage">https://github.com/ngjames/tvmate</url>
+  <url type="homepage">https://github.com/ngjames/ferrite</url>
   <provides>
     <binary>ferrite</binary>
   </provides>

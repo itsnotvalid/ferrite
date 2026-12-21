@@ -13,7 +13,7 @@ version = "0.1.0"
 edition = "2021"
 authors = ["James Ng"]
 license-file = "LICENSE"
-repository = "https://github.com/ngjames/tvmate"
+repository = "https://github.com/ngjames/ferrite"
 
 [profile.release]
 opt-level = 3
