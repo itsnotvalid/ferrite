@@ -527,8 +527,7 @@ fn handle_client(
                     br#"{"error":"inbox_quota_exceeded"}"#,
                 );
             }
-            let (fname, dest) = unique_inbox_path(inbox_dir, &raw_fname);
-            std::fs::write(&dest, &body)?;
+            let (fname, dest) = create_unique_inbox_file(inbox_dir, &raw_fname, &body)?;
             let lower = fname.to_ascii_lowercase();
             if lower.ends_with(".m3u") || lower.ends_with(".m3u8") {
                 let raw = String::from_utf8_lossy(&body).to_string();
@@ -719,24 +718,51 @@ fn inbox_dir_usage_bytes(dir: &Path) -> u64 {
     total
 }
 
-fn unique_inbox_path(inbox_dir: &Path, fname: &str) -> (String, PathBuf) {
-    let candidate = inbox_dir.join(fname);
-    if !candidate.exists() {
-        return (fname.to_string(), candidate);
-    }
-    let stem = Path::new(fname)
+fn create_unique_inbox_file(
+    inbox_dir: &Path,
+    raw_fname: &str,
+    data: &[u8],
+) -> std::io::Result<(String, PathBuf)> {
+    let clean_fname = sanitize_filename(raw_fname);
+    let stem = Path::new(&clean_fname)
         .file_stem()
         .and_then(|s| s.to_str())
         .unwrap_or("upload");
-    let ext = Path::new(fname)
+    let ext = Path::new(&clean_fname)
         .extension()
         .and_then(|s| s.to_str())
         .map(|e| format!(".{}", e))
         .unwrap_or_default();
-    let suffix = &generate_random_hex_token()[..8];
-    let unique_name = format!("{}-{}{}", stem, suffix, ext);
-    let path = inbox_dir.join(&unique_name);
-    (unique_name, path)
+
+    for attempt in 0..16 {
+        let candidate_name = if attempt == 0 {
+            clean_fname.clone()
+        } else {
+            let suffix = &generate_random_hex_token()[..8];
+            format!("{}-{}{}", stem, suffix, ext)
+        };
+        let dest = inbox_dir.join(&candidate_name);
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        match opts.open(&dest) {
+            Ok(mut file) => {
+                file.write_all(data)?;
+                file.flush()?;
+                return Ok((candidate_name, dest));
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        "Failed to allocate unique inbox filename",
+    ))
 }
 
 fn generate_random_hex_token() -> String {
@@ -802,6 +828,28 @@ mod tests {
         assert!(is_same_origin("http://192.168.1.50:8765", Some("192.168.1.50:8765")));
         assert!(!is_same_origin("https://evil.example", Some("127.0.0.1:8765")));
         assert!(!is_same_origin("http://evil.example", None));
+    }
+
+    #[test]
+    fn create_unique_inbox_file_prevents_overwrite_and_traversal() {
+        let dir = std::env::temp_dir().join(format!(
+            "ferrite-inbox-test-{}-{}",
+            std::process::id(),
+            &generate_random_hex_token()[..8]
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let (n1, p1) = create_unique_inbox_file(&dir, "../../clip.mp4", b"first").unwrap();
+        assert_eq!(n1, "clip.mp4");
+        assert_eq!(p1.parent(), Some(dir.as_path()));
+
+        let (n2, p2) = create_unique_inbox_file(&dir, "clip.mp4", b"second").unwrap();
+        assert_ne!(n2, n1);
+        assert_ne!(p2, p1);
+        assert_eq!(std::fs::read(&p1).unwrap(), b"first");
+        assert_eq!(std::fs::read(&p2).unwrap(), b"second");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 
