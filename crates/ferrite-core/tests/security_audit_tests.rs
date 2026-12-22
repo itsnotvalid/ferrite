@@ -55,6 +55,46 @@ fn m01_default_settings_enable_mcp_auth() {
 }
 
 #[test]
+fn m01_mcp_auth_one_time_migration_upgrades_legacy_false_installs() {
+    let tmp = std::env::temp_dir().join(format!(
+        "ferrite-mcp-mig-{}-{}.sqlite",
+        std::process::id(),
+        ferrite_core::store::generate_secure_token()
+    ));
+
+    // Seed a legacy SQLite DB directly with mcp_auth_enabled = 'false' and no migration marker.
+    {
+        let conn = ferrite_core::sqlite::Connection::open(&tmp).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE app_settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+             INSERT INTO app_settings (key, value) VALUES ('mcp_auth_enabled', 'false');",
+        )
+        .unwrap();
+    }
+
+    // First open runs the one-time migration: enables auth and provisions a token.
+    let migrated = CatalogStore::open(&tmp).unwrap();
+    let st = migrated.get_settings().unwrap();
+    assert!(st.mcp_auth_enabled, "legacy install must be migrated to mcp_auth_enabled = true");
+    assert!(
+        st.mcp_auth_token.as_deref().is_some_and(|t| t.len() >= 16),
+        "migration must generate an MCP auth token"
+    );
+
+    // Explicit opt-out after migration must persist across restarts.
+    migrated.update_settings_json(r#"{"mcpAuthEnabled":false}"#).unwrap();
+    drop(migrated);
+
+    let reopened = CatalogStore::open(&tmp).unwrap();
+    assert!(
+        !reopened.get_settings().unwrap().mcp_auth_enabled,
+        "explicit user opt-out after migration must be preserved"
+    );
+    drop(reopened);
+    let _ = std::fs::remove_file(&tmp);
+}
+
+#[test]
 fn h06_plugin_webhook_ssrf_blocks_private_loopback_metadata_and_mapped_v6() {
     let blocked = [
         "127.0.0.1",

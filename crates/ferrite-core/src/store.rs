@@ -687,6 +687,25 @@ impl CatalogStore {
             "CREATE INDEX IF NOT EXISTS idx_channels_matched_epg ON channels(matched_epg_id);",
         );
         self.init_universal_schema()?;
+        self.migrate_mcp_auth_default()?;
+        Ok(())
+    }
+
+    /// One-time migration for pre-hardening installs that persisted `mcp_auth_enabled = false`.
+    /// Turns MCP authentication on and ensures a Bearer token exists, while recording a marker
+    /// so any subsequent explicit user opt-out in Preferences is respected.
+    fn migrate_mcp_auth_default(&self) -> Result<()> {
+        let mut chk = self
+            .conn
+            .prepare("SELECT value FROM app_settings WHERE key = 'migration_mcp_auth_enabled_v1';")?;
+        if chk.step()? {
+            return Ok(());
+        }
+        drop(chk);
+
+        self.set_setting("mcp_auth_enabled", "true")?;
+        let _ = self.ensure_mcp_auth_token()?;
+        self.set_setting("migration_mcp_auth_enabled_v1", "1")?;
         Ok(())
     }
 
