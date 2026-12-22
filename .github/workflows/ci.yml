@@ -133,7 +133,7 @@ jobs:
             .cargo/registry
             target
       - name: 1. Run Linux native unit tests
-        run: cargo test -p ferrite-linux --lib --bins
+        run: cargo test -p ferrite-linux --bins
       - name: 2. Run Linux ${{ matrix.arch_label }} C-ABI & JNI functional tests
         run: |
           cargo build --release -p ferrite-ffi
