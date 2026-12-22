@@ -15,8 +15,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use ferrite_core::{
-    connect_stream_with_policy, IpStackMode, NetworkPolicy, ParsedHttpUrl, ProxyConfig,
-    ProxyRoutingMode, ProxyScheme, SmartRouter,
+    build_redirect_request, connect_stream_with_policy, HttpRequestSpec, IpStackMode,
+    NetworkPolicy, ParsedHttpUrl, ProxyConfig, ProxyRoutingMode, ProxyScheme, SmartRouter,
 };
 
 type HINTERNET = *mut c_void;
@@ -528,6 +528,9 @@ where
     FChunk: FnMut(&[u8]) -> bool,
 {
     let mut current_url = initial_url.to_string();
+    let mut current_referer = referer
+        .filter(|s| !s.trim().is_empty())
+        .map(str::to_string);
     let timeout = Duration::from_millis(timeout_ms.max(2_000) as u64);
     let ua = user_agent
         .filter(|s| !s.trim().is_empty())
@@ -545,7 +548,7 @@ where
             return execute_single_transfer(
                 &current_url,
                 user_agent,
-                referer,
+                current_referer.as_deref(),
                 timeout_ms,
                 &effective_policy,
                 proxy_opt,
@@ -580,7 +583,7 @@ where
             "GET {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: {}\r\nConnection: close\r\n",
             parsed.path_and_query, host_hdr, ua
         );
-        if let Some(r) = referer.filter(|s| !s.trim().is_empty()) {
+        if let Some(ref r) = current_referer {
             req.push_str(&format!("Referer: {}\r\n", r));
         }
         req.push_str("\r\n");
@@ -644,11 +647,19 @@ where
 
         if matches!(status_code, 301 | 302 | 303 | 307 | 308) {
             if let Some(loc) = location {
-                let resolved = ferrite_media::resolve_relative_url(&current_url, &loc);
-                if !(resolved.starts_with("http://") || resolved.starts_with("https://")) {
-                    return Err(("Blocked redirect to unsupported URI scheme".to_string(), status_code));
+                let mut probe = HttpRequestSpec::get(&current_url).with_header("User-Agent", ua);
+                if let Some(ref r) = current_referer {
+                    probe = probe.with_header("Referer", r);
                 }
-                current_url = resolved;
+                let next_req =
+                    build_redirect_request(&probe, &parsed, status_code as u16, &loc)
+                        .map_err(|e| (e, status_code))?;
+                current_url = next_req.url;
+                current_referer = next_req
+                    .headers
+                    .into_iter()
+                    .find(|(k, _)| k.eq_ignore_ascii_case("referer"))
+                    .map(|(_, v)| v);
                 continue;
             }
         }
