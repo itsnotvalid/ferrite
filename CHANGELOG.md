@@ -1,0 +1,142 @@
+# Changelog
+
+All notable changes, release builds, and per-commit summaries for **Ferrite** (`io.ngjames.ferrite`) are documented in this file.
+
+The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) paired with complete commit-level descriptions for every published build.
+
+---
+
+## [Unreleased]
+
+- Repository documentation updates adding this `CHANGELOG.md` and matching GitHub Release notes across `v0.2.0-pre.1`, `v0.3.0-pre.1`, and `v0.3.0-pre.2`.
+
+---
+
+## [v0.3.0-pre.2] — 2026-12-22 (Pre-release)
+
+**Tag:** `v0.3.0-pre.2` · **Commit:** [`59c147a`](https://github.com/ngjames/ferrite/commit/59c147a59efc5f62f544b22179802068378210b1985333284cdbc3013d129f26) · **Compare:** [`v0.3.0-pre.1...v0.3.0-pre.2`](https://github.com/ngjames/ferrite/compare/v0.3.0-pre.1...v0.3.0-pre.2)
+
+Security hardening, UI reliability fixes, and Swift 6 concurrency cleanup across the Rust core/media/FFI crates and all six native clients.
+
+### Release Highlights
+
+#### Security
+- **MCP Server Hardening (`ferrite-core`)**: Fail-closed Bearer token checks (`503` on store errors), bounded concurrent connections (`32`) and HTTP header reads (`8192` bytes, max `64` headers), Host/Origin/Bearer enforcement prior to body allocation, exact loopback host matching (blocking prefix spoofing such as `http://localhost.evil.com`), secret masking (`mask_secret_token`, `redact_url_credentials`, `AppSettings::to_json_redacted`), and an explicit allow-list (`ALLOWED_MCP_SETTINGS`) blocking remote security-setting modifications via `settings_update`.
+- **SQLite, Backup & Send-to-TV Hardening (`ferrite-core`)**: Escaped SQL `LIKE` wildcards (`ESCAPE '\'`) and enforced `parental_controls_enabled` filtering in `search_media_items`; expanded `import_backup_json` blocklist to prevent backup files from overriding MCP auth/LAN, proxy, cloud sync, or parental control settings; hardened `SendToTvServer` with `16`-connection cap, `128`-bit random stream tokens, per-session `X-Ferrite-Csrf` validation, `128`-entry shared-file limit, and strict `http`/`https`/`udp`/`rtp` URL scheme validation.
+- **HTTP, Proxy, FTP, SSDP & Plugin SSRF Guards (`ferrite-core`)**: Rejected CR/LF/NUL header injection across HTTP/proxy/FTP/SSDP requests; capped HTTP responses (`32 MiB`); stripped `Authorization`/`Cookie` headers on cross-origin redirects; locked `curl` fallback to `--proto =http,https --proto-redir =http,https`; validated SOCKS5 hostname lengths (`<= 255`); required SSDP `LOCATION` hosts to match the responding UDP peer IP (non-loopback); locked FTP PASV connections to the control peer IP; and blocked loopback/link-local/metadata webhook targets in `plugins.rs`.
+- **Demuxer & FFI/JNI Safety (`ferrite-media`, `ferrite-ffi`)**: Guarded `0 Hz` LATM sample rates against divide-by-zero; capped EBML chapter recursion depth (`32`) and FLV `data_offset` (`9..=1 MiB`); fixed 32-bit MP4 box bounds and `u128` `mvhd` v1 duration math; fixed TTML `ms`-before-`s` parsing; updated active MPEG-TS stride on resync; and migrated JNI strings to UTF-16 (`NewString`/`GetStringChars`) with RAII `ReleaseByteArrayElements` cleanup to eliminate Android ART crashes on 4-byte UTF-8 sequences.
+- **Native Client Security Fixes**: Disabled `android:allowBackup`; isolated `LanDropServer` per-client errors with CSRF checks and security headers; masked password/PIN/MCP token fields across Apple, Android, Windows, and Linux; blocked UNC `\\...` and SOCKS5 `libmpv` proxy bypasses on Windows/Linux; normalized GTK subtitle CSS colors; and fixed WinHTTP proxy/credential/`no_proxy` serialization and fail-closed IPv4/IPv6 checks.
+
+#### Fixed & Changed
+- **Apple (`macOS`, `iOS`, `tvOS`)**: Fixed Swift 6 `MainActor` `deinit` isolation, `ChannelRecord` argument order, and detached `Task` captures; replaced raw JSON string interpolations with `JSONSerialization`; fixed `file://` URL parsing and external subtitle clock synchronization; added full `Content-Length` accumulation and CSRF tokens to `TvOSRemoteImportServer`; invalidated ephemeral `URLSession` instances; kept floating `Exit Full Screen` reachable when overlays hide; clipped Multi-View grid tiles; and shifted global Space/Arrow shortcuts to `.option` so text fields receive typing normally.
+- **Android & Android TV**: Fixed `DirectByteBuffer` bounds checks in `FerriteCodecEngine`, wired live 90 kHz PTS into HLS WebVTT subtitles, cleared `subtitleCues` on empty events, wrapped `AudioTrack` setup defensively, wrapped guide action rows in `HorizontalScrollView`, made guide split orientation responsive on rotation, wired `enginePreference` changes from Preferences, stopped `LanDropServer` on dialog dismiss, and removed manual JSON string concatenation.
+- **Windows (`Win32`) & Linux (`GTK 4`)**: Fixed C variadic ABI UB on `libcurl` and `g_object_get`/`set` calls; freed leaked `GError*` and paintables; fixed `libmpv` double-rendered subtitles; decoupled Windows PiP from fullscreen with responsive button layout and non-occluded banner/subtitle strips; synced settings on backup restore and MCP `apply_settings`; and eliminated `playbin3` paused-loop drift.
+
+### Commits in `v0.3.0-pre.2`
+
+- **`59c147a`** *(2026-12-22)* — `fix(apple): eliminate Swift 6 Task.detached actor-isolation warnings`
+  - Captured `MainActor`-isolated `viewModel.catalog`, `item.id`, `share.id`, `openSubsQuery`, and subtitle candidate fields before entering `Task.detached` blocks in `apps/apple/Sources/Ferrite/UI/SettingsTabView.swift` and `apps/apple/Sources/Ferrite/UI/MediaLibraryView.swift`.
+- **`0a717d2`** *(2026-12-22)* — `fix(apple): resolve Swift 6 deinit isolation and ChannelRecord init order`
+  - Marked `notificationObservers` as `nonisolated(unsafe)` in `apps/apple/Sources/Ferrite/App/AppViewModel.swift` for `deinit` observer cleanup under Swift 6 strict concurrency, and matched `ChannelRecord`'s parameter order (including `matchedEpgId: nil`) inside `handleSendToTvCommand`.
+- **`e02b3f7`** *(2026-12-22)* — `security & ui: harden core, FFI, and all native clients`
+  - Applied workspace-wide vulnerability and UI bug fixes across 43 files (`crates/ferrite-core`, `crates/ferrite-media`, `crates/ferrite-ffi`, `apps/apple`, `apps/android`, `apps/windows`, and `apps/linux`), and added regression tests in `ferrite-core` and `ferrite-media` verifying MCP allow-lists, secret redaction, backup blocklists, SQL escaping, parental search filters, UTF-8 playlist handling, CR/LF rejection, TTML ms parsing, FLV bounds, LATM 0 Hz guards, and EBML depth caps.
+
+### Release Artifacts (`22` Packages)
+- **Apple**: `Ferrite-0.3.0-macos-arm64.dmg`, `Ferrite-0.3.0-macos-x86_64.dmg`, `Ferrite-0.3.0-macos-universal.dmg`, `Ferrite-0.3.0-ios-arm64.ipa`, `Ferrite-0.3.0-tvos-arm64.ipa`, `Ferrite-0.3.0-FerriteFFI.xcframework.zip`
+- **Windows**: `Ferrite-0.3.0-windows-x86_64-setup.exe`, `Ferrite-0.3.0-windows-x86_64-portable.zip`, `Ferrite-0.3.0-windows-arm64-setup.exe`, `Ferrite-0.3.0-windows-arm64-portable.zip`
+- **Linux (`x86_64` & `arm64`)**: `ferrite_0.3.0_amd64.deb`, `ferrite_0.3.0_arm64.deb`, `ferrite-0.3.0-1.x86_64.rpm`, `ferrite-0.3.0-1.aarch64.rpm`, `Ferrite-0.3.0-linux-x86_64.AppImage`, `Ferrite-0.3.0-linux-aarch64.AppImage`, `Ferrite-0.3.0-linux-x86_64.tar.gz`, `Ferrite-0.3.0-linux-arm64.tar.gz`
+- **Android & TV**: `Ferrite-0.3.0-android-arm64-v8a.apk`, `Ferrite-0.3.0-android-armeabi-v7a.apk`, `Ferrite-0.3.0-android-x86_64.apk`, `Ferrite-0.3.0-android-universal.apk`
+
+---
+
+## [v0.3.0-pre.1] — 2026-12-21 (Pre-release)
+
+**Tag:** `v0.3.0-pre.1` · **Commit:** [`7c8d42e`](https://github.com/ngjames/ferrite/commit/7c8d42e3b2ffbc5c1cf9cc514c218ce7fc42437dab5bf531f82919f0b0575aa0) · **Compare:** [`v0.2.0-pre.1...v0.3.0-pre.1`](https://github.com/ngjames/ferrite/compare/v0.2.0-pre.1...v0.3.0-pre.1)
+
+Major overhaul turning Ferrite into a free, open-source **Universal Media & IPTV Player** (with Infuse-style media library/shares/metadata and IINA-style plugin architecture) across all six platforms, plus pure-Rust crate acceleration, 3-tier codec licensing policy, dedicated Preferences menus, live system/playback telemetry, customizable subtitles, fullscreen/resizing support, and security hardening.
+
+### Release Highlights
+
+#### Added
+- **Universal Media Library, Network Shares & Cloud VFS (`ferrite-core`)**: Added SQLite + FTS5 media tables (`media_shares`, `media_items`, `collections`), filename parser, TMDB metadata/trailer enrichment, IntroDB/TheIntroDB skip-intro & credits support, Trakt scrobbling, OpenSubtitles hash search/download, 2D TV Guide grid queries, `.ferritebackup.json` export/import, WebDAV cloud sync, 26 share protocols (`SMB`, `NFS`, `WebDAV`, `OpenList`, `FTP`, `FTPS`, `SFTP`, `Plex`, `Jellyfin`, `Emby`, `DLNA`, `Google Drive`, `Dropbox`, `OneDrive`, `Box`, `pCloud`, `Yandex.Disk`, `Aliyun Drive`, `MEGA`, `123 Drive`, `115 Drive`, `Baidu NetDisk`, `GuangYaPan`, `Local`, Wi-Fi drives), salted SHA-256 parental PINs, and 4 built-in IINA-style `Info.json` plugins.
+- **Containers, Optical Discs, Extended Subtitles & `libmpv` (`ferrite-media`)**: Added pure-Rust `EBML`/Matroska (`MKV`/`WebM`) and `ISO-BMFF` (`MP4`/`MOV`/`M4V`) parsers, `BDMV`/`VIDEO_TS`/`ISO` unencrypted disc probing (blocking AACS/BD+/CSS encrypted discs), `.strm`/`.strmlnk` resolution, 15 subtitle parsers (`SRT`, `VTT`, `ASS`/`SSA`, `TTML`/`DFXP`, `MicroDVD`, `MPL2`, `TMP`, `SMI`, `PGS`, `VobSub`, `DVBSub`, `XSUB`, `CEA-608`, `Teletext`, `Timed Text`), dynamic runtime `libmpv` loader, and `IEC 61937` HDMI/eARC bitstream passthrough packing.
+- **Send-to-TV & 30-Tool MCP Expansion**: Added `:8765` Send-to-TV HTTP portal + `:8766` UDP LAN peer discovery and expanded `ferrite-core` MCP server to 30 tools with opt-in Bearer authentication (`mcpAuthEnabled`, `mcpAuthToken`, `mcpAllowLan`), Host/Origin DNS-rebinding checks, and CORS restrictions.
+- **Native Universal UIs & Preferences Consolidation**: Added Library, TV Guide Grid, Shares, Plugins, Themes (`Dark Cinema`, `AMOLED Black`, `Light`, `System`), and dedicated Preferences screens across macOS/iOS/tvOS, Android/TV, Windows Win32 (`Setup.exe` & `libmpv` merged from `itsnotvalid/ferrite` with `LoadLibraryExW` hardening), and Linux GTK 4.
+- **Live Telemetry, Resizable Video, Fullscreen & Customizable Subtitles**: Added `sys_metrics` sampler (`CPU %`, `RAM MB`, `VRAM` where supported, video/audio codec, color depth, bitrate, decoder backend), aspect-preserving resize & fullscreen toggles (`F11`/`Esc`/GUI button/tvOS/Android), and configurable subtitle color, style, font family, bold, size scale, opacity, position, and timing offset.
+
+#### Changed & Performance
+- **High-Efficiency Pure-Rust Crates**: Adopted zero-C-build-script pure-Rust crates (`memchr`, `bytes`, `crc32fast`, `rustc-hash`, `symphonia`, `serde_json`, `flate2`, `quick-xml`, `sha2`, `base64`) across `ferrite-core` and `ferrite-media` while preserving cross-compilation to `tvOS -Z build-std`, `iOS`, `Android NDK`, `Windows`, and `Linux`.
+- **3-Tier Codec Licensing Policy**: Disabled active-patent codecs (`VVC`/`H.266`, `SL-HDR`, `HDR Vivid`) in default builds behind opt-in `--features vvc,patent-hdr`, removed proprietary Dolby AC-4/Dual-Layer FEL/disc DRM decoders in favor of OS/HDMI passthrough or core HDR10 fallback, and unified documentation naming across `README.md` and `docs/ARCHITECTURE.md`.
+
+### Commits in `v0.3.0-pre.1`
+
+- **`7c8d42e`** *(2026-12-21)* — `fix(windows): derive Default on RectI32 for ControlBarButtons`
+  - Derived `Default` on `RectI32` in `apps/windows/src/state.rs` to fix Windows compilation of `ControlBarButtons::default()`.
+- **`0f6fd13`** *(2026-12-21)* — `fix: resolve Apple AVPlayer, Android nullable vramMb, and Windows unsafe closure build issues`
+  - Fixed Swift player property types in `AVPlayerFallbackEngine.swift`, nullable `vramMb` handling in Android `MainActivity.kt`, Win32 `unsafe` GDI closure scoping in `win32_ui.rs`, `sys_metrics.rs` platform compilation, and CI annotations.
+- **`0419017`** *(2026-12-21)* — `feat: live playback/system telemetry, customizable subtitles, resizing, fullscreen & refined menus`
+  - Added `crates/ferrite-core/src/sys_metrics.rs` (`CPU`/`RAM`/`VRAM` sampling + `normalize_subtitle_color`); enriched HUD telemetry (`codec`, channel layout, color depth, bitrate, decoder backend) and added full subtitle styling, responsive video resizing, borderless/native fullscreen toggles, and refined menus across Apple, Android, Windows, Linux, `ferrite-core`, `ferrite-media`, and docs.
+- **`91bb153`** *(2026-12-21)* — `Consolidate Preferences menus and harden cross-OS security and playback`
+  - Consolidated scattered settings into dedicated Preferences menus across Apple (`⌘,` / tab), Android, Windows, and Linux; added opt-in MCP Bearer auth and DNS-rebinding/CORS checks; fixed `SendToTvServer` CSRF and path sanitization; enforced proxy/IP-stack guards across fallback players; and disabled automatic LAN receiver startup on Windows/Linux/Apple/Android.
+- **`96d5976`** *(2026-12-21)* — `feat(windows): merge itsnotvalid/ferrite Windows playback, LoadLibraryExW, Send-to-TV opt-in & docs`
+  - Adapted Windows Media Foundation (`native_player.rs`) playback improvements from `itsnotvalid/ferrite`, hardened DLL loading with `LoadLibraryExW(..., LOAD_LIBRARY_SEARCH_SYSTEM32)`, added `SetDllDirectoryW("")` startup protection, kept Send-to-TV opt-in, and updated Win32/CI/docs.
+- **`c9eecb9`** *(2026-12-21)* — `Update README.md`
+  - Normalized the opening tagline in `README.md` (`**Ferrite** ...`).
+- **`657d130`** *(2026-12-21)* — `docs: standardize engine terminology and refresh Linux metadata & README`
+  - Updated `README.md`, `docs/ARCHITECTURE.md`, `apps/linux/io.ngjames.ferrite.desktop`, `apps/linux/io.ngjames.ferrite.metainfo.xml`, and `scripts/build-linux.sh` descriptions and metadata.
+- **`0938fa3`** *(2026-12-21)* — `perf(engine): adopt high-efficiency pure-Rust crates, upgrade native UIs & docs`
+  - Replaced hand-rolled inflate, JSON, SHA-256, and container scan hot paths with `flate2`/`miniz_oxide`, `quick-xml`, `serde_json`, `sha2`, `base64`, `memchr`, `bytes`, `crc32fast`, `rustc-hash`, and `symphonia`; added `ferrite_engine_capabilities_json()` to C-ABI/JNI and exposed engine capabilities across all native UIs and docs.
+- **`14746da`** *(2026-12-21)* — `feat(codecs): apply 3-tier codec/patent policy, IEC 61937 passthrough, FFmpeg fallback & docs`
+  - Enforced the 3-tier patent/licensing codec policy across `ferrite-media` (`vvc`/`patent-hdr` opt-in Cargo features, DV Profile 7 FEL removal, AC-4 software removal, AACS/BD+/CSS disc checks), added `IEC 61937` HDMI bitstream passthrough across engines, and added FFmpeg/libmpv fallback helpers and build script flags.
+- **`95d362d`** *(2026-12-21)* — `fix(ci): resolve Swift @Bindable/tvOS SDK guards and Android StreamRoute import`
+  - Added `@Bindable`/tvOS SDK availability guards (`FerritePlatform.swift`, Apple views) and missing `StreamRoute` import in Android `MainActivity.kt` so all 5 CI runners compiled cleanly.
+- **`7da8e74`** *(2026-12-21)* — `feat(v0.3): universal media player overhaul (Infuse + IINA parity, free & open source)`
+  - Overhauled Ferrite to `v0.3.0` with Universal Media Library, 26 share/cloud VFS connectors, Plex/Emby/Jellyfin 2-way sync, TMDB/IntroDB/Trakt/OpenSubtitles integrations, MKV/MP4/ISO/BDMV container parsers, dynamic `libmpv` integration, 2D TV Guide grid, backup/restore, themes, Parental PIN, Send-to-TV portal, IINA-style plugins, 30 MCP tools, and universal FFI/JNI + UI views across all 6 OSes.
+
+### Release Artifacts (`22` Packages)
+- Same 22 platform package targets as `v0.3.0-pre.2` built at version `0.3.0`.
+
+---
+
+## [v0.2.0-pre.1] — 2026-12-21 (Pre-release)
+
+**Tag:** `v0.2.0-pre.1` · **Commit:** [`9e22968`](https://github.com/ngjames/ferrite/commit/9e229684bb02a540618d9f757376fc3007d4761227cd571d201ebc6414d634b8) · **History:** [`commits/v0.2.0-pre.1`](https://github.com/ngjames/ferrite/commits/v0.2.0-pre.1)
+
+Initial multi-platform Ferrite IPTV release featuring the pure-Rust demuxer/EPG core, C-ABI & JNI bridges, HDR/multi-codec audio pipelines, MCP server, AirPlay/DLNA/Google Cast, subtitle engines, IPv4/IPv6 + proxy routing, and native CI packaging for Apple (`macOS`/`iOS`/`tvOS`), Android/TV, Windows, and Linux.
+
+### Release Highlights
+
+- **Cross-Platform Native Foundation**: Rebranded from initial prototype to **Ferrite** (`io.ngjames.ferrite`) and added native `iOS`/`iPadOS`/`tvOS`, `Android`/`Android TV`, `Windows` (Win32), and `Linux` (GTK 4 + GStreamer) clients alongside `macOS`.
+- **HDR, AV1 & Multi-Codec Broadcast Audio**: Added bitstream detection and rendering wiring for 7 HDR profiles (`Dolby Vision`, `HDR10+`, `HDR10`, `HLG`, `HDR Vivid`, `SL-HDR`, `SDR`), `AV1`, 15 broadcast/streaming audio codec pipelines (including multi-track ISO 639-2 PMT switching), and 1080i Metal/OS deinterlacing.
+- **Subtitles, Casting, Off-Screen Play & Smart Network Stack**: Added CEA-608, DVB Teletext (page 888), WebVTT, SRT, and HLS subtitle rendering; AirPlay 2 / DLNA-UPnP / Google Cast LAN discovery & control; off-screen audio-only playback; Hardware/Software decoder switching; and Happy Eyeballs IPv4/IPv6 + HTTP/HTTPS/SOCKS5 proxy + Smart Multi-Route probing/failover.
+- **Embedded MCP Server & CI Pre-release Packaging**: Added embedded Streamable HTTP + SSE + `--mcp-stdio` MCP server (19 tools & 4 resources) and 5-runner GitHub Actions packaging generating 22 standard distribution installers/archives marked as GitHub Pre-releases.
+
+### Commits in `v0.2.0-pre.1`
+
+- **`9e22968`** *(2026-12-21)* — `ci: configure GitHub Releases as Pre-release`
+  - Enabled `prerelease: true` on `softprops/action-gh-release@v2` in `.github/workflows/ci.yml` for tagged builds (`v*`).
+- **`68e20c4`** *(2026-12-21)* — `fix(windows): use ProxyConfig::basic_auth_header_value in win32_net`
+  - Replaced missing proxy helper reference in `apps/windows/src/win32_net.rs` with `ProxyConfig::basic_auth_header_value()`.
+- **`e402119`** *(2026-12-21)* — `feat: add subtitles, AirPlay/DLNA/Google Cast, off-screen play, HW/SW decode switch, IPv4/IPv6 smart routing & proxy, and update docs`
+  - Added `ferrite-core` SSDP/mDNS/AirPlay/DIAL `cast.rs` and dual-stack `network.rs` (HTTP/HTTPS/SOCKS5 + `no_proxy` + latency probing), `ferrite-media/src/subtitles.rs` (CEA-608, Teletext, WebVTT, SRT), off-screen playback & HW/SW decoder switching across all 6 OS clients, FFI/JNI exports, and documentation updates.
+- **`b0964a8`** *(2026-12-21)* — `docs: update repository URLs to ngjames/ferrite and expand full feature & architecture documentation`
+  - Updated repository URLs across `Cargo.toml`, `README.md`, `apps/linux/io.ngjames.ferrite.metainfo.xml`, `apps/windows/installer.iss`, `scripts/build-linux.sh`, and expanded `docs/ARCHITECTURE.md`.
+- **`62bc77a`** *(2026-12-21)* — `feat(media): add 7 HDR formats, AV1, 15 audio codecs, and multi-track PMT switching across all platforms`
+  - Expanded `ferrite-media` (`video.rs`, `audio.rs`, `ts.rs`, `flv.rs`, `hls.rs`, `pipeline.rs`), `ferrite-ffi`, and all native UIs with AV1, 7 HDR colorimetry/SEI/OBU parsers, 15 audio codecs (AC-3, E-AC-3, Atmos, DTS, DTS-HD, FLAC, Opus, TrueHD, LPCM, HE-AAC, MP2/MP3), live PMT audio-track switching, and telemetry updates.
+- **`7be3512`** *(2026-12-21)* — `feat(mcp): add embedded MCP server, 19 playback/source/channel/settings tools, and menu toggles across all platforms`
+  - Added `crates/ferrite-core/src/mcp.rs` implementing Streamable HTTP (`/mcp`), SSE (`/sse` + `/messages`), and `--mcp-stdio` JSON-RPC 2.0 server with 19 tools & 4 resources, SQLite settings toggles, FFI/JNI hooks, and menu controls on macOS, iOS, tvOS, Android, Windows, and Linux.
+- **`bae83a1`** *(2026-12-20)* — `fix(apple): use explicit Binding for viewModel.snapshots.isEnabled`
+  - Fixed SwiftUI `Toggle` binding syntax in `apps/apple/Sources/Ferrite/UI/MainWorkspaceView.swift`.
+- **`cb31266`** *(2026-12-20)* — `fix(apple): deduplicate CFerrite modulemap in XCFramework and isolate XcodeGen Info.plists`
+  - Updated `apps/apple/project.yml`, `scripts/build-apple.sh`, `scripts/build-linux.sh`, `.github/workflows/ci.yml`, and `.gitignore` to eliminate duplicate `module.modulemap` warnings and separate generated per-target `Info.plist` paths.
+- **`d22ecaa`** *(2026-12-20)* — `ci: use git init --object-format=sha256 for SHA-256 repository checkout`
+  - Updated CI checkout steps in `.github/workflows/ci.yml` to initialize `.git` with `--object-format=sha256` before fetching SHA-256 commits.
+- **`3ac6486`** *(2026-12-20)* — `build: package x86_64, arm64, and universal standard app distributions across all OSes`
+  - Added native app icons (`ferrite.svg`, Apple/Android/Win32/Linux assets), Inno Setup installer (`apps/windows/installer.iss`), `.deb`/`.rpm`/`.AppImage`/`.tar.gz` packagers (`scripts/build-linux.sh`), Apple DMGs & IPAs (`scripts/build-apple.sh`), Android ABI-split & Universal APKs (`scripts/build-android.sh`), Windows multi-arch scripts (`scripts/build-windows.ps1`), and 5-runner `.github/workflows/ci.yml`.
+- **`a13795e`** *(2026-12-20)* — `feat: rebrand to Ferrite and add iOS/tvOS, Android/TV, Windows, and Linux clients`
+  - Renamed workspace crates (`ferrite-core`, `ferrite-media`, `ferrite-ffi`) and Apple target to **Ferrite** (`io.ngjames.ferrite`), added unified Apple SwiftUI targets (`macOS`/`iOS`/`tvOS` + tvOS `:8765` Web Drop), Kotlin Android/TV client (`DirectByteBuffer` JNI + `MediaCodec` + ExoPlayer fallback), Win32 Windows client, and runtime-loaded GTK 4 + GStreamer Linux client.
+- **`a1e9ce2`** *(2026-12-20)* — `feat: initial native Rust media/EPG engine and macOS 14+ SwiftUI player (Phases 1-3)` *(historical bootstrap commit)*
+  - Bootstrapped workspace under `MITNC-1.0`: pure-Rust `ferrite-core` (M3U/`#genre#` parser, Xtream Codes importer, XMLTV `.xml`/`.xml.gz` EPG, 6-mode catch-up engine, SQLite WAL + FTS5 catalog), `ferrite-media` (188/192/204 TS/FLV/HLS/UDP-RTP demuxer, H.264/HEVC Annex-B to `AVCC`/`HVCC`, ADTS AAC, PI live-edge rate controller, PNG-disguised probe), `ferrite-ffi` (`C-ABI` header & smoke tests), and initial macOS 14+ SwiftUI player (`AVSampleBufferDisplayLayer` + Metal 1080i deinterlace + 2x2 Multi-View + `AVPlayer` fallback + Diagnostics HUD).
+
+### Release Artifacts (`22` Packages)
+- Initial pre-release packages (`0.2.0`) across macOS (`arm64`/`x86_64`/`Universal` DMGs), iOS IPA, tvOS IPA, `FerriteFFI.xcframework`, Windows `x86_64`/`ARM64` installers & ZIPs, Linux `x86_64`/`arm64` `.deb`/`.rpm`/`.AppImage`/`.tar.gz`, and Android split & universal APKs.
