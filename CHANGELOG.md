@@ -53,7 +53,7 @@ Security hardening, UI reliability fixes, and Swift 6 concurrency cleanup across
 
 **Tag:** `v0.3.0-pre.1` · **Commit:** [`7c8d42e`](https://github.com/ngjames/ferrite/commit/7c8d42e3b2ffbc5c1cf9cc514c218ce7fc42437dab5bf531f82919f0b0575aa0) · **Compare:** [`v0.2.0-pre.1...v0.3.0-pre.1`](https://github.com/ngjames/ferrite/compare/v0.2.0-pre.1...v0.3.0-pre.1)
 
-Major overhaul turning Ferrite into a free, open-source **Universal Media & IPTV Player** (with Infuse-style media library/shares/metadata and IINA-style plugin architecture) across all six platforms, plus pure-Rust crate acceleration, 3-tier codec licensing policy, dedicated Preferences menus, live system/playback telemetry, customizable subtitles, fullscreen/resizing support, and security hardening.
+Major overhaul turning Ferrite into a free, source-available **Universal Media & IPTV Player** (with Infuse-style media library/shares/metadata and IINA-style plugin architecture) across all six platforms, plus pure-Rust crate acceleration, 3-tier codec licensing policy, dedicated Preferences menus, live system/playback telemetry, customizable subtitles, fullscreen/resizing support, and security hardening.
 
 ### Release Highlights
 

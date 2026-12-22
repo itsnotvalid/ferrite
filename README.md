@@ -3,7 +3,7 @@
 [![License: MITNC-1.0](https://img.shields.io/badge/License-MITNC--1.0-red.svg)](LICENSE)
 [![Repository: ngjames/ferrite](https://img.shields.io/badge/GitHub-ngjames%2Fferrite-181717?logo=github)](https://github.com/ngjames/ferrite)
 
-**Ferrite** is a fast, lightweight, 100% free & open-source **Universal Media & IPTV Player** (inspired by **Infuse** and **IINA** — zero Pro paywall, zero tracking, zero telemetry) powered by a **high-efficiency SIMD & pure-Rust crate-accelerated engine** (`memchr`, `bytes`, `crc32fast`, `rustc-hash`, `symphonia`, `serde_json`, `flate2`, `quick-xml`, `sha2`, `base64`) paired with native hardware- and software-accelerated UI clients across **macOS, iOS, iPadOS, Apple TV (tvOS), Android, Android TV, Windows, and Linux**.
+**Ferrite** is a fast, lightweight, 100% free & source-available **Universal Media & IPTV Player** (inspired by **Infuse** and **IINA** — zero Pro paywall, zero tracking, zero telemetry) powered by a **high-efficiency SIMD & pure-Rust crate-accelerated engine** (`memchr`, `bytes`, `crc32fast`, `rustc-hash`, `symphonia`, `serde_json`, `flate2`, `quick-xml`, `sha2`, `base64`) paired with native hardware- and software-accelerated UI clients across **macOS, iOS, iPadOS, Apple TV (tvOS), Android, Android TV, Windows, and Linux**.
 
 For deep-dive system diagrams, crate boundaries, container/bitstream normalizers, subtitle & cast protocols, dual-stack Happy Eyeballs & SOCKS5 routing, SQLite FTS5 schema, IINA-style plugin architecture, and FFI/JNI memory layout, see **[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)**. For per-build release notes and full commit history, see **[CHANGELOG.md](CHANGELOG.md)**.
 
@@ -229,7 +229,7 @@ Ferrite embeds a **`serde_json`-backed Model Context Protocol** server inside `f
 
 ### 12. Universal Media Player, Cloud VFS, Dedicated Preferences Menu & IINA-Style Plugins (v0.3)
 
-Everything is **100% free & open source** under `MITNC-1.0` — no Pro subscription, no ads, no tracking, and zero telemetry.
+Everything is **100% free & source-available** under `MITNC-1.0` (non-commercial) — no Pro subscription, no ads, no tracking, and zero telemetry.
 
 - **Play Everything (`crates/ferrite-media/src/containers.rs` & `mpv_backend.rs`)**:
   - **33 Default Video Formats (+ Opt-in `H.266 / VVC`)**: `3GP`, `ASF`, `AV1`, `AVI`, `BDMV`, `DivX`, `DVDMEDIA`, `DVR-MS`, `FLV`, `H.264 (AVC)`, `H.265 (HEVC)`, `ISO/IMG`, `M4V`, `MKV`, `MOV`, `MP4`, `MPEG-1/2`, `MTS/M2TS`, `MXF`, `OGM`, `OGV`, `RMVB`, `STRM`, `STRMLNK`, `TS`, `VC-1`, `VIDEO_TS`, `VOB`, `VP8`, `VP9`, `WebM`, `WMV`, `WTV` (`H.266 / VVC` is gated behind compile-time `--features vvc` / `--enable-vvc` / `-EnableVvc`, OFF in default pre-compiled releases).
