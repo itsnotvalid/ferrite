@@ -1,10 +1,12 @@
 // SPDX-License-Identifier: LicenseRef-MITNC-1.0
 // Copyright (c) 2026 James Ng
 
-//! Hardware-accelerated SHA-256 and PBKDF2-HMAC-SHA256 hashing backed by the `sha2` crate
+//! Hardware-accelerated SHA-256 and PBKDF2-HMAC-SHA256 hashing backed by the
+//! RustCrypto (`sha2`, `hmac`, `pbkdf2`), `subtle`, and `getrandom` crates
 //! for salted parental PIN hashing and backup integrity verification.
 
 use sha2::{Digest, Sha256};
+use subtle::ConstantTimeEq;
 
 const PBKDF2_ITERATIONS: u32 = 100_000;
 const PBKDF2_PREFIX: &str = "pbkdf2-sha256$";
@@ -42,69 +44,19 @@ fn hex_to_bytes(hex: &str) -> Option<Vec<u8>> {
 
 /// Constant-time byte slice equality check to prevent timing side-channels on secrets/hashes.
 pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
-    }
-    let mut diff: u8 = 0;
-    for (&x, &y) in a.iter().zip(b.iter()) {
-        diff |= x ^ y;
-    }
-    diff == 0
-}
-
-fn hmac_sha256(key: &[u8], msg: &[u8]) -> [u8; 32] {
-    const BLOCK_SIZE: usize = 64;
-    let mut k_block = [0u8; BLOCK_SIZE];
-    if key.len() > BLOCK_SIZE {
-        let hashed = sha256_bytes(key);
-        k_block[..32].copy_from_slice(&hashed);
-    } else {
-        k_block[..key.len()].copy_from_slice(key);
-    }
-    let mut ipad = [0x36u8; BLOCK_SIZE];
-    let mut opad = [0x5cu8; BLOCK_SIZE];
-    for i in 0..BLOCK_SIZE {
-        ipad[i] ^= k_block[i];
-        opad[i] ^= k_block[i];
-    }
-    let mut inner = Sha256::new();
-    inner.update(ipad);
-    inner.update(msg);
-    let inner_hash = inner.finalize();
-
-    let mut outer = Sha256::new();
-    outer.update(opad);
-    outer.update(inner_hash);
-    outer.finalize().into()
+    bool::from(a.ct_eq(b))
 }
 
 pub fn pbkdf2_hmac_sha256(password: &[u8], salt: &[u8], iterations: u32) -> [u8; 32] {
-    let iters = iterations.max(1);
-    let mut salt_block = Vec::with_capacity(salt.len() + 4);
-    salt_block.extend_from_slice(salt);
-    salt_block.extend_from_slice(&1u32.to_be_bytes());
-
-    let mut u = hmac_sha256(password, &salt_block);
-    let mut dk = u;
-    for _ in 1..iters {
-        u = hmac_sha256(password, &u);
-        for i in 0..32 {
-            dk[i] ^= u[i];
-        }
-    }
+    let mut dk = [0u8; 32];
+    pbkdf2::pbkdf2_hmac::<Sha256>(password, salt, iterations.max(1), &mut dk);
     dk
 }
 
 fn generate_random_salt_16() -> [u8; 16] {
     let mut salt = [0u8; 16];
-    #[cfg(unix)]
-    {
-        use std::io::Read;
-        if let Ok(mut f) = std::fs::File::open("/dev/urandom") {
-            if f.read_exact(&mut salt).is_ok() {
-                return salt;
-            }
-        }
+    if getrandom::getrandom(&mut salt).is_ok() {
+        return salt;
     }
     let tok = crate::store::generate_secure_token();
     let digest = sha256_bytes(tok.as_bytes());
