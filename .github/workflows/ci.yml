@@ -47,9 +47,7 @@ jobs:
           key: core-tests-linux-x86_64
           version: ${{ hashFiles('**/Cargo.lock') }}
           files: |
-            .cargo/registry/index
-            .cargo/registry/cache
-            .cargo/git/db
+            .cargo/registry
             target
       - name: 1. Run Core unit tests (`ferrite-core`, `ferrite-media`, `ferrite-ffi`)
         run: |
@@ -132,9 +130,7 @@ jobs:
           key: linux-${{ matrix.arch_label }}
           version: ${{ hashFiles('**/Cargo.lock') }}
           files: |
-            .cargo/registry/index
-            .cargo/registry/cache
-            .cargo/git/db
+            .cargo/registry
             target
       - name: 1. Run Linux native unit tests
         run: cargo test -p ferrite-linux --lib --bins
@@ -199,9 +195,7 @@ jobs:
           key: windows-x86_64-arm64
           version: ${{ hashFiles('**/Cargo.lock') }}
           files: |
-            .cargo/registry/index
-            .cargo/registry/cache
-            .cargo/git/db
+            .cargo/registry
             target
       - name: 1. Run Windows unit tests (Core & Win32 UI)
         shell: pwsh
@@ -277,9 +271,7 @@ jobs:
           key: apple-macos-26
           version: ${{ hashFiles('**/Cargo.lock', 'apps/apple/Package.swift') }}
           files: |
-            .cargo/registry/index
-            .cargo/registry/cache
-            .cargo/git/db
+            .cargo/registry
             target
             apps/apple/.build
       - name: 1. Run macOS Core unit tests
