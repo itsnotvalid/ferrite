@@ -18,10 +18,10 @@ env:
 
 jobs:
   # ============================================================================
-  # Stage 1: Fast Core Gate (Unit -> Integration -> Cross-Language FFI/JNI)
+  # Stage 1: Fast Core Gate (Unit -> Integration -> C-ABI FFI)
   # ============================================================================
   core-tests:
-    name: Core Tests (Unit, Integration, Opt-in Codecs, C-ABI & JNI)
+    name: Core Tests (Unit, Integration, Opt-in Codecs & C-ABI)
     runs-on: ubuntu-24.04
     env:
       CARGO_HOME: ${{ github.workspace }}/.cargo
@@ -33,10 +33,6 @@ jobs:
           git fetch --no-tags --depth=1 origin "${{ github.sha }}"
           git checkout --detach FETCH_HEAD
       - uses: dtolnay/rust-toolchain@stable
-      - uses: actions/setup-java@v4
-        with:
-          distribution: temurin
-          java-version: "21"
       - name: Install C-ABI & SQLite verification headers
         run: |
           sudo apt-get update -qq
@@ -67,7 +63,7 @@ jobs:
             done
             exit 1
           fi
-      - name: 3. Run C-ABI (`ferrite.h`) and JVM JNI (`NativeBridge`) functional tests
+      - name: 3. Run C-ABI (`ferrite.h`) functional test
         run: |
           cargo build --release -p ferrite-ffi
           clang -Wall -Wextra -Werror \
@@ -77,10 +73,6 @@ jobs:
             -Wl,-rpath,"$PWD/target/release" \
             -o target/release/c_abi_smoke
           ./target/release/c_abi_smoke
-
-          mkdir -p target/jni-test
-          javac -d target/jni-test crates/ferrite-ffi/tests/NativeBridge.java
-          java -ea -Djava.library.path="$PWD/target/release" -cp target/jni-test io.ngjames.ferrite.NativeBridge
 
   # ============================================================================
   # Stage 2: Parallel OS-Specific Tests, Builds & Packaging
@@ -109,10 +101,6 @@ jobs:
           git fetch --no-tags --depth=1 origin "${{ github.sha }}"
           git checkout --detach FETCH_HEAD
       - uses: dtolnay/rust-toolchain@stable
-      - uses: actions/setup-java@v4
-        with:
-          distribution: temurin
-          java-version: "21"
       - name: Install packaging & runtime verification libraries
         run: |
           sudo apt-get update -qq
@@ -134,7 +122,7 @@ jobs:
             target
       - name: 1. Run Linux native unit tests
         run: cargo test -p ferrite-linux --bins
-      - name: 2. Run Linux ${{ matrix.arch_label }} C-ABI & JNI functional tests
+      - name: 2. Run Linux ${{ matrix.arch_label }} C-ABI functional test
         run: |
           cargo build --release -p ferrite-ffi
           clang -Wall -Wextra -Werror \
@@ -144,10 +132,6 @@ jobs:
             -Wl,-rpath,"$PWD/target/release" \
             -o target/release/c_abi_smoke
           ./target/release/c_abi_smoke
-
-          mkdir -p target/jni-test
-          javac -d target/jni-test crates/ferrite-ffi/tests/NativeBridge.java
-          java -ea -Djava.library.path="$PWD/target/release" -cp target/jni-test io.ngjames.ferrite.NativeBridge
       - name: 3. Package Linux (.deb, .rpm, .AppImage, .tar.gz)
         run: |
           chmod +x ./scripts/build-linux.sh
@@ -367,8 +351,12 @@ jobs:
           files: |
             .cargo/registry
             target
-      - name: 1. Run Android Kotlin unit & functional tests (`testDebugUnitTest`)
+      - name: 1. Run Android Kotlin unit & JNI functional tests (`testDebugUnitTest`)
         run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq libsqlite3-dev zlib1g-dev
+          cargo build --release -p ferrite-ffi
+          export FERRITE_JNI_LIB_DIR="$PWD/target/release"
           set -o pipefail
           if ! gradle -p apps/android testDebugUnitTest --console=plain 2>&1 | tee /tmp/android-unit-test.log; then
             grep -E "(e: |FAILURE:|FAILED|error:|Unresolved|Type mismatch|Execution failed|BUILD FAILED)" /tmp/android-unit-test.log | tail -n 30 | while IFS= read -r line; do

@@ -66,6 +66,14 @@ android {
     kotlinOptions {
         jvmTarget = "17"
     }
+
+    testOptions {
+        unitTests.all { test ->
+            val jniLibDir = System.getenv("FERRITE_JNI_LIB_DIR")
+                ?: rootProject.file("../../target/release").absolutePath
+            test.systemProperty("java.library.path", jniLibDir)
+        }
+    }
 }
 
 dependencies {

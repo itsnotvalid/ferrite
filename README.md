@@ -314,10 +314,8 @@ clang -Wall -Wextra -Werror \
   -o target/release/c_abi_smoke
 ./target/release/c_abi_smoke
 
-# Verify Android/JVM DirectByteBuffer JNI bridge in OpenJDK 21
-mkdir -p target/jni-test
-javac -d target/jni-test crates/ferrite-ffi/tests/NativeBridge.java
-java -ea -Djava.library.path="$PWD/target/release" -cp target/jni-test io.ngjames.ferrite.NativeBridge
+# Verify Android/Kotlin DirectByteBuffer JNI bridge (`NativeBridgeJniTest.kt`)
+FERRITE_JNI_LIB_DIR="$PWD/target/release" gradle -p apps/android testDebugUnitTest
 ```
 
 ### 2. Apple — macOS (`arm64`, `x86_64`, `Universal`), iOS/iPadOS & Apple TV (`tvOS`)
