@@ -49,52 +49,6 @@ impl NativePlaybackControls {
     }
 }
 
-fn infer_mf_incoming_codecs(url: &str, has_video: bool, has_audio: bool) -> (String, String, String) {
-    let lower = url.to_ascii_lowercase();
-    let base = lower.split('?').next().unwrap_or(&lower);
-    let v = if !has_video {
-        String::new()
-    } else if base.contains("hevc") || base.contains("h265") || base.contains("x265") {
-        "HEVC".to_string()
-    } else if base.contains("av1") {
-        "AV1".to_string()
-    } else if base.ends_with(".webm") {
-        "VP9 / AV1".to_string()
-    } else if base.ends_with(".m3u8") {
-        "HLS Video (H.264/HEVC)".to_string()
-    } else if base.ends_with(".mp4") || base.ends_with(".m4v") || base.ends_with(".mov") {
-        "MP4 Video (H.264/HEVC)".to_string()
-    } else if base.ends_with(".mkv") {
-        "Matroska Video".to_string()
-    } else {
-        "MF Video Stream".to_string()
-    };
-
-    let a = if !has_audio {
-        String::new()
-    } else if base.ends_with(".flac") {
-        "FLAC".to_string()
-    } else if base.ends_with(".mp3") {
-        "MP3".to_string()
-    } else if base.ends_with(".webm") || base.ends_with(".ogg") {
-        "Opus / Vorbis".to_string()
-    } else if base.contains("eac3") || base.contains("ddp") {
-        "E-AC-3".to_string()
-    } else if base.contains("ac3") {
-        "AC-3".to_string()
-    } else {
-        "AAC / MF Audio".to_string()
-    };
-
-    let combined = match (v.is_empty(), a.is_empty()) {
-        (false, false) => format!("{v} + {a}"),
-        (false, true) => v.clone(),
-        (true, false) => a.clone(),
-        (true, true) => "Media Foundation".to_string(),
-    };
-    (v, a, combined)
-}
-
 #[implement(IMFMediaEngineNotify)]
 struct Notify(mpsc::Sender<MF_MEDIA_ENGINE_EVENT>);
 
@@ -247,24 +201,14 @@ unsafe fn run(
                 let ready = if has_video { frame_ready } else { has_audio };
                 if clock_advanced(&mut last_position, player.GetCurrentTime()) && ready {
                     started = true;
-                    let (inc_v, inc_a, inc_all) =
-                        infer_mf_incoming_codecs(url, has_video, has_audio);
                     let cur_sec = player.GetCurrentTime();
                     let dur_sec = player.GetDuration();
                     if let Ok(mut h) = hud.lock() {
                         h.startup_ms = Some(start.elapsed().as_millis() as u64);
-                        h.decoder_name = "Media Foundation (D3D11VA)".into();
-                        h.decode_badge = "HW".into();
-                        h.incoming_video_codec = inc_v;
-                        h.incoming_audio_codec = inc_a;
-                        h.incoming_codec = inc_all;
-                        h.playback_format = if has_video && has_audio {
-                            "NV12/P010 D3D11VA Surface · WASAPI PCM".into()
-                        } else if has_video {
-                            "NV12/P010 D3D11VA Surface".into()
-                        } else {
-                            "WASAPI Shared Float32 PCM".into()
-                        };
+                        // Stream presence and size alone cannot identify the codec or decoder.
+                        h.decoder_name = "Media Foundation".into();
+                        h.incoming_codec = "Unknown".into();
+                        h.playback_format = "Unknown".into();
                         if cur_sec.is_finite() && cur_sec >= 0.0 {
                             h.position_ms = (cur_sec * 1000.0) as u64;
                         }
@@ -333,9 +277,6 @@ unsafe fn run(
                     }
                     if dur_time.is_finite() && dur_time > 0.0 {
                         h.duration_ms = (dur_time * 1000.0) as u64;
-                    }
-                    if h.decoder_name.is_empty() {
-                        h.decoder_name = "Media Foundation (D3D11VA)".into();
                     }
                     if has_size {
                         h.video_summary = format!("{width}×{height} · Media Foundation");
@@ -455,6 +396,12 @@ mod tests {
             assert!(h.has_video_output(), "{h:?}");
             assert!(h.startup_ms.is_some());
             assert!(!h.audio_summary.is_empty());
+            assert_eq!(h.decoder_name, "Media Foundation");
+            assert!(h.decode_badge.is_empty());
+            assert!(h.incoming_video_codec.is_empty());
+            assert!(h.incoming_audio_codec.is_empty());
+            assert_eq!(h.incoming_codec, "Unknown");
+            assert_eq!(h.playback_format, "Unknown");
             assert!(h.status_banner.is_none());
         }
         player.set_paused(true);
