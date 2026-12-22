@@ -608,7 +608,7 @@ fn collect_ssdp_responses(
     let mut buf = [0u8; 4096];
     while Instant::now() < deadline {
         match sock.recv_from(&mut buf) {
-            Ok((n, _)) if n > 0 => {
+            Ok((n, peer)) if n > 0 => {
                 let text = String::from_utf8_lossy(&buf[..n]);
                 let mut loc = None;
                 let mut is_dial = false;
@@ -626,7 +626,14 @@ fn collect_ssdp_responses(
                     }
                 }
                 if let Some(l) = loc {
-                    if !locations.iter().any(|(existing, _)| existing == &l) {
+                    let host_matches_peer = ParsedHttpUrl::parse(&l)
+                        .ok()
+                        .and_then(|p| p.host.trim_matches(['[', ']']).parse::<IpAddr>().ok())
+                        .is_some_and(|ip| ip == peer.ip() && !ip.is_loopback());
+                    if host_matches_peer
+                        && locations.len() < 32
+                        && !locations.iter().any(|(existing, _)| existing == &l)
+                    {
                         locations.push((l, is_dial));
                     }
                 }
@@ -1092,6 +1099,9 @@ fn http_request_raw(
         format!("{}:{}", parsed.host, parsed.port)
     };
 
+    if method.contains(['\r', '\n', '\0', ' ', '\t']) {
+        return Err("Invalid HTTP method for cast request".to_string());
+    }
     let mut req = format!(
         "{} {} HTTP/1.1\r\nHost: {}\r\nContent-Length: {}\r\nConnection: close\r\n",
         method,
@@ -1100,6 +1110,9 @@ fn http_request_raw(
         body.len()
     );
     for (k, v) in headers {
+        if k.contains(['\r', '\n', '\0', ':']) || v.contains(['\r', '\n', '\0']) {
+            return Err("Invalid HTTP header for cast request".to_string());
+        }
         req.push_str(k);
         req.push_str(": ");
         req.push_str(v);
@@ -1113,7 +1126,7 @@ fn http_request_raw(
     }
 
     let mut resp = Vec::with_capacity(2048);
-    let _ = stream.read_to_end(&mut resp);
+    let _ = stream.take(512 * 1024).read_to_end(&mut resp);
     let Some(split_idx) = resp.windows(4).position(|w| w == b"\r\n\r\n") else {
         return Err("Malformed HTTP response from cast device".to_string());
     };

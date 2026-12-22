@@ -25,7 +25,7 @@ type DWORD = u32;
 type WORD = u16;
 type LPCWSTR = *const u16;
 
-const WINHTTP_ACCESS_TYPE_DEFAULT_PROXY: DWORD = 0;
+const WINHTTP_ACCESS_TYPE_NO_PROXY: DWORD = 1;
 const WINHTTP_ACCESS_TYPE_NAMED_PROXY: DWORD = 3;
 const WINHTTP_FLAG_SECURE: DWORD = 0x0080_0000;
 const WINHTTP_ADDREQ_FLAG_ADD: DWORD = 0x2000_0000;
@@ -33,6 +33,8 @@ const WINHTTP_ADDREQ_FLAG_REPLACE: DWORD = 0x8000_0000;
 const WINHTTP_QUERY_STATUS_CODE: DWORD = 19;
 const WINHTTP_QUERY_CONTENT_TYPE: DWORD = 1;
 const WINHTTP_QUERY_FLAG_NUMBER: DWORD = 0x2000_0000;
+const WINHTTP_AUTH_TARGET_PROXY: DWORD = 0x0000_0001;
+const WINHTTP_AUTH_SCHEME_BASIC: DWORD = 0x0000_0001;
 
 #[link(name = "winhttp")]
 extern "system" {
@@ -65,6 +67,14 @@ extern "system" {
         ppwsz_accept_types: *const LPCWSTR,
         dw_flags: DWORD,
     ) -> HINTERNET;
+    fn WinHttpSetCredentials(
+        h_request: HINTERNET,
+        auth_targets: DWORD,
+        auth_scheme: DWORD,
+        pwsz_user_name: LPCWSTR,
+        pwsz_password: LPCWSTR,
+        p_auth_params: *mut c_void,
+    ) -> BOOL;
     fn WinHttpAddRequestHeaders(
         h_request: HINTERNET,
         lpsz_headers: LPCWSTR,
@@ -277,6 +287,16 @@ where
     FChunk: FnMut(&[u8]) -> bool,
 {
     let parsed = ParsedHttpUrl::parse(url).map_err(|e| (e, 0))?;
+    if let Some(ua_raw) = user_agent {
+        if ua_raw.contains(['\r', '\n', '\0']) {
+            return Err(("Invalid User-Agent header".to_string(), 0));
+        }
+    }
+    if let Some(ref_raw) = referer {
+        if ref_raw.contains(['\r', '\n', '\0']) {
+            return Err(("Invalid Referer header".to_string(), 0));
+        }
+    }
 
     // For plain `http://` when SOCKS5/SOCKS5h (including RFC 1929 auth) or explicit IPv4/IPv6 stack policy
     // is active, use `ferrite-core`'s pure-Rust Happy Eyeballs + SOCKS5/HTTP socket connector directly!
@@ -302,6 +322,27 @@ where
         );
     }
 
+    // WinHTTP cannot enforce SOCKS5 proxies or strict IPv4/IPv6 family pinning on HTTPS.
+    // Fail closed rather than silently bypassing the configured transport policy.
+    if parsed.is_https {
+        if matches!(
+            proxy_opt.map(|p| p.scheme),
+            Some(ProxyScheme::Socks5 | ProxyScheme::Socks5RemoteDns)
+        ) {
+            return Err((
+                "WinHTTP does not support SOCKS5 proxies for HTTPS; use HTTP proxy or libmpv"
+                    .to_string(),
+                0,
+            ));
+        }
+        if matches!(policy.ip_stack, IpStackMode::Ipv4Only | IpStackMode::Ipv6Only) {
+            return Err((
+                "WinHTTP cannot enforce strict IPv4-only/IPv6-only pinning on HTTPS".to_string(),
+                0,
+            ));
+        }
+    }
+
     let ua = user_agent
         .filter(|s| !s.trim().is_empty())
         .unwrap_or(DEFAULT_WINDOWS_UA);
@@ -309,22 +350,23 @@ where
     unsafe {
         let ua_w = to_wide_nul(ua);
         let (access_type, proxy_w_opt, bypass_w_opt) = if let Some(p) = proxy_opt {
-            let proxy_spec = match p.scheme {
-                ProxyScheme::Socks5 | ProxyScheme::Socks5RemoteDns => {
-                    format!("socks={}:{}", p.host, p.port)
+            // Bare `host:port` applies to both HTTP and HTTPS in WinHTTP (unlike `http=host:port` which bypasses HTTPS!).
+            let proxy_spec = format!("{}:{}", p.host, p.port);
+            let mut bypass_entries = vec!["<local>".to_string()];
+            for entry in &policy.no_proxy_list {
+                let clean = entry.trim();
+                if !clean.is_empty() && !clean.contains(['\r', '\n', '\0']) {
+                    bypass_entries.push(clean.to_string());
                 }
-                ProxyScheme::Http | ProxyScheme::Https => {
-                    format!("http={}:{}", p.host, p.port)
-                }
-            };
-            let bypass = "<local>".to_string();
+            }
+            let bypass = bypass_entries.join(";");
             (
                 WINHTTP_ACCESS_TYPE_NAMED_PROXY,
                 Some(to_wide_nul(&proxy_spec)),
                 Some(to_wide_nul(&bypass)),
             )
         } else {
-            (WINHTTP_ACCESS_TYPE_DEFAULT_PROXY, None, None)
+            (WINHTTP_ACCESS_TYPE_NO_PROXY, None, None)
         };
 
         let session = WinHttpGuard(WinHttpOpen(
@@ -379,14 +421,20 @@ where
             );
         }
 
-        if let Some(auth_val) = proxy_opt.and_then(|p| p.basic_auth_header_value()) {
-            let hdr_w = to_wide_nul(&format!("Proxy-Authorization: {}\r\n", auth_val));
-            WinHttpAddRequestHeaders(
-                request.0,
-                hdr_w.as_ptr(),
-                u32::MAX,
-                WINHTTP_ADDREQ_FLAG_ADD | WINHTTP_ADDREQ_FLAG_REPLACE,
-            );
+        // Supply proxy credentials strictly to WINHTTP_AUTH_TARGET_PROXY so they are never leaked to the origin.
+        if let Some(p) = proxy_opt {
+            if let Some(ref user) = p.username {
+                let user_w = to_wide_nul(user);
+                let pass_w = to_wide_nul(p.password.as_deref().unwrap_or(""));
+                WinHttpSetCredentials(
+                    request.0,
+                    WINHTTP_AUTH_TARGET_PROXY,
+                    WINHTTP_AUTH_SCHEME_BASIC,
+                    user_w.as_ptr(),
+                    pass_w.as_ptr(),
+                    ptr::null_mut(),
+                );
+            }
         }
 
         if WinHttpSendRequest(request.0, ptr::null(), 0, ptr::null(), 0, 0, 0) == 0 {
@@ -485,16 +533,12 @@ where
     for _hop in 0..5 {
         let parsed = ParsedHttpUrl::parse(&current_url).map_err(|e| (e, 0))?;
         if parsed.is_https {
-            // Redirected from http:// to https:// — delegate seamlessly to WinHTTP TLS!
             return execute_single_transfer(
                 &current_url,
                 user_agent,
                 referer,
                 timeout_ms,
-                &NetworkPolicy {
-                    ip_stack: IpStackMode::Auto,
-                    ..effective_policy
-                },
+                &effective_policy,
                 proxy_opt,
                 router,
                 stop_flag,

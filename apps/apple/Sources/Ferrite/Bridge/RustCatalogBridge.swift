@@ -197,7 +197,13 @@ public final class RustCatalogBridge: @unchecked Sendable {
         var req = URLRequest(url: url)
         req.timeoutInterval = 45
         req.setValue(FerritePlatform.defaultUserAgent, forHTTPHeaderField: "User-Agent")
-        let (data, response) = try await makeConfiguredSession().data(for: req)
+        let (session, isEphemeral) = try makeConfiguredSession()
+        defer {
+            if isEphemeral {
+                session.finishTasksAndInvalidate()
+            }
+        }
+        let (data, response) = try await session.data(for: req)
         if let http = response as? HTTPURLResponse, !(200..<300).contains(http.statusCode) {
             throw CatalogBridgeError.networkError("EPG server returned HTTP \(http.statusCode)")
         }
@@ -449,7 +455,8 @@ public final class RustCatalogBridge: @unchecked Sendable {
     /// from an `http://`, `https://`, `socks5://`, or `socks5h://` proxy URL.
     public static func makeConnectionProxyDictionary(
         proxyMode: ProxyModePreference,
-        proxyURLString: String
+        proxyURLString: String,
+        noProxy: String = ""
     ) -> [AnyHashable: Any]? {
         guard proxyMode != .off else { return nil }
         let trimmed = proxyURLString.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -483,30 +490,50 @@ public final class RustCatalogBridge: @unchecked Sendable {
             dict["HTTPSProxy"] = host
             dict["HTTPSPort"] = port
         }
+        let exceptions = noProxy
+            .split(separator: ",")
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        if !exceptions.isEmpty {
+            dict["ExceptionsList"] = exceptions
+        }
         return dict
     }
 
     // MARK: - Private Helpers
 
-    private func makeConfiguredSession() -> URLSession {
-        guard let st = try? getSettings(),
-              let proxyDict = Self.makeConnectionProxyDictionary(
-                  proxyMode: ProxyModePreference.fromCode(st.proxyMode ?? "off"),
-                  proxyURLString: st.proxyUrl ?? ""
-              )
-        else {
-            return URLSession.shared
+    private func makeConfiguredSession() throws -> (session: URLSession, ephemeral: Bool) {
+        guard let st = try? getSettings() else {
+            return (URLSession.shared, false)
+        }
+        let mode = ProxyModePreference.fromCode(st.proxyMode ?? "off")
+        let rawUrl = (st.proxyUrl ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        if mode == .off {
+            return (URLSession.shared, false)
+        }
+        guard let proxyDict = Self.makeConnectionProxyDictionary(
+            proxyMode: mode,
+            proxyURLString: rawUrl,
+            noProxy: st.noProxy ?? ""
+        ) else {
+            throw CatalogBridgeError.networkError("Invalid proxy URL configured while proxy mode is \(mode.code)")
         }
         let cfg = URLSessionConfiguration.ephemeral
         cfg.connectionProxyDictionary = proxyDict
-        return URLSession(configuration: cfg)
+        return (URLSession(configuration: cfg), true)
     }
 
     private func fetchUTF8Text(from url: URL, timeout: TimeInterval) async throws -> String {
         var req = URLRequest(url: url)
         req.timeoutInterval = timeout
         req.setValue(FerritePlatform.defaultUserAgent, forHTTPHeaderField: "User-Agent")
-        let (data, response) = try await makeConfiguredSession().data(for: req)
+        let (session, isEphemeral) = try makeConfiguredSession()
+        defer {
+            if isEphemeral {
+                session.finishTasksAndInvalidate()
+            }
+        }
+        let (data, response) = try await session.data(for: req)
         if let http = response as? HTTPURLResponse, !(200..<300).contains(http.statusCode) {
             throw CatalogBridgeError.networkError("Server returned HTTP \(http.statusCode)")
         }

@@ -56,9 +56,10 @@ pub struct GstApi {
     gst_buffer_fill: unsafe extern "C" fn(*mut GstBuffer, usize, *const u8, usize) -> usize,
     gst_app_src_push_buffer: unsafe extern "C" fn(*mut GstElement, *mut GstBuffer) -> c_int,
     gst_app_src_end_of_stream: unsafe extern "C" fn(*mut GstElement) -> c_int,
-    pub g_object_get_1: unsafe extern "C" fn(*mut c_void, *const c_char, *mut *mut c_void, *const c_char),
-    pub g_object_set_str: unsafe extern "C" fn(*mut c_void, *const c_char, *const c_char, *const c_char),
+    pub g_object_get_1: unsafe extern "C" fn(*mut c_void, *const c_char, ...),
+    pub g_object_set_str: unsafe extern "C" fn(*mut c_void, *const c_char, ...),
     pub g_object_unref: unsafe extern "C" fn(*mut c_void),
+    pub g_error_free: Option<unsafe extern "C" fn(*mut c_void)>,
 }
 
 static GST_API: OnceLock<Result<GstApi, String>> = OnceLock::new();
@@ -71,6 +72,8 @@ impl GstApi {
                 let gobj = SharedLib::open_any(&["libgobject-2.0.so.0", "libgobject-2.0.so"])?;
                 let gst = SharedLib::open_any(&["libgstreamer-1.0.so.0", "libgstreamer-1.0.so"])?;
                 let gstapp = SharedLib::open_any(&["libgstapp-1.0.so.0", "libgstapp-1.0.so"])?;
+                let g_error_free: Option<unsafe extern "C" fn(*mut c_void)> =
+                    glib.sym("g_error_free").ok();
 
                 let init_fn: unsafe extern "C" fn(
                     *mut c_int,
@@ -79,6 +82,11 @@ impl GstApi {
                 ) -> c_int = gst.sym("gst_init_check")?;
                 let mut err: *mut c_void = ptr::null_mut();
                 if init_fn(ptr::null_mut(), ptr::null_mut(), &mut err) == 0 {
+                    if !err.is_null() {
+                        if let Some(free_fn) = g_error_free {
+                            free_fn(err);
+                        }
+                    }
                     return Err("gst_init_check returned false".to_string());
                 }
 
@@ -97,6 +105,7 @@ impl GstApi {
                     g_object_get_1: gobj.sym("g_object_get")?,
                     g_object_set_str: gobj.sym("g_object_set")?,
                     g_object_unref: gobj.sym("g_object_unref")?,
+                    g_error_free,
                     _glib: glib,
                     _gobj: gobj,
                     _gst: gst,
@@ -828,6 +837,11 @@ unsafe fn build_rust_appsrc_graph(
     let launch_c = CString::new(launch_desc).unwrap();
     let mut err: *mut c_void = ptr::null_mut();
     let pipeline = (api.gst_parse_launch)(launch_c.as_ptr(), &mut err);
+    if !err.is_null() {
+        if let Some(free_fn) = api.g_error_free {
+            free_fn(err);
+        }
+    }
     if pipeline.is_null() {
         return Err("gst_parse_launch failed for appsrc pipeline".to_string());
     }
@@ -852,11 +866,15 @@ unsafe fn build_rust_appsrc_graph(
                 sink_el as *mut c_void,
                 prop_c.as_ptr(),
                 &mut paintable_ptr,
-                ptr::null(),
+                ptr::null::<c_void>(),
             );
             if !paintable_ptr.is_null() {
-                if let Ok(mut slot) = paintable_slot.lock() {
-                    *slot = Some(paintable_ptr as usize);
+                let old = paintable_slot
+                    .lock()
+                    .ok()
+                    .and_then(|mut slot| slot.replace(paintable_ptr as usize));
+                if let Some(old_ptr) = old {
+                    (api.g_object_unref)(old_ptr as *mut c_void);
                 }
             }
             (api.gst_object_unref)(sink_el as *mut c_void);
@@ -1195,6 +1213,14 @@ pub(crate) fn linux_mpv_blocked_reason(
     if policy.ip_stack != ferrite_core::IpStackMode::Auto {
         return Some("strict IPv4/IPv6 stack");
     }
+    if let Some(proxy) = policy.effective_proxy_for_url(url, None) {
+        if matches!(
+            proxy.scheme,
+            ferrite_core::ProxyScheme::Socks5 | ferrite_core::ProxyScheme::Socks5RemoteDns
+        ) {
+            return Some("SOCKS5 proxy policy");
+        }
+    }
     None
 }
 
@@ -1271,6 +1297,11 @@ fn run_single_route_attempt(
             let launch = CString::new(bin_name).unwrap();
             let mut err: *mut c_void = ptr::null_mut();
             let pb = (api.gst_parse_launch)(launch.as_ptr(), &mut err);
+            if !err.is_null() {
+                if let Some(free_fn) = api.g_error_free {
+                    free_fn(err);
+                }
+            }
             if !pb.is_null() {
                 let uri_prop = CString::new("uri").unwrap();
                 if let Ok(url_c) = CString::new(playbin_uri.as_str()) {
@@ -1278,7 +1309,7 @@ fn run_single_route_attempt(
                         pb as *mut c_void,
                         uri_prop.as_ptr(),
                         url_c.as_ptr(),
-                        ptr::null(),
+                        ptr::null::<c_void>(),
                     );
                 }
                 let set_rc = (api.gst_element_set_state)(pb, GST_STATE_PLAYING);
@@ -1961,6 +1992,11 @@ fn run_single_route_attempt(
                 let launch = CString::new(bin_name).unwrap();
                 let mut err: *mut c_void = ptr::null_mut();
                 let pb = (api.gst_parse_launch)(launch.as_ptr(), &mut err);
+                if !err.is_null() {
+                    if let Some(free_fn) = api.g_error_free {
+                        free_fn(err);
+                    }
+                }
                 if !pb.is_null() {
                     let uri_prop = CString::new("uri").unwrap();
                     if let Ok(url_c) = CString::new(url) {
@@ -1968,7 +2004,7 @@ fn run_single_route_attempt(
                             pb as *mut c_void,
                             uri_prop.as_ptr(),
                             url_c.as_ptr(),
-                            ptr::null(),
+                            ptr::null::<c_void>(),
                         );
                     }
                     let set_rc = (api.gst_element_set_state)(pb, GST_STATE_PLAYING);
@@ -1989,7 +2025,16 @@ fn run_single_route_attempt(
                     }
                     let fb_start = Instant::now();
                     let mut confirmed = false;
+                    let mut was_paused = false;
                     while !stop.load(Ordering::Relaxed) {
+                        let now_p = paused.load(Ordering::Relaxed);
+                        if now_p != was_paused {
+                            was_paused = now_p;
+                            (api.gst_element_set_state)(
+                                pb,
+                                if now_p { GST_STATE_PAUSED } else { GST_STATE_PLAYING },
+                            );
+                        }
                         if !confirmed {
                             let mut cur_state: c_int = 0;
                             let mut pending_state: c_int = 0;
@@ -2101,9 +2146,12 @@ fn apply_mpv_telemetry_to_linux_hud(
     h.buffered_ms = snap.buffer_ms as f64;
     h.dropped_frames = snap.dropped_frames;
     if subs_enabled {
-        if let Some(sub) = snap.sub_text.as_deref() {
-            h.active_subtitle = sub.to_string();
+        match snap.sub_text.as_deref() {
+            Some(sub) => h.active_subtitle = sub.to_string(),
+            None => h.active_subtitle.clear(),
         }
+    } else {
+        h.active_subtitle.clear();
     }
 }
 

@@ -140,12 +140,18 @@ fn execute_plain_http(
         format!("{}:{}", parsed.host, parsed.port)
     };
 
+    if req.method.contains(['\r', '\n', '\0', ' ', '\t']) {
+        return Err("Invalid HTTP method".to_string());
+    }
     let mut wire = format!(
         "{} {} HTTP/1.1\r\nHost: {}\r\nConnection: close\r\nUser-Agent: Ferrite/0.3\r\n",
         req.method, parsed.path_and_query, host_hdr
     );
     let mut has_content_len = false;
     for (k, v) in &req.headers {
+        if k.contains(['\r', '\n', '\0', ':']) || v.contains(['\r', '\n', '\0']) {
+            return Err("Invalid HTTP header containing control characters".to_string());
+        }
         if k.eq_ignore_ascii_case("content-length") {
             has_content_len = true;
         }
@@ -166,8 +172,10 @@ fn execute_plain_http(
     }
     let _ = stream.flush();
 
+    const MAX_HTTP_RESPONSE_BYTES: u64 = 32 * 1024 * 1024;
     let mut raw = Vec::new();
     stream
+        .take(MAX_HTTP_RESPONSE_BYTES)
         .read_to_end(&mut raw)
         .map_err(|e| format!("HTTP read failed: {}", e))?;
 
@@ -176,6 +184,21 @@ fn execute_plain_http(
         if let Some(loc) = resp.header("location") {
             let next_url = resolve_redirect_url(&req.url, loc);
             let mut next_req = req.clone();
+            if let Ok(next_parsed) = ParsedHttpUrl::parse(&next_url) {
+                let same_origin = next_parsed.is_https == parsed.is_https
+                    && next_parsed.host.eq_ignore_ascii_case(&parsed.host)
+                    && next_parsed.port == parsed.port;
+                if !same_origin {
+                    next_req.headers.retain(|(k, _)| {
+                        !k.eq_ignore_ascii_case("authorization")
+                            && !k.eq_ignore_ascii_case("cookie")
+                            && !k.eq_ignore_ascii_case("x-emby-token")
+                            && !k.eq_ignore_ascii_case("x-plex-token")
+                            && !k.eq_ignore_ascii_case("api-key")
+                            && !k.eq_ignore_ascii_case("proxy-authorization")
+                    });
+                }
+            }
             next_req.url = next_url;
             if resp.status == 303 {
                 next_req.method = "GET".to_string();
@@ -191,6 +214,21 @@ fn execute_via_system_curl(
     req: &HttpRequestSpec,
     policy: &NetworkPolicy,
 ) -> Result<HttpResponseData, String> {
+    let trimmed_url = req.url.trim();
+    if !(trimmed_url.starts_with("http://") || trimmed_url.starts_with("https://"))
+        || trimmed_url.contains(['\r', '\n', '\0'])
+    {
+        return Err("Unsupported or invalid HTTP(S) URL".to_string());
+    }
+    if req.method.contains(['\r', '\n', '\0', ' ', '\t']) {
+        return Err("Invalid HTTP method".to_string());
+    }
+    for (k, v) in &req.headers {
+        if k.contains(['\r', '\n', '\0', ':']) || v.contains(['\r', '\n', '\0']) {
+            return Err("Invalid HTTP header containing control characters".to_string());
+        }
+    }
+
     let curl_bin = if cfg!(windows) { "curl.exe" } else { "curl" };
     let secs = ((req.timeout_ms as f64) / 1000.0).ceil().max(2.0) as u32;
     let mut cmd = Command::new(curl_bin);
@@ -199,6 +237,12 @@ fn execute_via_system_curl(
         "-L",
         "-i",
         "--http1.1",
+        "--proto",
+        "=http,https",
+        "--proto-redir",
+        "=http,https",
+        "--max-filesize",
+        "33554432",
         "--max-time",
         &secs.to_string(),
         "-X",
@@ -213,7 +257,7 @@ fn execute_via_system_curl(
         }
         _ => {}
     }
-    if let Some(proxy_cfg) = policy.effective_proxy_for_url(&req.url, None) {
+    if let Some(proxy_cfg) = policy.effective_proxy_for_url(trimmed_url, None) {
         cmd.args(["-x", &proxy_cfg.to_url_string()]);
     }
     for (k, v) in &req.headers {
@@ -225,20 +269,31 @@ fn execute_via_system_curl(
     } else {
         cmd.stdin(Stdio::null());
     }
-    cmd.arg(&req.url);
+    cmd.arg("--");
+    cmd.arg(trimmed_url);
     cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
 
     let mut child = cmd
         .spawn()
         .map_err(|e| format!("Failed to invoke {}: {}", curl_bin, e))?;
-    if !req.body.is_empty() {
+    let body_writer = if !req.body.is_empty() {
         if let Some(mut stdin) = child.stdin.take() {
-            let _ = stdin.write_all(&req.body);
+            let body_clone = req.body.clone();
+            Some(std::thread::spawn(move || {
+                let _ = stdin.write_all(&body_clone);
+            }))
+        } else {
+            None
         }
-    }
+    } else {
+        None
+    };
     let output = child
         .wait_with_output()
         .map_err(|e| format!("curl execution failed: {}", e))?;
+    if let Some(handle) = body_writer {
+        let _ = handle.join();
+    }
     if !output.status.success() && output.stdout.is_empty() {
         let err = String::from_utf8_lossy(&output.stderr).trim().to_string();
         return Err(if err.is_empty() {

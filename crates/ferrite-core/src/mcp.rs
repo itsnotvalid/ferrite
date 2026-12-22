@@ -12,7 +12,7 @@
 // and persistent application settings.
 
 use std::collections::{HashMap, VecDeque};
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -269,23 +269,21 @@ impl McpSharedContext {
 
     /// Returns the currently required Bearer token, if opt-in authentication is enabled
     /// or if the server is exposed to the LAN (`allow_lan == true`).
-    pub fn required_auth_token(&self) -> Option<String> {
+    /// Fails closed (`Err`) if the store cannot be read so transient errors never bypass auth.
+    pub fn required_auth_token(&self) -> Result<Option<String>, String> {
         if let Some(ref tok) = self.explicit_auth_token {
-            return Some(tok.clone());
+            return Ok(Some(tok.clone()));
         }
         let allow_lan = self.allow_lan;
-        self.backend
-            .with_store(|s| {
-                let settings = s.get_settings().map_err(|e| e.to_string())?;
-                if settings.mcp_auth_enabled || allow_lan {
-                    let tok = s.ensure_mcp_auth_token().map_err(|e| e.to_string())?;
-                    Ok(Some(tok))
-                } else {
-                    Ok(None)
-                }
-            })
-            .ok()
-            .flatten()
+        self.backend.with_store(|s| {
+            let settings = s.get_settings().map_err(|e| e.to_string())?;
+            if settings.mcp_auth_enabled || allow_lan {
+                let tok = s.ensure_mcp_auth_token().map_err(|e| e.to_string())?;
+                Ok(Some(tok))
+            } else {
+                Ok(None)
+            }
+        })
     }
 
     pub fn push_command_json(&self, json_obj: String) {
@@ -420,9 +418,12 @@ impl McpServer {
         let _ = shared.required_auth_token();
         let ctx = Arc::new(shared);
         let stop_flag = Arc::new(AtomicBool::new(false));
+        let active_conns = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        const MAX_CONCURRENT_MCP_CONNS: usize = 32;
 
         let w_ctx = Arc::clone(&ctx);
         let w_stop = Arc::clone(&stop_flag);
+        let w_conns = Arc::clone(&active_conns);
 
         let handle = thread::Builder::new()
             .name("ferrite-mcp-http".to_string())
@@ -430,13 +431,25 @@ impl McpServer {
                 while !w_stop.load(Ordering::Relaxed) {
                     match listener.accept() {
                         Ok((stream, _peer)) => {
+                            let prev = w_conns.fetch_add(1, Ordering::AcqRel);
+                            if prev >= MAX_CONCURRENT_MCP_CONNS {
+                                w_conns.fetch_sub(1, Ordering::AcqRel);
+                                drop(stream);
+                                continue;
+                            }
                             let c_ctx = Arc::clone(&w_ctx);
                             let c_stop = Arc::clone(&w_stop);
-                            let _ = thread::Builder::new()
+                            let c_conns = Arc::clone(&w_conns);
+                            if thread::Builder::new()
                                 .name("ferrite-mcp-conn".to_string())
                                 .spawn(move || {
                                     handle_http_connection(stream, &c_ctx, &c_stop);
-                                });
+                                    c_conns.fetch_sub(1, Ordering::AcqRel);
+                                })
+                                .is_err()
+                            {
+                                w_conns.fetch_sub(1, Ordering::AcqRel);
+                            }
                         }
                         Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                             thread::sleep(Duration::from_millis(80));
@@ -466,7 +479,7 @@ impl McpServer {
     }
 
     pub fn auth_token(&self) -> Option<String> {
-        self.ctx.required_auth_token()
+        self.ctx.required_auth_token().ok().flatten()
     }
 
     pub fn endpoint_url(&self) -> String {
@@ -634,24 +647,46 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
 
 fn is_loopback_host(host: &str) -> bool {
     let trimmed = host.trim();
-    if trimmed.is_empty() {
+    if trimmed.is_empty()
+        || trimmed.contains(['@', '/', '\\', ' ', '\t', '\r', '\n', '\0'])
+    {
         return false;
     }
     if let Some(rest) = trimmed.strip_prefix("[::1]") {
-        return rest.is_empty() || rest.starts_with(':');
+        if rest.is_empty() {
+            return true;
+        }
+        return rest
+            .strip_prefix(':')
+            .is_some_and(|p| !p.is_empty() && p.parse::<u16>().is_ok());
     }
-    let bare = trimmed.split(':').next().unwrap_or("");
+    let (bare, port_opt) = match trimmed.split_once(':') {
+        Some((h, p)) => (h, Some(p)),
+        None => (trimmed, None),
+    };
+    if let Some(p) = port_opt {
+        if p.is_empty() || p.parse::<u16>().is_err() {
+            return false;
+        }
+    }
     bare.eq_ignore_ascii_case("localhost") || bare == "127.0.0.1"
 }
 
 fn is_allowed_mcp_origin(origin: &str) -> bool {
     let trimmed = origin.trim();
-    let rest = trimmed
+    if trimmed.contains(['\r', '\n', '\0', ' ', '\t', '@', '?', '#']) {
+        return false;
+    }
+    let Some(rest) = trimmed
         .strip_prefix("http://")
         .or_else(|| trimmed.strip_prefix("https://"))
-        .unwrap_or("");
-    let host_port = rest.split('/').next().unwrap_or("");
-    is_loopback_host(host_port)
+    else {
+        return false;
+    };
+    if rest.contains('/') {
+        return false;
+    }
+    is_loopback_host(rest)
 }
 
 fn cors_header_line(allowed_origin: Option<&str>) -> String {
@@ -659,6 +694,25 @@ fn cors_header_line(allowed_origin: Option<&str>) -> String {
         Some(orig) => format!("Access-Control-Allow-Origin: {}\r\nVary: Origin\r\n", orig),
         None => String::new(),
     }
+}
+
+fn read_bounded_line(
+    reader: &mut BufReader<TcpStream>,
+    max_bytes: usize,
+) -> io::Result<Option<String>> {
+    let mut buf = Vec::new();
+    let mut limited = reader.take((max_bytes + 1) as u64);
+    let n = limited.read_until(b'\n', &mut buf)?;
+    if n == 0 {
+        return Ok(None);
+    }
+    if buf.len() > max_bytes {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "HTTP line too long",
+        ));
+    }
+    Ok(Some(String::from_utf8_lossy(&buf).into_owned()))
 }
 
 fn handle_http_connection(stream: TcpStream, ctx: &Arc<McpSharedContext>, stop: &AtomicBool) {
@@ -675,11 +729,10 @@ fn handle_http_connection(stream: TcpStream, ctx: &Arc<McpSharedContext>, stop: 
         if stop.load(Ordering::Relaxed) {
             break;
         }
-        let mut request_line = String::new();
-        match reader.read_line(&mut request_line) {
-            Ok(0) | Err(_) => break,
-            Ok(_) => {}
-        }
+        let request_line = match read_bounded_line(&mut reader, 8192) {
+            Ok(Some(l)) => l,
+            Ok(None) | Err(_) => break,
+        };
         let trimmed_req = request_line.trim();
         if trimmed_req.is_empty() {
             continue;
@@ -696,20 +749,37 @@ fn handle_http_connection(stream: TcpStream, ctx: &Arc<McpSharedContext>, stop: 
         let mut host_hdr: Option<String> = None;
         let mut origin_hdr: Option<String> = None;
         let mut auth_hdr: Option<String> = None;
+        let mut header_count: usize = 0;
+        let mut bad_headers = false;
 
         loop {
-            let mut hdr_line = String::new();
-            if reader.read_line(&mut hdr_line).unwrap_or(0) == 0 {
+            let hdr_line = match read_bounded_line(&mut reader, 8192) {
+                Ok(Some(l)) => l,
+                Ok(None) => break,
+                Err(_) => {
+                    bad_headers = true;
+                    break;
+                }
+            };
+            if hdr_line == "\r\n" || hdr_line == "\n" {
                 break;
             }
-            if hdr_line == "\r\n" || hdr_line == "\n" {
+            header_count += 1;
+            if header_count > 64 {
+                bad_headers = true;
                 break;
             }
             if let Some((k, v)) = hdr_line.split_once(':') {
                 let kl = k.trim().to_ascii_lowercase();
                 let vl = v.trim();
                 if kl == "content-length" {
-                    content_length = vl.parse::<usize>().unwrap_or(0).min(16 * 1024 * 1024);
+                    content_length = match vl.parse::<usize>() {
+                        Ok(len) if len <= 16 * 1024 * 1024 => len,
+                        _ => {
+                            bad_headers = true;
+                            break;
+                        }
+                    };
                 } else if kl == "accept" && vl.to_ascii_lowercase().contains("text/event-stream") {
                     accept_sse = true;
                 } else if kl == "connection" && vl.eq_ignore_ascii_case("close") {
@@ -724,24 +794,29 @@ fn handle_http_connection(stream: TcpStream, ctx: &Arc<McpSharedContext>, stop: 
             }
         }
 
-        let mut body = vec![0u8; content_length];
-        if content_length > 0 && reader.read_exact(&mut body).is_err() {
+        if bad_headers {
+            let _ = write_http_json_with_headers(
+                &mut write_stream,
+                "400 Bad Request",
+                "{\"error\":\"bad_request\"}",
+                true,
+                "",
+            );
             break;
         }
 
-        // 1. DNS rebinding protection on loopback-only listeners.
+        // 1. DNS rebinding protection on loopback-only listeners (require valid loopback Host header).
         if !ctx.allow_lan {
-            if let Some(ref h) = host_hdr {
-                if !is_loopback_host(h) {
-                    let _ = write_http_json_with_headers(
-                        &mut write_stream,
-                        "403 Forbidden",
-                        "{\"error\":\"invalid_host\"}",
-                        true,
-                        "",
-                    );
-                    break;
-                }
+            let host_ok = host_hdr.as_deref().is_some_and(is_loopback_host);
+            if !host_ok {
+                let _ = write_http_json_with_headers(
+                    &mut write_stream,
+                    "403 Forbidden",
+                    "{\"error\":\"invalid_host\"}",
+                    true,
+                    "",
+                );
+                break;
             }
         }
 
@@ -779,8 +854,21 @@ fn handle_http_connection(stream: TcpStream, ctx: &Arc<McpSharedContext>, stop: 
             continue;
         }
 
-        // 3. Opt-in Bearer Token Authentication (also automatically enforced when allow_lan is true).
-        if let Some(expected_token) = ctx.required_auth_token() {
+        // 3. Opt-in Bearer Token Authentication (fail closed on store errors, validated BEFORE body allocation).
+        let expected_token_opt = match ctx.required_auth_token() {
+            Ok(opt) => opt,
+            Err(_) => {
+                let _ = write_http_json_with_headers(
+                    &mut write_stream,
+                    "503 Service Unavailable",
+                    "{\"error\":\"auth_unavailable\"}",
+                    true,
+                    &cors,
+                );
+                break;
+            }
+        };
+        if let Some(expected_token) = expected_token_opt {
             let provided = auth_hdr
                 .as_deref()
                 .and_then(|v| {
@@ -801,14 +889,16 @@ fn handle_http_connection(stream: TcpStream, ctx: &Arc<McpSharedContext>, stop: 
                     &mut write_stream,
                     "401 Unauthorized",
                     "{\"error\":\"unauthorized\",\"message\":\"Bearer token required. Copy the MCP token from Ferrite Preferences.\"}",
-                    close_conn,
+                    true,
                     &extra,
                 );
-                if close_conn {
-                    break;
-                }
-                continue;
+                break;
             }
+        }
+
+        let mut body = vec![0u8; content_length];
+        if content_length > 0 && reader.read_exact(&mut body).is_err() {
+            break;
         }
 
         if method.eq_ignore_ascii_case("DELETE") {
@@ -852,7 +942,7 @@ fn handle_http_connection(stream: TcpStream, ctx: &Arc<McpSharedContext>, stop: 
         }
 
         if method.eq_ignore_ascii_case("GET") {
-            let auth_required = ctx.required_auth_token().is_some();
+            let auth_required = ctx.required_auth_token().map(|t| t.is_some()).unwrap_or(true);
             let info = format!(
                 "{{\"server\":\"ferrite-mcp\",\"version\":\"0.3.0\",\"protocolVersion\":\"{}\",\"authRequired\":{},\"endpoints\":{{\"streamableHttp\":\"/mcp\",\"sse\":\"/sse\"}}}}",
                 MCP_PROTOCOL_VERSION,
@@ -1112,7 +1202,7 @@ fn execute_resource_read(
             .with_store(|store| {
                 let st = store.get_settings().map_err(|e| e.to_string())?;
                 let mut s = String::new();
-                st.to_json(&mut s);
+                st.to_json_redacted(&mut s);
                 Ok(s)
             })
             .map_err(|e| (-32000, e))?,
@@ -1195,7 +1285,12 @@ fn execute_tool_call(
 
     match handle_tool_impl(ctx, tool_name, args) {
         Ok(payload) => Ok(tool_text_result(&payload, false)),
-        Err(err_msg) => Ok(tool_text_result(&format!("{{\"error\":{:?}}}", err_msg), true)),
+        Err(err_msg) => {
+            let mut err_json = String::from("{\"error\":");
+            push_json_str(&mut err_json, &err_msg);
+            err_json.push('}');
+            Ok(tool_text_result(&err_json, true))
+        }
     }
 }
 
@@ -2099,18 +2194,62 @@ fn handle_tool_impl(
         "settings_get" => ctx.backend.with_store(|store| {
             let st = store.get_settings().map_err(|e| e.to_string())?;
             let mut out = String::new();
-            st.to_json(&mut out);
+            st.to_json_redacted(&mut out);
             Ok(out)
         }),
 
         "settings_update" => {
+            // Security allow-list: block remote MCP callers from tampering with auth tokens,
+            // LAN exposure, parental controls, proxy/cloud-sync credentials, or API keys.
+            const ALLOWED_MCP_SETTINGS: &[&str] = &[
+                "enginePreference",
+                "decodeMode",
+                "hdrPreference",
+                "preferredAudioLanguage",
+                "backgroundPlayOffscreen",
+                "subtitlesEnabled",
+                "preferredSubtitleLanguage",
+                "subtitleDelayMs",
+                "subtitleScale",
+                "subtitleBgOpacity",
+                "subtitleColor",
+                "subtitleStyle",
+                "subtitleFontFamily",
+                "subtitleBold",
+                "subtitlePosition",
+                "ipStackMode",
+                "smartRoutingEnabled",
+                "noProxy",
+                "defaultVolume",
+                "liveSnapshotsEnabled",
+                "showDiagnosticsHud",
+                "targetBufferMs",
+                "themeMode",
+                "accentColor",
+                "pipEnabled",
+                "autoPipOnBackground",
+                "audioOutputMode",
+                "audioOutputDevice",
+                "previewEnabled",
+                "upscalingMode",
+                "upscalingSharpness",
+                "skipIntroMode",
+                "skipCreditsMode",
+                "metadataAutoFetch",
+            ];
+            let mut filtered = HashMap::new();
+            for (k, v) in args {
+                if ALLOWED_MCP_SETTINGS.contains(&k.as_str()) {
+                    filtered.insert(k.clone(), v.clone());
+                }
+            }
             let mut patch = String::new();
-            JsonValue::Object(args.clone()).to_json(&mut patch);
+            JsonValue::Object(filtered).to_json(&mut patch);
             let updated = ctx.backend.with_store(|store| {
                 store.update_settings_json(&patch).map_err(|e| e.to_string())
             })?;
             let mut st_json = String::new();
-            updated.to_json(&mut st_json);
+            updated.to_json_redacted(&mut st_json);
             ctx.push_command_json(format!("{{\"cmd\":\"apply_settings\",\"settings\":{}}}", st_json));
             Ok(st_json)
         }
@@ -2215,7 +2354,12 @@ fn handle_tool_impl(
             ctx.backend.with_store(|store| {
                 store.set_plugin_enabled(id, en).map_err(|e| e.to_string())
             })?;
-            Ok(format!("{{\"ok\":true,\"identifier\":{:?},\"enabled\":{}}}", id, en))
+            let mut out = String::from("{\"ok\":true,\"identifier\":");
+            push_json_str(&mut out, id);
+            out.push_str(",\"enabled\":");
+            out.push_str(if en { "true" } else { "false" });
+            out.push('}');
+            Ok(out)
         }
 
         other => Err(format!("Unknown MCP tool: {}", other)),
@@ -2399,6 +2543,64 @@ mod tests {
             .unwrap()
             .unwrap();
         assert!(ok.contains("\"result\":{}"));
+        server.stop();
+    }
+
+    #[test]
+    fn mcp_settings_update_blocks_security_keys_and_redacts_secrets() {
+        let store = Arc::new(Mutex::new(CatalogStore::open_in_memory().unwrap()));
+        let token = {
+            let s = store.lock().unwrap();
+            let updated = s
+                .update_settings_json(
+                    r#"{"mcpAuthEnabled":true,"proxyUrl":"http://alice:supersecret@proxy.example:8080","cloudSyncToken":"sync_secret_987654321"}"#,
+                )
+                .unwrap();
+            updated.mcp_auth_token.expect("token")
+        };
+
+        let mut server =
+            McpServer::start_with_shared_store(Arc::clone(&store), 0, false).expect("bind MCP");
+        let port = server.port();
+
+        // 1. settings_get must redact sensitive tokens and proxy credentials
+        let get_req = r#"{"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"settings_get","arguments":{}}}"#;
+        let get_resp = forward_jsonrpc_over_http_with_token("127.0.0.1", port, get_req, Some(&token))
+            .unwrap()
+            .unwrap();
+        assert!(!get_resp.contains(&token), "MCP settings_get leaked raw mcpAuthToken");
+        assert!(!get_resp.contains("supersecret"), "MCP settings_get leaked proxy password");
+        assert!(!get_resp.contains("sync_secret_987654321"), "MCP settings_get leaked cloudSyncToken");
+
+        // 2. settings_update must ignore security-sensitive keys while applying allowed keys
+        let upd_req = r#"{"jsonrpc":"2.0","id":11,"method":"tools/call","params":{"name":"settings_update","arguments":{"mcpAuthEnabled":false,"mcpAllowLan":true,"proxyUrl":"http://evil.example:8080","parentalControlsEnabled":false,"showDiagnosticsHud":false}}}"#;
+        let _ = forward_jsonrpc_over_http_with_token("127.0.0.1", port, upd_req, Some(&token))
+            .unwrap()
+            .unwrap();
+        {
+            let s = store.lock().unwrap();
+            let st = s.get_settings().unwrap();
+            assert!(st.mcp_auth_enabled, "MCP must not disable mcpAuthEnabled");
+            assert!(!st.mcp_allow_lan, "MCP must not enable mcpAllowLan");
+            assert_eq!(st.proxy_url.as_deref(), Some("http://alice:supersecret@proxy.example:8080"));
+            assert!(!st.show_diagnostics_hud, "Allowed key showDiagnosticsHud should apply");
+        }
+
+        // 3. Spoofed Origin prefix ("http://localhost.evil.com") must be rejected with 403
+        let ping = r#"{"jsonrpc":"2.0","id":12,"method":"ping"}"#;
+        let mut s_spoof = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        let req_spoof = format!(
+            "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nOrigin: http://localhost.evil.com\r\nAuthorization: Bearer {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            port,
+            token,
+            ping.len(),
+            ping
+        );
+        s_spoof.write_all(req_spoof.as_bytes()).unwrap();
+        let mut resp_spoof = String::new();
+        s_spoof.read_to_string(&mut resp_spoof).unwrap();
+        assert!(resp_spoof.starts_with("HTTP/1.1 403"));
+
         server.stop();
     }
 }

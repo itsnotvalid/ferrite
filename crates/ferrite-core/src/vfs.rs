@@ -469,6 +469,12 @@ fn scan_ftp_plain(
 
     let user = if username.is_empty() { "anonymous" } else { username };
     let pass = if password.is_empty() { "ferrite@" } else { password };
+    if user.contains(['\r', '\n', '\0'])
+        || pass.contains(['\r', '\n', '\0'])
+        || path.contains(['\r', '\n', '\0'])
+    {
+        return Err("Invalid control character in FTP credentials or path".to_string());
+    }
     write!(ctrl, "USER {}\r\n", user).map_err(|e| e.to_string())?;
     let _ = read_ftp_reply(&mut reader)?;
     write!(ctrl, "PASS {}\r\n", pass).map_err(|e| e.to_string())?;
@@ -477,12 +483,16 @@ fn scan_ftp_plain(
     let _ = read_ftp_reply(&mut reader)?;
     write!(ctrl, "PASV\r\n").map_err(|e| e.to_string())?;
     let pasv_reply = read_ftp_reply(&mut reader)?;
-    let (dh, dp) = parse_pasv_addr(&pasv_reply)?;
-    let mut data_stream = TcpStream::connect((dh.as_str(), dp)).map_err(|e| e.to_string())?;
+    let (_dh, dp) = parse_pasv_addr(&pasv_reply)?;
+    let peer_ip = ctrl.peer_addr().map_err(|e| e.to_string())?.ip();
+    let data_addr = std::net::SocketAddr::new(peer_ip, dp);
+    let data_stream = TcpStream::connect_timeout(&data_addr, Duration::from_secs(8))
+        .map_err(|e| e.to_string())?;
+    let _ = data_stream.set_read_timeout(Some(Duration::from_secs(8)));
     write!(ctrl, "NLST\r\n").map_err(|e| e.to_string())?;
     let _ = read_ftp_reply(&mut reader)?;
     let mut listing = String::new();
-    let _ = data_stream.read_to_string(&mut listing);
+    let _ = data_stream.take(2 * 1024 * 1024).read_to_string(&mut listing);
     let _ = write!(ctrl, "QUIT\r\n");
 
     let mut count = 0usize;
@@ -502,17 +512,21 @@ fn scan_ftp_plain(
 
 fn read_ftp_reply(reader: &mut BufReader<TcpStream>) -> Result<String, String> {
     let mut line = String::new();
-    loop {
+    for _ in 0..64 {
         line.clear();
         let n = reader.read_line(&mut line).map_err(|e| e.to_string())?;
         if n == 0 {
             return Err("FTP connection closed".to_string());
+        }
+        if line.len() > 8192 {
+            return Err("FTP reply line too long".to_string());
         }
         let b = line.as_bytes();
         if b.len() >= 4 && b[3] == b' ' {
             return Ok(line);
         }
     }
+    Err("FTP reply exceeded line limit".to_string())
 }
 
 fn parse_pasv_addr(reply: &str) -> Result<(String, u16), String> {
@@ -522,7 +536,7 @@ fn parse_pasv_addr(reply: &str) -> Result<(String, u16), String> {
         .split(',')
         .filter_map(|s| s.trim().parse::<u16>().ok())
         .collect();
-    if nums.len() != 6 {
+    if nums.len() != 6 || nums.iter().any(|&v| v > 255) {
         return Err("Invalid PASV tuple".to_string());
     }
     Ok((
@@ -614,6 +628,9 @@ fn scan_google_drive(store: &CatalogStore, share_id: i64, folder_or_url: &str, t
 fn scan_dropbox(store: &CatalogStore, share_id: i64, root_path: &str, token: &str) -> Result<usize, String> {
     let policy = store.get_settings().map_err(|e| e.to_string())?.network_policy();
     let path = if root_path == "/" { "" } else { root_path };
+    let mut body_json = String::from("{\"path\":");
+    crate::json::push_json_str(&mut body_json, path);
+    body_json.push_str(",\"recursive\":true}");
     let req = HttpRequestSpec {
         method: "POST".to_string(),
         url: "https://api.dropboxapi.com/2/files/list_folder".to_string(),
@@ -621,7 +638,7 @@ fn scan_dropbox(store: &CatalogStore, share_id: i64, root_path: &str, token: &st
             ("Authorization".to_string(), format!("Bearer {}", token.trim())),
             ("Content-Type".to_string(), "application/json".to_string()),
         ],
-        body: format!("{{\"path\":\"{}\",\"recursive\":true}}", path).into_bytes(),
+        body: body_json.into_bytes(),
         timeout_ms: 12_000,
     };
     let resp = execute_http_request(&req, &policy)?;
@@ -678,7 +695,10 @@ fn scan_onedrive(store: &CatalogStore, share_id: i64, endpoint: &str, token: &st
 fn scan_box(store: &CatalogStore, share_id: i64, folder_id: &str, token: &str) -> Result<usize, String> {
     let policy = store.get_settings().map_err(|e| e.to_string())?.network_policy();
     let fid = if folder_id == "/" || folder_id.is_empty() { "0" } else { folder_id };
-    let req = HttpRequestSpec::get(format!("https://api.box.com/2.0/folders/{}/items?limit=100", fid))
+    let req = HttpRequestSpec::get(format!(
+        "https://api.box.com/2.0/folders/{}/items?limit=100",
+        url_encode_component(fid)
+    ))
         .with_header("Authorization", format!("Bearer {}", token.trim()));
     let resp = execute_http_request(&req, &policy)?;
     if !resp.is_success() {

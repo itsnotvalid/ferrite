@@ -57,6 +57,10 @@ public final class AVPlayerFallbackEngine {
         player.audiovisualBackgroundPlaybackPolicy = .pauses
     }
 
+    deinit {
+        stop()
+    }
+
     public func setBackgroundPlayAllowed(_ allowed: Bool) {
         player.audiovisualBackgroundPlaybackPolicy = allowed ? .continuesIfPossible : .pauses
     }

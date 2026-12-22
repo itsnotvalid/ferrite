@@ -6,7 +6,7 @@
 //! Media Shares & VFS/Plex/Jellyfin/Emby/Cloud, Library & Collections, Metadata/Trailers,
 //! OpenSubtitles, IntroDB Skip, Trakt, Parental PIN, Send-to-TV, and IINA-style Plugins.
 
-use std::ffi::{c_char, c_void, CStr, CString};
+use std::ffi::c_void;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 
 use ferrite_core::json::{parse_json, push_json_str};
@@ -27,38 +27,51 @@ type JInt = i32;
 type JFloat = f32;
 type JBoolean = u8;
 
-type FnGetStringUtfChars =
-    unsafe extern "C" fn(JNIEnv, JString, *mut JBoolean) -> *const c_char;
-type FnReleaseStringUtfChars = unsafe extern "C" fn(JNIEnv, JString, *const c_char);
-type FnNewStringUtf = unsafe extern "C" fn(JNIEnv, *const c_char) -> JString;
+type FnGetStringLength = unsafe extern "C" fn(JNIEnv, JString) -> JInt;
+type FnGetStringChars = unsafe extern "C" fn(JNIEnv, JString, *mut JBoolean) -> *const u16;
+type FnReleaseStringChars = unsafe extern "C" fn(JNIEnv, JString, *const u16);
+type FnNewString = unsafe extern "C" fn(JNIEnv, *const u16, JInt) -> JString;
 
-const IDX_NEW_STRING_UTF: usize = 167;
-const IDX_GET_STRING_UTF_CHARS: usize = 169;
-const IDX_RELEASE_STRING_UTF_CHARS: usize = 170;
+const IDX_NEW_STRING: usize = 163;
+const IDX_GET_STRING_LENGTH: usize = 164;
+const IDX_GET_STRING_CHARS: usize = 165;
+const IDX_RELEASE_STRING_CHARS: usize = 166;
 
 unsafe fn jni_get_str(env: JNIEnv, jstr: JString) -> Option<String> {
-    if jstr.is_null() {
+    if env.is_null() || jstr.is_null() {
         return None;
     }
     let table = *env;
-    let get_fn: FnGetStringUtfChars = std::mem::transmute(*table.add(IDX_GET_STRING_UTF_CHARS));
-    let rel_fn: FnReleaseStringUtfChars =
-        std::mem::transmute(*table.add(IDX_RELEASE_STRING_UTF_CHARS));
+    let len_fn: FnGetStringLength = std::mem::transmute(*table.add(IDX_GET_STRING_LENGTH));
+    let get_fn: FnGetStringChars = std::mem::transmute(*table.add(IDX_GET_STRING_CHARS));
+    let rel_fn: FnReleaseStringChars = std::mem::transmute(*table.add(IDX_RELEASE_STRING_CHARS));
+    let len = len_fn(env, jstr);
+    if len <= 0 {
+        return Some(String::new());
+    }
     let ptr = get_fn(env, jstr, std::ptr::null_mut());
     if ptr.is_null() {
         return None;
     }
-    let s = CStr::from_ptr(ptr).to_string_lossy().to_string();
+    let units = std::slice::from_raw_parts(ptr, len as usize);
+    let s = String::from_utf16_lossy(units);
     rel_fn(env, jstr, ptr);
     Some(s)
 }
 
 unsafe fn jni_new_str(env: JNIEnv, s: &str) -> JString {
+    if env.is_null() {
+        return std::ptr::null_mut();
+    }
     let table = *env;
-    let new_fn: FnNewStringUtf = std::mem::transmute(*table.add(IDX_NEW_STRING_UTF));
-    let c = CString::new(s)
-        .unwrap_or_else(|_| CString::new("{\"error\":\"interior_nul\"}").unwrap());
-    new_fn(env, c.as_ptr())
+    let new_fn: FnNewString = std::mem::transmute(*table.add(IDX_NEW_STRING));
+    let utf16: Vec<u16> = s.encode_utf16().collect();
+    let ptr = if utf16.is_empty() {
+        [].as_ptr()
+    } else {
+        utf16.as_ptr()
+    };
+    new_fn(env, ptr, utf16.len() as JInt)
 }
 
 unsafe fn jni_err(env: JNIEnv, msg: &str) -> JString {

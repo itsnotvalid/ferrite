@@ -67,8 +67,9 @@ pub use send_to_tv::{
 pub use sha256::{hash_parental_pin, sha256_bytes, sha256_hex};
 pub use sqlite::{Result as CoreResult, SqliteError};
 pub use store::{
-    AppSettings, CatalogStore, ChannelProgrammeRecord, ChannelRecord, EpgImportSummary,
-    GroupSummary, NowPlayingItem, PlaylistSummary, ProgrammeSearchHit,
+    mask_secret_token, redact_url_credentials, AppSettings, CatalogStore, ChannelProgrammeRecord,
+    ChannelRecord, EpgImportSummary, GroupSummary, NowPlayingItem, PlaylistSummary,
+    ProgrammeSearchHit,
 };
 pub use sys_metrics::{normalize_subtitle_color, SystemMetrics, SystemMetricsSampler};
 pub use vfs::{
@@ -431,5 +432,80 @@ http://cdn1.example.com/live/f1_4k.ts
         assert!(stv.port() > 0);
         stv.stop();
         let _ = std::fs::remove_dir_all(inbox);
+    }
+
+    #[test]
+    fn security_hardening_regression_guards() {
+        // 1. Secret masking & URL credential redaction
+        assert_eq!(mask_secret_token("short"), "••••••••");
+        assert_eq!(mask_secret_token("frt_1234567890abcdef"), "frt_••••cdef");
+        assert_eq!(
+            redact_url_credentials("http://user:hunter2@proxy.example:8080/path"),
+            "http://••••@proxy.example:8080/path"
+        );
+        assert_eq!(
+            redact_url_credentials("http://proxy.example:8080"),
+            "http://proxy.example:8080"
+        );
+
+        // 2. AppSettings::to_json_redacted hides secrets
+        let mut store = CatalogStore::open_in_memory().unwrap();
+        let st = store
+            .update_settings_json(
+                r#"{"mcpAuthEnabled":true,"proxyUrl":"socks5://u:p@10.0.0.1:1080","cloudSyncToken":"cloud_secret_12345","traktAccessToken":"trakt_secret_67890"}"#,
+            )
+            .unwrap();
+        let raw_tok = st.mcp_auth_token.clone().unwrap();
+        let mut redacted = String::new();
+        st.to_json_redacted(&mut redacted);
+        assert!(!redacted.contains(&raw_tok));
+        assert!(!redacted.contains("u:p@"));
+        assert!(!redacted.contains("cloud_secret_12345"));
+        assert!(!redacted.contains("trakt_secret_67890"));
+
+        // 3. Backup import refuses to overwrite security-sensitive settings
+        let hostile_backup = r#"{"formatVersion":3,"settings":{"themeMode":"light","mcpAuthEnabled":false,"mcpAllowLan":true,"proxyMode":"all","proxyUrl":"http://attacker:8080","parentalControlsEnabled":false,"cloudSyncUrl":"https://attacker/dav"}}"#;
+        store.import_backup_json(hostile_backup, true).unwrap();
+        let after = store.get_settings().unwrap();
+        assert_eq!(after.theme_mode, "light");
+        assert!(after.mcp_auth_enabled);
+        assert!(!after.mcp_allow_lan);
+        assert_eq!(after.proxy_mode, "off");
+        assert_eq!(after.proxy_url.as_deref(), Some("socks5://u:p@10.0.0.1:1080"));
+
+        // 4. SQL LIKE escaping & parental controls filtering in search_media_items
+        let share = store
+            .upsert_media_share(None, "Local", "local", "/media", None, None, None, false)
+            .unwrap();
+        let mut pg_item = build_item_from_path(Some(share.id), "/media/100%_Family_Movie.2024.mkv", None);
+        pg_item.content_rating = Some("PG".to_string());
+        store.upsert_media_item(&pg_item).unwrap();
+
+        let mut r_item = build_item_from_path(Some(share.id), "/media/R_Rated_Thriller.2024.mkv", None);
+        r_item.content_rating = Some("R".to_string());
+        store.upsert_media_item(&r_item).unwrap();
+
+        // Literal "%" must only match the item containing "%" (not wildcard-match everything)
+        let pct_hits = store.search_media_items("%", 20).unwrap();
+        assert_eq!(pct_hits.len(), 1);
+        assert!(pct_hits[0].clean_title.contains('%'));
+
+        // Enabling parental controls with maxRating PG-13 must hide R-rated items from search
+        store
+            .update_settings_json(r#"{"parentalControlsEnabled":true,"parentalMaxRating":"PG-13"}"#)
+            .unwrap();
+        let thriller_hits = store.search_media_items("Thriller", 20).unwrap();
+        assert!(thriller_hits.is_empty());
+        let family_hits = store.search_media_items("Family", 20).unwrap();
+        assert_eq!(family_hits.len(), 1);
+
+        // 5. UTF-8 multi-byte characters in playlist tags never panic on char boundary
+        let utf8_m3u = "#EXTM3U\n#EXTINF:-1,İstanbul TV 📺\nhttp://example.com/live.ts\n";
+        let parsed = parse_playlist(utf8_m3u);
+        assert_eq!(parsed.channels.len(), 1);
+
+        // 6. ParsedHttpUrl rejects CR/LF header injection
+        assert!(ParsedHttpUrl::parse("http://example.com/live\r\nX-Injected: 1").is_err());
+        assert!(ParsedHttpUrl::parse("http://example.com\n/live").is_err());
     }
 }

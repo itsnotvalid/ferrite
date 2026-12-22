@@ -634,6 +634,12 @@ pub fn connect_via_socks5(
             }
         } else {
             let hb = clean_host.as_bytes();
+            if hb.len() > 255 {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "SOCKS5 target hostname exceeds 255 bytes",
+                ));
+            }
             req.push(0x03);
             req.push(hb.len() as u8);
             req.extend_from_slice(hb);
@@ -653,7 +659,7 @@ pub fn connect_via_socks5(
     }
 
     req.extend_from_slice(&target_port.to_be_bytes());
-    stream.write_all(&req)?;
+    stream.write_all(req.as_slice())?;
 
     let mut hdr = [0u8; 4];
     stream.read_exact(&mut hdr)?;
@@ -702,6 +708,12 @@ pub fn connect_via_http_connect_proxy(
     ip_mode: IpStackMode,
     timeout: Duration,
 ) -> std::io::Result<(TcpStream, ConnectedSocketInfo)> {
+    if target_host.contains(['\r', '\n', '\0', ' ', '\t']) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "Invalid target host in HTTP CONNECT",
+        ));
+    }
     let start = Instant::now();
     let (mut stream, proxy_info) =
         connect_tcp_with_stack(&proxy.host, proxy.port, ip_mode, timeout)?;
@@ -1233,6 +1245,9 @@ pub struct ParsedHttpUrl {
 impl ParsedHttpUrl {
     pub fn parse(raw: &str) -> Result<Self, String> {
         let trimmed = raw.trim();
+        if trimmed.contains(['\r', '\n', '\0', ' ', '\t']) {
+            return Err("Invalid control or whitespace character in HTTP URL".to_string());
+        }
         let (is_https, rest) = if let Some(r) = trimmed.strip_prefix("https://") {
             (true, r)
         } else if let Some(r) = trimmed.strip_prefix("http://") {

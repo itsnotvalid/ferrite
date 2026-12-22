@@ -181,7 +181,8 @@ class CatalogRepository(context: Context) : Closeable {
                 25_000,
                 st?.ipStackMode ?: "auto",
                 st?.proxyMode ?: "off",
-                st?.proxyUrl ?: ""
+                st?.proxyUrl ?: "",
+                st?.noProxy ?: ""
             ),
             Charsets.UTF_8
         )
@@ -199,15 +200,16 @@ class CatalogRepository(context: Context) : Closeable {
         val ipMode = st?.ipStackMode ?: "auto"
         val pMode = st?.proxyMode ?: "off"
         val pUrl = st?.proxyUrl ?: ""
+        val noProxy = st?.noProxy ?: ""
         val urlsObj = ensureNoError(NativeBridge.nativeXtreamApiUrlsJson(serverUrl, username, password))
         val authJob = async(Dispatchers.IO) {
-            String(httpGetBytes(urlsObj.getString("authUrl"), 20_000, ipMode, pMode, pUrl), Charsets.UTF_8)
+            String(httpGetBytes(urlsObj.getString("authUrl"), 20_000, ipMode, pMode, pUrl, noProxy), Charsets.UTF_8)
         }
         val catsJob = async(Dispatchers.IO) {
-            String(httpGetBytes(urlsObj.getString("categoriesUrl"), 25_000, ipMode, pMode, pUrl), Charsets.UTF_8)
+            String(httpGetBytes(urlsObj.getString("categoriesUrl"), 25_000, ipMode, pMode, pUrl, noProxy), Charsets.UTF_8)
         }
         val streamsJob = async(Dispatchers.IO) {
-            String(httpGetBytes(urlsObj.getString("liveStreamsUrl"), 35_000, ipMode, pMode, pUrl), Charsets.UTF_8)
+            String(httpGetBytes(urlsObj.getString("liveStreamsUrl"), 35_000, ipMode, pMode, pUrl, noProxy), Charsets.UTF_8)
         }
 
         val json = withContext(Dispatchers.IO) {
@@ -234,7 +236,8 @@ class CatalogRepository(context: Context) : Closeable {
                 45_000,
                 st?.ipStackMode ?: "auto",
                 st?.proxyMode ?: "off",
-                st?.proxyUrl ?: ""
+                st?.proxyUrl ?: "",
+                st?.noProxy ?: ""
             )
             val retainFromTs = (System.currentTimeMillis() / 1000L) - retainHours.coerceAtLeast(1) * 3600L
             val obj = ensureNoError(NativeBridge.nativeStoreImportEpgBytesJson(handle, payload, retainFromTs))
@@ -555,6 +558,19 @@ class CatalogRepository(context: Context) : Closeable {
     companion object {
         const val DEFAULT_USER_AGENT = "Ferrite/0.3 (Android)"
 
+        private fun isNoProxyHost(host: String, noProxy: String): Boolean {
+            val h = host.trim().lowercase()
+            if (h.isEmpty() || noProxy.isBlank()) return false
+            for (raw in noProxy.split(',')) {
+                val entry = raw.trim().lowercase()
+                if (entry.isEmpty()) continue
+                if (entry == "*" || h == entry) return true
+                if (entry.startsWith(".") && h.endsWith(entry)) return true
+                if (!entry.startsWith(".") && h.endsWith(".$entry")) return true
+            }
+            return false
+        }
+
         fun openConnectionWithPolicy(
             urlStr: String,
             timeoutMs: Int,
@@ -562,36 +578,60 @@ class CatalogRepository(context: Context) : Closeable {
             proxyMode: String = "off",
             proxyUrl: String = "",
             userAgent: String? = null,
-            referer: String? = null
+            referer: String? = null,
+            noProxy: String = ""
         ): HttpURLConnection {
-            var targetUrlStr = urlStr
+            val trimmedUrl = urlStr.trim()
+            val parsedOrig = URI(trimmedUrl)
+            val origScheme = parsedOrig.scheme?.lowercase() ?: ""
+            if (origScheme != "http" && origScheme != "https") {
+                throw IllegalArgumentException("Only http:// and https:// URLs are supported")
+            }
+            if (userAgent != null && (userAgent.contains('\r') || userAgent.contains('\n'))) {
+                throw IllegalArgumentException("Invalid User-Agent header")
+            }
+            if (referer != null && (referer.contains('\r') || referer.contains('\n'))) {
+                throw IllegalArgumentException("Invalid Referer header")
+            }
+
+            var targetUrlStr = trimmedUrl
             var originalHostHeader: String? = null
 
-            val useProxy = !proxyMode.equals("off", ignoreCase = true) && proxyUrl.isNotBlank()
+            val targetHost = parsedOrig.host ?: ""
+            val wantProxy = !proxyMode.equals("off", ignoreCase = true) && !isNoProxyHost(targetHost, noProxy)
             var javaProxy = Proxy.NO_PROXY
             var proxyBasicAuth: String? = null
 
-            if (useProxy) {
-                runCatching {
-                    val normalized = if (proxyUrl.contains("://")) proxyUrl else "http://$proxyUrl"
-                    val uri = URI(normalized)
+            if (wantProxy) {
+                val trimmedProxy = proxyUrl.trim()
+                if (trimmedProxy.isEmpty()) {
+                    if (proxyMode.equals("all", ignoreCase = true)) {
+                        throw IllegalStateException("Proxy mode is 'all' but no proxy URL is configured")
+                    }
+                } else {
+                    val normalized = if (trimmedProxy.contains("://")) trimmedProxy else "http://$trimmedProxy"
+                    val uri = try {
+                        URI(normalized)
+                    } catch (e: Exception) {
+                        throw IllegalStateException("Invalid proxy URL: ${e.message}")
+                    }
                     val scheme = (uri.scheme ?: "http").lowercase()
                     val pHost = uri.host
+                    if (pHost.isNullOrBlank()) {
+                        throw IllegalStateException("Invalid proxy URL: missing host")
+                    }
                     val pPort = if (uri.port > 0) uri.port else if (scheme.startsWith("socks")) 1080 else 8080
-                    if (!pHost.isNullOrBlank()) {
-                        val type = if (scheme.startsWith("socks")) Proxy.Type.SOCKS else Proxy.Type.HTTP
-                        javaProxy = Proxy(type, InetSocketAddress(pHost, pPort))
-                        if (type == Proxy.Type.HTTP && !uri.userInfo.isNullOrBlank()) {
-                            val b64 = Base64.encodeToString(uri.userInfo.toByteArray(Charsets.UTF_8), Base64.NO_WRAP)
-                            proxyBasicAuth = "Basic $b64"
-                        }
+                    val type = if (scheme.startsWith("socks")) Proxy.Type.SOCKS else Proxy.Type.HTTP
+                    javaProxy = Proxy(type, InetSocketAddress(pHost, pPort))
+                    if (type == Proxy.Type.HTTP && !uri.userInfo.isNullOrBlank()) {
+                        val b64 = Base64.encodeToString(uri.userInfo.toByteArray(Charsets.UTF_8), Base64.NO_WRAP)
+                        proxyBasicAuth = "Basic $b64"
                     }
                 }
-            } else if (urlStr.startsWith("http://") && !ipStackMode.equals("auto", ignoreCase = true)) {
+            } else if (trimmedUrl.startsWith("http://") && !ipStackMode.equals("auto", ignoreCase = true)) {
                 // Direct plain-HTTP IPv4/IPv6 family enforcement via explicit DNS record selection
                 runCatching {
-                    val uri = URI(urlStr)
-                    val host = uri.host
+                    val host = parsedOrig.host
                     if (!host.isNullOrBlank() && !host.startsWith("[")) {
                         val all = InetAddress.getAllByName(host)
                         val picked: InetAddress? = when (ipStackMode.lowercase()) {
@@ -605,9 +645,9 @@ class CatalogRepository(context: Context) : Closeable {
                         }
                         if (picked != null) {
                             val ipLit = if (picked is Inet6Address) "[${picked.hostAddress.substringBefore('%')}]" else picked.hostAddress
-                            val portSuffix = if (uri.port > 0) ":${uri.port}" else ""
+                            val portSuffix = if (parsedOrig.port > 0) ":${parsedOrig.port}" else ""
                             originalHostHeader = "$host$portSuffix"
-                            val pathPart = (uri.rawPath?.ifEmpty { "/" } ?: "/") + (uri.rawQuery?.let { "?$it" } ?: "")
+                            val pathPart = (parsedOrig.rawPath?.ifEmpty { "/" } ?: "/") + (parsedOrig.rawQuery?.let { "?$it" } ?: "")
                             targetUrlStr = "http://$ipLit$portSuffix$pathPart"
                         }
                     }
@@ -633,9 +673,10 @@ class CatalogRepository(context: Context) : Closeable {
             timeoutMs: Int,
             ipStackMode: String = "auto",
             proxyMode: String = "off",
-            proxyUrl: String = ""
+            proxyUrl: String = "",
+            noProxy: String = ""
         ): ByteArray {
-            val conn = openConnectionWithPolicy(urlStr, timeoutMs, ipStackMode, proxyMode, proxyUrl)
+            val conn = openConnectionWithPolicy(urlStr, timeoutMs, ipStackMode, proxyMode, proxyUrl, noProxy = noProxy)
             try {
                 val code = conn.responseCode
                 if (code !in 200..299) {

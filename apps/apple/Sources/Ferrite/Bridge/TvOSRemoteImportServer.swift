@@ -17,6 +17,7 @@ public final class LanRemoteImportServer {
 
     private var listener: NWListener?
     private weak var viewModel: AppViewModel?
+    private let csrfToken: String = UUID().uuidString.replacingOccurrences(of: "-", with: "")
 
     public init(viewModel: AppViewModel? = nil) {
         self.viewModel = viewModel
@@ -39,10 +40,11 @@ public final class LanRemoteImportServer {
         let hostIP = Self.primaryLANIPv4Address() ?? "apple-tv.local"
         self.listeningURL = "http://\(hostIP):\(port)"
         self.isRunning = true
+        let token = self.csrfToken
 
         listener.newConnectionHandler = { [weak self] conn in
             conn.start(queue: .global(qos: .userInitiated))
-            Self.handleHTTPConnection(conn) { payload in
+            Self.handleHTTPConnection(conn, csrfToken: token) { payload in
                 Task { @MainActor in
                     await self?.processSubmittedForm(payload)
                 }
@@ -97,35 +99,114 @@ public final class LanRemoteImportServer {
 
     nonisolated private static func handleHTTPConnection(
         _ conn: NWConnection,
+        csrfToken: String,
         onForm: @escaping @Sendable ([String: String]) -> Void
     ) {
-        conn.receive(minimumIncompleteLength: 1, maximumLength: 524_288) { data, _, _, _ in
-            defer { conn.cancel() }
-            guard let data, let req = String(data: data, encoding: .utf8) else { return }
+        Self.receiveHTTPRequest(conn, buffer: Data(), csrfToken: csrfToken, onForm: onForm)
+    }
 
-            let isPost = req.hasPrefix("POST ")
-            var responseBody = Self.portalHTML(banner: nil)
-
-            if isPost, let splitRange = req.range(of: "\r\n\r\n") {
-                let bodyStr = String(req[splitRange.upperBound...])
-                let parsed = Self.parseURLEncodedForm(bodyStr)
-                onForm(parsed)
-                responseBody = Self.portalHTML(banner: "Sent to Ferrite! Check your TV screen.")
+    nonisolated private static func receiveHTTPRequest(
+        _ conn: NWConnection,
+        buffer: Data,
+        csrfToken: String,
+        onForm: @escaping @Sendable ([String: String]) -> Void
+    ) {
+        let maxBytes = 524_288
+        conn.receive(minimumIncompleteLength: 1, maximumLength: 65_536) { data, _, isComplete, error in
+            if error != nil {
+                conn.cancel()
+                return
+            }
+            var acc = buffer
+            if let data {
+                acc.append(data)
+            }
+            if acc.count > maxBytes {
+                Self.sendHTTPResponse(conn, status: "413 Payload Too Large", body: "Request too large")
+                return
             }
 
-            let bodyBytes = Data(responseBody.utf8)
-            let header = """
-            HTTP/1.1 200 OK\r
-            Content-Type: text/html; charset=utf-8\r
-            Content-Length: \(bodyBytes.count)\r
-            Connection: close\r
-            \r
+            let sep = Data("\r\n\r\n".utf8)
+            if let headerEndRange = acc.range(of: sep) {
+                let headerData = acc[..<headerEndRange.lowerBound]
+                let headerText = String(data: headerData, encoding: .utf8) ?? ""
+                let contentLength = Self.parseContentLength(headerText)
+                if contentLength < 0 || contentLength > maxBytes {
+                    Self.sendHTTPResponse(conn, status: "413 Payload Too Large", body: "Payload too large")
+                    return
+                }
+                let bodyStart = headerEndRange.upperBound
+                let receivedBody = acc.count - bodyStart
+                if receivedBody < contentLength && !isComplete {
+                    Self.receiveHTTPRequest(conn, buffer: acc, csrfToken: csrfToken, onForm: onForm)
+                    return
+                }
 
-            """
-            var packet = Data(header.utf8)
-            packet.append(bodyBytes)
-            conn.send(content: packet, completion: .contentProcessed { _ in conn.cancel() })
+                let isPost = headerText.hasPrefix("POST ")
+                if isPost {
+                    let bodySlice = acc[bodyStart..<min(acc.count, bodyStart + contentLength)]
+                    let bodyStr = String(data: bodySlice, encoding: .utf8) ?? ""
+                    let parsed = Self.parseURLEncodedForm(bodyStr)
+                    guard parsed["csrf"] == csrfToken else {
+                        Self.sendHTTPResponse(
+                            conn,
+                            status: "403 Forbidden",
+                            body: Self.portalHTML(csrfToken: csrfToken, banner: "Session token expired — reload page and retry.")
+                        )
+                        return
+                    }
+                    onForm(parsed)
+                    Self.sendHTTPResponse(
+                        conn,
+                        status: "200 OK",
+                        body: Self.portalHTML(csrfToken: csrfToken, banner: "Sent to Ferrite! Check your TV screen.")
+                    )
+                } else {
+                    Self.sendHTTPResponse(
+                        conn,
+                        status: "200 OK",
+                        body: Self.portalHTML(csrfToken: csrfToken, banner: nil)
+                    )
+                }
+                return
+            }
+
+            if isComplete || acc.isEmpty {
+                conn.cancel()
+            } else {
+                Self.receiveHTTPRequest(conn, buffer: acc, csrfToken: csrfToken, onForm: onForm)
+            }
         }
+    }
+
+    nonisolated private static func parseContentLength(_ headerText: String) -> Int {
+        for line in headerText.split(separator: "\r\n") {
+            if let colon = line.firstIndex(of: ":") {
+                let key = line[..<colon].trimmingCharacters(in: .whitespaces).lowercased()
+                if key == "content-length" {
+                    let val = line[line.index(after: colon)...].trimmingCharacters(in: .whitespaces)
+                    return Int(val) ?? -1
+                }
+            }
+        }
+        return 0
+    }
+
+    nonisolated private static func sendHTTPResponse(_ conn: NWConnection, status: String, body: String) {
+        let bodyBytes = Data(body.utf8)
+        let header = """
+        HTTP/1.1 \(status)\r
+        Content-Type: text/html; charset=utf-8\r
+        X-Content-Type-Options: nosniff\r
+        Referrer-Policy: no-referrer\r
+        Content-Length: \(bodyBytes.count)\r
+        Connection: close\r
+        \r
+
+        """
+        var packet = Data(header.utf8)
+        packet.append(bodyBytes)
+        conn.send(content: packet, completion: .contentProcessed { _ in conn.cancel() })
     }
 
     nonisolated private static func parseURLEncodedForm(_ raw: String) -> [String: String] {
@@ -140,7 +221,7 @@ public final class LanRemoteImportServer {
         return out
     }
 
-    nonisolated private static func portalHTML(banner: String?) -> String {
+    nonisolated private static func portalHTML(csrfToken: String, banner: String?) -> String {
         let bannerHTML = banner.map {
             "<div style='padding:12px;background:#14532d;border-radius:8px;margin-bottom:16px;'>\($0)</div>"
         } ?? ""
@@ -159,6 +240,7 @@ public final class LanRemoteImportServer {
         \(bannerHTML)
         <form class="card" method="POST" action="/">
           <h2>1. M3U / M3U8 URL + XMLTV EPG</h2>
+          <input type="hidden" name="csrf" value="\(csrfToken)">
           <input type="hidden" name="mode" value="url">
           <input name="name" placeholder="Source Name (e.g. Living Room)">
           <input name="url" placeholder="https://example.com/playlist.m3u8" required>
@@ -167,6 +249,7 @@ public final class LanRemoteImportServer {
         </form>
         <form class="card" method="POST" action="/">
           <h2>2. Xtream Codes Account</h2>
+          <input type="hidden" name="csrf" value="\(csrfToken)">
           <input type="hidden" name="mode" value="xtream">
           <input name="name" placeholder="Source Name (e.g. Sports)">
           <input name="server" placeholder="http://panel.example.com:8080" required>
@@ -176,6 +259,7 @@ public final class LanRemoteImportServer {
         </form>
         <form class="card" method="POST" action="/">
           <h2>3. Paste Raw M3U / #genre# TXT</h2>
+          <input type="hidden" name="csrf" value="\(csrfToken)">
           <input type="hidden" name="mode" value="paste">
           <input name="name" placeholder="Custom Playlist">
           <textarea name="raw" rows="5" placeholder="#EXTM3U..." required></textarea>

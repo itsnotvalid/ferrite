@@ -21,6 +21,7 @@ class LanDropServer(
     private val active = AtomicBoolean(false)
     private var serverSocket: ServerSocket? = null
     private var acceptThread: Thread? = null
+    private val csrfToken: String = java.util.UUID.randomUUID().toString().replace("-", "")
 
     val listeningUrl: String
         get() = "http://${resolveLanIpv4() ?: "android-tv.local"}:$port"
@@ -32,10 +33,19 @@ class LanDropServer(
                 val srv = ServerSocket(port)
                 serverSocket = srv
                 while (active.get()) {
-                    val sock = srv.accept()
-                    sock.soTimeout = 5_000
-                    sock.use { client ->
-                        handleClient(client)
+                    val sock = try {
+                        srv.accept()
+                    } catch (_: Throwable) {
+                        if (!active.get()) break
+                        continue
+                    }
+                    try {
+                        sock.soTimeout = 5_000
+                        sock.use { client ->
+                            handleClient(client)
+                        }
+                    } catch (_: Throwable) {
+                        // Isolate per-client errors so a single malformed request cannot kill the server
                     }
                 }
             } catch (_: Throwable) {
@@ -66,6 +76,7 @@ class LanDropServer(
         val method = firstLine.substringBefore(' ').uppercase()
 
         var contentLength = 0
+        var hasContentLength = false
         var hostHdr: String? = null
         var originHdr: String? = null
         for (line in lines.drop(1)) {
@@ -74,13 +85,20 @@ class LanDropServer(
             val k = line.substring(0, idx).trim().lowercase()
             val v = line.substring(idx + 1).trim()
             when (k) {
-                "content-length" -> contentLength = v.toIntOrNull() ?: 0
+                "content-length" -> {
+                    hasContentLength = true
+                    contentLength = v.toIntOrNull() ?: -1
+                }
                 "host" -> hostHdr = v
                 "origin" -> originHdr = v
             }
         }
 
         val maxBodyBytes = 512 * 1024
+        if (hasContentLength && contentLength < 0) {
+            writeHttp(client, 400, "Bad Request", "text/plain; charset=utf-8", "Invalid Content-Length")
+            return
+        }
         if (contentLength > maxBodyBytes) {
             writeHttp(client, 413, "Payload Too Large", "text/plain; charset=utf-8", "Payload too large")
             return
@@ -95,7 +113,7 @@ class LanDropServer(
 
         val bodyOut = java.io.ByteArrayOutputStream()
         val bodyStart = headerEnd + 4
-        if (bodyStart < allInitial.size) {
+        if (bodyStart < allInitial.size && contentLength > 0) {
             bodyOut.write(allInitial, bodyStart, (allInitial.size - bodyStart).coerceAtMost(contentLength))
         }
         while (bodyOut.size() < contentLength) {
@@ -109,6 +127,10 @@ class LanDropServer(
         if (method == "POST") {
             val bodyStr = String(bodyOut.toByteArray(), Charsets.UTF_8)
             val form = parseForm(bodyStr)
+            if (form["csrf"] != csrfToken) {
+                writeHttp(client, 403, "Forbidden", "text/html; charset=utf-8", buildPortalHtml("Session expired — reload page and retry."))
+                return
+            }
             onSubmission(form)
             banner = "Sent to Ferrite TV!"
         }
@@ -148,6 +170,7 @@ class LanDropServer(
                 "Content-Type: $contentType\r\n" +
                 "Content-Length: ${bytes.size}\r\n" +
                 "X-Content-Type-Options: nosniff\r\n" +
+                "Referrer-Policy: no-referrer\r\n" +
                 "Connection: close\r\n\r\n"
             ).toByteArray(Charsets.UTF_8)
         val out = client.getOutputStream()
@@ -169,8 +192,8 @@ class LanDropServer(
         for (pair in body.split('&')) {
             val eq = pair.indexOf('=')
             if (eq <= 0) continue
-            val k = URLDecoder.decode(pair.substring(0, eq), "UTF-8")
-            val v = URLDecoder.decode(pair.substring(eq + 1), "UTF-8")
+            val k = runCatching { URLDecoder.decode(pair.substring(0, eq), "UTF-8") }.getOrNull() ?: continue
+            val v = runCatching { URLDecoder.decode(pair.substring(eq + 1), "UTF-8") }.getOrNull() ?: continue
             map[k] = v
         }
         return map
@@ -210,6 +233,7 @@ class LanDropServer(
             <h1>Ferrite · Android TV LAN Drop</h1>$b
             <form class="card" method="POST" action="/">
               <h3>M3U / M3U8 URL + Optional XMLTV EPG</h3>
+              <input type="hidden" name="csrf" value="$csrfToken">
               <input type="hidden" name="mode" value="url">
               <input name="name" placeholder="Source Name">
               <input name="url" placeholder="https://example.com/playlist.m3u8" required>
@@ -218,6 +242,7 @@ class LanDropServer(
             </form>
             <form class="card" method="POST" action="/">
               <h3>Xtream Codes Account</h3>
+              <input type="hidden" name="csrf" value="$csrfToken">
               <input type="hidden" name="mode" value="xtream">
               <input name="name" placeholder="Source Name">
               <input name="server" placeholder="http://panel.example.com:8080" required>

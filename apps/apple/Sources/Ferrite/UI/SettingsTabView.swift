@@ -42,7 +42,9 @@ public struct SettingsTabView: View {
                         set: { val in
                             viewModel.universal.sendToTvEnabled = val
                             if val {
-                                viewModel.universal.startSendToTvServer(catalog: viewModel.catalog)
+                                viewModel.universal.startSendToTvServer(catalog: viewModel.catalog) { cmd in
+                                    viewModel.handleSendToTvCommand(cmd)
+                                }
                             } else {
                                 viewModel.universal.stopSendToTvServer()
                             }
@@ -372,6 +374,7 @@ public struct SettingsTabView: View {
                         get: { viewModel.universal.previewEnabled },
                         set: { val in
                             viewModel.universal.previewEnabled = val
+                            viewModel.snapshots.isEnabled = val
                             viewModel.universal.persistPatch(["previewEnabled": val, "liveSnapshotsEnabled": val], catalog: viewModel.catalog)
                         }
                     ))
@@ -400,14 +403,8 @@ public struct SettingsTabView: View {
                     }
                 }
 
-                // 8. Subtitles & OpenSubtitles
-                Section("Subtitles & OpenSubtitles") {
-                    Toggle("Enable Subtitles", isOn: Binding(
-                        get: { viewModel.player.subtitlesEnabled },
-                        set: { val in
-                            viewModel.player.setSubtitlesEnabled(val, persistIn: viewModel.catalog)
-                        }
-                    ))
+                // 8. OpenSubtitles Integration
+                Section("OpenSubtitles") {
                     SecureField("OpenSubtitles API Key (optional)", text: $viewModel.universal.opensubtitlesApiKey)
                         .onChange(of: viewModel.universal.opensubtitlesApiKey) { _, v in
                             viewModel.universal.persistPatch(["opensubtitlesApiKey": v], catalog: viewModel.catalog)
@@ -544,11 +541,16 @@ public struct SettingsTabView: View {
                     }
                     if viewModel.mcpAuthEnabled || viewModel.mcpAllowLan {
                         HStack {
-                            Text("Token: \(viewModel.mcpAuthToken.isEmpty ? "Generating…" : viewModel.mcpAuthToken)")
+                            let maskedToken: String = {
+                                let t = viewModel.mcpAuthToken
+                                if t.isEmpty { return "Generating…" }
+                                if t.count <= 10 { return "••••" }
+                                return "\(t.prefix(6))••••\(t.suffix(4))"
+                            }()
+                            Text("Token: \(maskedToken)")
                                 .font(.caption2.monospaced())
                                 .foregroundStyle(.secondary)
                                 .lineLimit(1)
-                                .truncationMode(.middle)
                             Spacer()
                             Button("Copy Token") {
                                 viewModel.copyMcpTokenToPasteboard()

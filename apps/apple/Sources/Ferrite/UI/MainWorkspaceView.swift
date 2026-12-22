@@ -693,16 +693,9 @@ public struct MainWorkspaceView: View {
                 }
             }
 
-            if let current = viewModel.player.currentChannel {
-                VStack {
-                    Spacer()
-                    controlBar(for: current)
-                }
-                .padding(16)
-            } else if viewModel.isVideoFullscreen {
+            if viewModel.isVideoFullscreen {
                 VStack {
                     HStack {
-                        Spacer()
                         Button {
                             viewModel.exitVideoFullscreen()
                         } label: {
@@ -712,10 +705,19 @@ public struct MainWorkspaceView: View {
                                 .padding(.vertical, 6)
                         }
                         .buttonStyle(.borderedProminent)
+                        Spacer()
                     }
                     Spacer()
                 }
                 .padding(18)
+            }
+
+            if let current = viewModel.player.currentChannel {
+                VStack {
+                    Spacer()
+                    controlBar(for: current)
+                }
+                .padding(16)
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -839,6 +841,9 @@ public struct MainWorkspaceView: View {
             Spacer()
 
             if viewModel.player.availableRoutes.count > 1 {
+                let activeRouteTitle = viewModel.player.availableRoutes.indices.contains(viewModel.player.activeRouteIndex)
+                    ? viewModel.player.availableRoutes[viewModel.player.activeRouteIndex].displayTitle
+                    : (viewModel.player.availableRoutes.first?.displayTitle ?? "Route")
                 Menu {
                     ForEach(viewModel.player.availableRoutes) { route in
                         Button {
@@ -854,7 +859,7 @@ public struct MainWorkspaceView: View {
                     }
                 } label: {
                     Label(
-                        viewModel.player.availableRoutes[viewModel.player.activeRouteIndex].displayTitle,
+                        activeRouteTitle,
                         systemImage: "arrow.triangle.branch"
                     )
                     .font(.caption)

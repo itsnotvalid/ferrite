@@ -80,6 +80,7 @@ public final class AppViewModel {
     public var bannerError: String?
 
     private var clockTimerTask: Task<Void, Never>?
+    private var notificationObservers: [NSObjectProtocol] = []
 
     public init() {
         do {
@@ -100,21 +101,28 @@ public final class AppViewModel {
         startLiveGuideClock()
 
         #if os(macOS)
-        NotificationCenter.default.addObserver(
+        let enterObs = NotificationCenter.default.addObserver(
             forName: NSWindow.didEnterFullScreenNotification,
             object: nil,
             queue: .main
         ) { [weak self] _ in
             Task { @MainActor in self?.isVideoFullscreen = true }
         }
-        NotificationCenter.default.addObserver(
+        let exitObs = NotificationCenter.default.addObserver(
             forName: NSWindow.didExitFullScreenNotification,
             object: nil,
             queue: .main
         ) { [weak self] _ in
             Task { @MainActor in self?.isVideoFullscreen = false }
         }
+        notificationObservers = [enterObs, exitObs]
         #endif
+    }
+
+    deinit {
+        for obs in notificationObservers {
+            NotificationCenter.default.removeObserver(obs)
+        }
     }
 
     public func toggleVideoFullscreen() {
@@ -414,10 +422,59 @@ public final class AppViewModel {
         }
     }
 
+    public func handleSendToTvCommand(_ cmd: SendToTvCommandRecord) {
+        switch cmd.kind {
+        case "play_url":
+            if let urlStr = cmd.url, !urlStr.isEmpty {
+                let title = cmd.title ?? "Send to TV"
+                let ch = ChannelRecord(
+                    id: -Int64(abs(urlStr.hashValue)),
+                    playlistId: 0,
+                    name: title,
+                    groupName: "Send to TV",
+                    logoUrl: nil,
+                    tvgId: nil,
+                    activeUrl: urlStr,
+                    activeUserAgent: nil,
+                    activeReferer: nil,
+                    streamCount: 1,
+                    preferredStreamIdx: 0,
+                    isFavorite: false,
+                    hasCatchup: false,
+                    catchupDays: 0
+                )
+                player.play(
+                    channel: ch,
+                    routes: [StreamRoute(index: 0, url: urlStr, label: title, userAgent: nil, referer: nil)],
+                    routeIndex: 0
+                )
+            }
+        case "reload_catalog", "reload_library", "restore_backup":
+            if cmd.kind == "restore_backup", let st = try? catalog?.getSettings() {
+                applyRuntimeSettings(st)
+            }
+            reloadAll()
+            universal.reloadAll(catalog: catalog)
+        default:
+            break
+        }
+    }
+
+    private static func isSafeHttpURL(_ url: URL) -> Bool {
+        guard let scheme = url.scheme?.lowercased(),
+              scheme == "http" || scheme == "https",
+              let host = url.host,
+              !host.isEmpty
+        else { return false }
+        return true
+    }
+
     public func importFromURL(name: String, urlString: String) async {
         guard let catalog else { return }
-        guard let url = URL(string: urlString.trimmingCharacters(in: .whitespacesAndNewlines)) else {
-            bannerError = "Invalid playlist URL"
+        guard let url = URL(string: urlString.trimmingCharacters(in: .whitespacesAndNewlines)),
+              Self.isSafeHttpURL(url)
+        else {
+            bannerError = "Invalid playlist URL (only http:// and https:// are supported)"
             return
         }
         do {
@@ -438,10 +495,15 @@ public final class AppViewModel {
         password: String
     ) async {
         guard let catalog else { return }
+        let trimmedSrv = serverURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let parsedSrv = URL(string: trimmedSrv), Self.isSafeHttpURL(parsedSrv) else {
+            bannerError = "Invalid Xtream server URL (only http:// and https:// are supported)"
+            return
+        }
         do {
             let summary = try await catalog.importXtreamAccount(
                 name: name,
-                serverURL: serverURL,
+                serverURL: trimmedSrv,
                 username: username,
                 password: password
             )
@@ -460,6 +522,7 @@ public final class AppViewModel {
             .flatMap { $0.split(separator: ",").map(String.init) }
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
             .compactMap(URL.init(string:))
+            .filter(Self.isSafeHttpURL)
 
         guard !validURLs.isEmpty else { return }
         isSyncingEPG = true
@@ -540,17 +603,10 @@ public final class AppViewModel {
 
     private func loadPersistedSettings() {
         guard let settings = try? catalog?.getSettings() else {
-            #if os(tvOS)
-            mcpAllowLan = true
-            #endif
             return
         }
         mcpPort = UInt16(clamping: max(1024, min(65535, settings.mcpPort)))
-        #if os(tvOS)
-        mcpAllowLan = true
-        #else
         mcpAllowLan = settings.mcpAllowLan
-        #endif
         mcpAuthEnabled = settings.mcpAuthEnabled ?? false
         mcpAuthToken = settings.mcpAuthToken ?? ""
         applyRuntimeSettings(settings)

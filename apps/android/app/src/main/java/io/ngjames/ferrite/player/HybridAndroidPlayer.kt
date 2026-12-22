@@ -398,6 +398,7 @@ class HybridAndroidPlayer(private val context: Context) : FerriteCodecEngine.Lis
 
         if (engineMode == EngineMode.FORCE_EXOPLAYER && !isUdpOrFlv) {
             if (exoTransportBlocked) {
+                isPlaying = false
                 onStateChanged?.invoke(
                     telemetry,
                     "ExoPlayer cannot enforce the configured proxy or strict IPv4/IPv6 stack; switch Engine to Auto/Rust in Preferences."
@@ -462,6 +463,7 @@ class HybridAndroidPlayer(private val context: Context) : FerriteCodecEngine.Lis
     private fun launchExoPlayer(url: String, userAgent: String?, referer: String?, reason: String?) {
         mainHandler.removeCallbacks(watchdogRunnable)
         rustEngine.stop()
+        val gen = playGeneration
 
         val startMs = System.currentTimeMillis()
         val headers = HashMap<String, String>()
@@ -470,7 +472,7 @@ class HybridAndroidPlayer(private val context: Context) : FerriteCodecEngine.Lis
         val httpFactory = DefaultHttpDataSource.Factory()
             .setUserAgent(userAgent?.takeIf { it.isNotBlank() } ?: CatalogRepository.DEFAULT_USER_AGENT)
             .setDefaultRequestProperties(headers)
-            .setAllowCrossProtocolRedirects(true)
+            .setAllowCrossProtocolRedirects(false)
 
         exoPlayer?.release()
         val player = ExoPlayer.Builder(context)
@@ -486,6 +488,7 @@ class HybridAndroidPlayer(private val context: Context) : FerriteCodecEngine.Lis
         player.setVideoSurface(boundSurface)
         player.addListener(object : Player.Listener {
             override fun onVideoSizeChanged(videoSize: VideoSize) {
+                if (gen != playGeneration) return
                 val zapMs = startupMillisSnapshot ?: (System.currentTimeMillis() - startMs).also {
                     startupMillisSnapshot = it
                     reportRouteOutcome(url, true, it)
@@ -502,6 +505,7 @@ class HybridAndroidPlayer(private val context: Context) : FerriteCodecEngine.Lis
             }
 
             override fun onCues(cueGroup: CueGroup) {
+                if (gen != playGeneration) return
                 val text = if (subtitlesEnabled) {
                     cueGroup.cues.mapNotNull { it.text?.toString()?.trim() }
                         .filter { it.isNotEmpty() }
@@ -512,6 +516,7 @@ class HybridAndroidPlayer(private val context: Context) : FerriteCodecEngine.Lis
             }
 
             override fun onPlayerError(error: PlaybackException) {
+                if (gen != playGeneration) return
                 failoverNextLineOrReport(error.localizedMessage ?: "ExoPlayer playback failed")
             }
         })
@@ -584,7 +589,9 @@ class HybridAndroidPlayer(private val context: Context) : FerriteCodecEngine.Lis
     }
 
     override fun onFirstVideoFrame(startupMs: Long) {
+        val gen = playGeneration
         mainHandler.post {
+            if (gen != playGeneration || !telemetry.engineName.startsWith("RUST")) return@post
             mainHandler.removeCallbacks(watchdogRunnable)
             startupMillisSnapshot = startupMs
             activeUrl?.let { reportRouteOutcome(it, true, startupMs) }
@@ -594,7 +601,9 @@ class HybridAndroidPlayer(private val context: Context) : FerriteCodecEngine.Lis
     }
 
     override fun onTelemetryUpdated(telemetry: PlaybackTelemetry) {
+        val gen = playGeneration
         mainHandler.post {
+            if (gen != playGeneration || !this.telemetry.engineName.startsWith("RUST")) return@post
             val prev = this.telemetry
             this.telemetry = telemetry.copy(
                 startupMs = startupMillisSnapshot,
@@ -610,11 +619,17 @@ class HybridAndroidPlayer(private val context: Context) : FerriteCodecEngine.Lis
     }
 
     override fun onFallbackRequired(reason: String) {
-        mainHandler.post { fallbackToExoPlayer(reason) }
+        val gen = playGeneration
+        mainHandler.post {
+            if (gen != playGeneration || !telemetry.engineName.startsWith("RUST")) return@post
+            fallbackToExoPlayer(reason)
+        }
     }
 
     override fun onStreamError(message: String) {
+        val gen = playGeneration
         mainHandler.post {
+            if (gen != playGeneration || !telemetry.engineName.startsWith("RUST")) return@post
             val url = activeUrl ?: ""
             if (engineMode == EngineMode.AUTO_HYBRID && (url.startsWith("http://") || url.startsWith("https://"))) {
                 fallbackToExoPlayer("network_or_demux_error")

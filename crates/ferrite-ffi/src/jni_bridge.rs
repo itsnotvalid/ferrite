@@ -7,7 +7,7 @@
 // Annex-B video + multi-codec audio packets into a reusable `DirectByteBuffer` for zero-GC playback.
 
 use std::collections::VecDeque;
-use std::ffi::{c_char, c_void, CStr, CString};
+use std::ffi::c_void;
 use std::io::ErrorKind;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::Path;
@@ -52,9 +52,10 @@ pub type JSize = i32;
 const JNI_ABORT: JInt = 2;
 
 // Exact `struct JNINativeInterface_` slot offsets defined by the JVM / Android ART ABI:
-const SLOT_NEW_STRING_UTF: usize = 167;
-const SLOT_GET_STRING_UTF_CHARS: usize = 169;
-const SLOT_RELEASE_STRING_UTF_CHARS: usize = 170;
+const SLOT_NEW_STRING: usize = 163;
+const SLOT_GET_STRING_LENGTH: usize = 164;
+const SLOT_GET_STRING_CHARS: usize = 165;
+const SLOT_RELEASE_STRING_CHARS: usize = 166;
 const SLOT_GET_ARRAY_LENGTH: usize = 171;
 const SLOT_GET_BYTE_ARRAY_ELEMENTS: usize = 184;
 const SLOT_RELEASE_BYTE_ARRAY_ELEMENTS: usize = 192;
@@ -78,16 +79,23 @@ unsafe fn jni_get_string(env: JNIEnv, jstr: JString) -> Option<String> {
     if env.is_null() || jstr.is_null() {
         return None;
     }
-    let get_fn: unsafe extern "C" fn(JNIEnv, JString, *mut JBoolean) -> *const c_char =
-        std::mem::transmute(jni_fn(env, SLOT_GET_STRING_UTF_CHARS));
-    let rel_fn: unsafe extern "C" fn(JNIEnv, JString, *const c_char) =
-        std::mem::transmute(jni_fn(env, SLOT_RELEASE_STRING_UTF_CHARS));
+    let len_fn: unsafe extern "C" fn(JNIEnv, JString) -> JSize =
+        std::mem::transmute(jni_fn(env, SLOT_GET_STRING_LENGTH));
+    let get_fn: unsafe extern "C" fn(JNIEnv, JString, *mut JBoolean) -> *const u16 =
+        std::mem::transmute(jni_fn(env, SLOT_GET_STRING_CHARS));
+    let rel_fn: unsafe extern "C" fn(JNIEnv, JString, *const u16) =
+        std::mem::transmute(jni_fn(env, SLOT_RELEASE_STRING_CHARS));
 
+    let len = len_fn(env, jstr);
+    if len <= 0 {
+        return Some(String::new());
+    }
     let ptr = get_fn(env, jstr, ptr::null_mut());
     if ptr.is_null() {
         return None;
     }
-    let owned = CStr::from_ptr(ptr).to_string_lossy().into_owned();
+    let units = slice::from_raw_parts(ptr, len as usize);
+    let owned = String::from_utf16_lossy(units);
     rel_fn(env, jstr, ptr);
     Some(owned)
 }
@@ -96,14 +104,15 @@ unsafe fn jni_new_string(env: JNIEnv, s: &str) -> JString {
     if env.is_null() {
         return ptr::null_mut();
     }
-    let new_fn: unsafe extern "C" fn(JNIEnv, *const c_char) -> JString =
-        std::mem::transmute(jni_fn(env, SLOT_NEW_STRING_UTF));
-    let clean = if s.as_bytes().contains(&0) {
-        CString::new(s.replace('\0', "")).unwrap()
+    let new_fn: unsafe extern "C" fn(JNIEnv, *const u16, JSize) -> JString =
+        std::mem::transmute(jni_fn(env, SLOT_NEW_STRING));
+    let utf16: Vec<u16> = s.encode_utf16().collect();
+    let ptr = if utf16.is_empty() {
+        [].as_ptr()
     } else {
-        CString::new(s).unwrap()
+        utf16.as_ptr()
     };
-    new_fn(env, clean.as_ptr())
+    new_fn(env, ptr, utf16.len() as JSize)
 }
 
 unsafe fn jni_json_err(env: JNIEnv, msg: &str) -> JString {
@@ -136,10 +145,25 @@ unsafe fn jni_with_byte_array<R>(
     if ptr.is_null() {
         return None;
     }
+    struct ByteArrayReleaseGuard {
+        env: JNIEnv,
+        arr: JByteArray,
+        ptr: *mut JByte,
+        rel_fn: unsafe extern "C" fn(JNIEnv, JByteArray, *mut JByte, JInt),
+    }
+    impl Drop for ByteArrayReleaseGuard {
+        fn drop(&mut self) {
+            unsafe { (self.rel_fn)(self.env, self.arr, self.ptr, JNI_ABORT) };
+        }
+    }
+    let _guard = ByteArrayReleaseGuard {
+        env,
+        arr,
+        ptr,
+        rel_fn,
+    };
     let bytes = slice::from_raw_parts(ptr as *const u8, len as usize);
-    let result = f(bytes);
-    rel_fn(env, arr, ptr, JNI_ABORT);
-    Some(result)
+    Some(f(bytes))
 }
 
 unsafe fn jni_direct_buffer_mut<'a>(env: JNIEnv, buf: JObject) -> Option<&'a mut [u8]> {

@@ -128,6 +128,7 @@ public struct MultiViewGridStage: View {
             }
         }
         .frame(height: height)
+        .clipped()
         .overlay(
             RoundedRectangle(cornerRadius: 6)
                 .strokeBorder(isFocused ? Color.accentColor : Color.white.opacity(0.12), lineWidth: isFocused ? 2.5 : 1)

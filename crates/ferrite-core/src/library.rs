@@ -769,18 +769,54 @@ impl CatalogStore {
         if trimmed.is_empty() {
             return self.list_media_items(None, None, false, false, limit);
         }
-        let pattern = format!("%{}%", trimmed);
+        let settings = self.get_settings().unwrap_or_default();
+        let locked_shares: Vec<i64> = if settings.parental_controls_enabled {
+            self.list_media_shares()
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|s| s.is_locked)
+                .map(|s| s.id)
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let escaped = trimmed
+            .replace('\\', "\\\\")
+            .replace('%', "\\%")
+            .replace('_', "\\_");
+        let pattern = format!("%{}%", escaped);
+        let max_rows = limit.clamp(1, 200);
+        let fetch_limit = if settings.parental_controls_enabled {
+            (max_rows * 4).min(800)
+        } else {
+            max_rows
+        };
         let mut st = self.conn_ref().prepare(&format!(
             "SELECT {} FROM media_items
-             WHERE title LIKE ?1 OR series_title LIKE ?1 OR overview LIKE ?1 OR genres LIKE ?1
+             WHERE title LIKE ?1 ESCAPE '\\' OR series_title LIKE ?1 ESCAPE '\\'
+                OR overview LIKE ?1 ESCAPE '\\' OR genres LIKE ?1 ESCAPE '\\'
              ORDER BY updated_at DESC LIMIT ?2;",
             MEDIA_ITEM_COLS
         ))?;
         st.bind_text(1, &pattern)?;
-        st.bind_int64(2, limit.clamp(1, 200) as i64)?;
+        st.bind_int64(2, fetch_limit as i64)?;
         let mut out = Vec::new();
         while st.step()? {
-            out.push(row_to_media_item(&mut st));
+            let item = row_to_media_item(&mut st);
+            if settings.parental_controls_enabled {
+                if let Some(sid) = item.share_id {
+                    if locked_shares.contains(&sid) {
+                        continue;
+                    }
+                }
+                if !is_rating_allowed(item.content_rating.as_deref(), &settings.parental_max_rating) {
+                    continue;
+                }
+            }
+            out.push(item);
+            if out.len() >= max_rows {
+                break;
+            }
         }
         Ok(out)
     }
@@ -1229,7 +1265,8 @@ impl CatalogStore {
                 let mut patch = String::from("{");
                 let mut first = true;
                 for (k, v) in so {
-                    // Never allow an imported backup file to silently expose local network listeners.
+                    // Never allow an imported backup file to silently alter security/auth,
+                    // network listener, proxy, cloud-sync credential, API key, or parental settings.
                     if matches!(
                         k.as_str(),
                         "sendToTvEnabled"
@@ -1238,6 +1275,36 @@ impl CatalogStore {
                             | "mcp_enabled"
                             | "mcpAllowLan"
                             | "mcp_allow_lan"
+                            | "mcpAuthEnabled"
+                            | "mcp_auth_enabled"
+                            | "mcpAuthToken"
+                            | "mcp_auth_token"
+                            | "proxyMode"
+                            | "proxy_mode"
+                            | "proxyUrl"
+                            | "proxy_url"
+                            | "cloudSyncMode"
+                            | "cloud_sync_mode"
+                            | "cloudSyncUrl"
+                            | "cloud_sync_url"
+                            | "cloudSyncUsername"
+                            | "cloud_sync_username"
+                            | "cloudSyncPassword"
+                            | "cloud_sync_password"
+                            | "parentalControlsEnabled"
+                            | "parental_controls_enabled"
+                            | "parentalMaxRating"
+                            | "parental_max_rating"
+                            | "customUserAgent"
+                            | "custom_user_agent"
+                            | "tmdbApiKey"
+                            | "tmdb_api_key"
+                            | "opensubtitlesApiKey"
+                            | "opensubtitles_api_key"
+                            | "traktClientId"
+                            | "trakt_client_id"
+                            | "traktAccessToken"
+                            | "trakt_access_token"
                     ) {
                         continue;
                     }

@@ -613,8 +613,21 @@ fn run_windows_hybrid_worker(
     let target_hwnd = hwnd_arc.lock().ok().and_then(|v| *v);
 
     let primary_route = &routes[preferred_idx.min(routes.len().saturating_sub(1))];
+    // Reject SMB/UNC paths (`\\host\share`) to prevent NTLMv2 credential coercion from remote playlists/Send-to-TV.
+    if primary_route.url.starts_with(r"\\") || primary_route.url.starts_with("//") {
+        if let Ok(mut h) = hud_arc.lock() {
+            h.status_banner = Some("Blocked unsafe UNC network path".to_string());
+        }
+        return;
+    }
     let remote = primary_route.url.starts_with("https://") || primary_route.url.starts_with("http://");
+    let effective_mpv_proxy = policy.effective_proxy_for_url(&primary_route.url, Some(&router));
+    let mpv_socks_blocked = matches!(
+        effective_mpv_proxy.as_ref().map(|p| p.scheme),
+        Some(ferrite_core::ProxyScheme::Socks5 | ferrite_core::ProxyScheme::Socks5RemoteDns)
+    );
     let use_mpv = target_hwnd.is_some()
+        && !mpv_socks_blocked
         && (!remote || (primary_route.referer.as_deref().unwrap_or_default().is_empty()
             && policy.ip_stack == ferrite_core::IpStackMode::Auto))
         && (engine_pref == "mpv"
@@ -631,9 +644,7 @@ fn run_windows_hybrid_worker(
             upscaling_mode: upscaling,
             window_id: target_hwnd,
             user_agent: r.user_agent.clone(),
-            proxy_url: policy
-                .effective_proxy_for_url(&r.url, Some(&router))
-                .map(|p| p.to_url_string()),
+            proxy_url: effective_mpv_proxy.map(|p| p.to_url_string()),
         };
         if let Ok(mpv) = MpvRuntimeEngine::new(&cfg) {
             if mpv.load_file(&r.url).is_ok() {
@@ -1375,8 +1386,11 @@ fn apply_mpv_telemetry_to_hud(
     h.buffered_ms = snap.buffer_ms as f64;
     h.dropped_frames = snap.dropped_frames;
     if subs_enabled {
-        if let Some(sub) = snap.sub_text.as_deref() {
-            h.active_subtitle = sub.to_string();
+        match snap.sub_text.as_deref() {
+            Some(sub) => h.active_subtitle = sub.to_string(),
+            None => h.active_subtitle.clear(),
         }
+    } else {
+        h.active_subtitle.clear();
     }
 }

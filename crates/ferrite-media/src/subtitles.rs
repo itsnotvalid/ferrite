@@ -461,11 +461,11 @@ pub fn parse_ttml(raw: &str, base_pts_90k: i64) -> Vec<SubtitleCue> {
 
 fn parse_ttml_time_ms(tok: &str) -> Option<i64> {
     let t = tok.trim();
-    if let Some(secs) = t.strip_suffix('s') {
-        return secs.trim().parse::<f64>().ok().map(|v| (v * 1000.0) as i64);
-    }
     if let Some(ms) = t.strip_suffix("ms") {
         return ms.trim().parse::<f64>().ok().map(|v| v as i64);
+    }
+    if let Some(secs) = t.strip_suffix('s') {
+        return secs.trim().parse::<f64>().ok().map(|v| (v * 1000.0) as i64);
     }
     parse_timestamp_ms(t)
 }
@@ -1278,5 +1278,15 @@ mod tests {
         let cues = ttx.push_pes_payload(&pes, 900_000);
         assert_eq!(cues.len(), 1);
         assert_eq!(cues[0].text, "LIVE SUBTITLE");
+    }
+
+    #[test]
+    fn ttml_millisecond_suffix_parses_before_seconds() {
+        let ttml = r#"<tt><body><div><p begin="500ms" end="2500ms">Half second cue</p></div></body></tt>"#;
+        let cues = parse_ttml(ttml, 0);
+        assert_eq!(cues.len(), 1);
+        assert_eq!(cues[0].start_pts_90k, 45_000); // 500 ms * 90
+        assert_eq!(cues[0].end_pts_90k, 225_000); // 2500 ms * 90
+        assert_eq!(cues[0].text, "Half second cue");
     }
 }

@@ -69,6 +69,12 @@ impl FlvDemuxer {
                 return events;
             }
             let data_offset = u32::from_be_bytes([buf[5], buf[6], buf[7], buf[8]]) as usize;
+            if data_offset < 9 || data_offset > 1024 * 1024 {
+                events.push(PipelineEvent::FallbackToNativePlayer(
+                    FallbackReason::UnknownFormat,
+                ));
+                return events;
+            }
             let total_hdr = data_offset.saturating_add(4);
             if buf.len() < total_hdr {
                 self.buf = buf;

@@ -260,29 +260,31 @@ public final class HybridPlayerCoordinator: Identifiable {
         restartActiveStreamIfPlaying()
     }
 
+    private func persistSettingsPatch(_ dict: [String: Any], catalog: RustCatalogBridge?) {
+        guard let catalog,
+              let data = try? JSONSerialization.data(withJSONObject: dict),
+              let json = String(data: data, encoding: .utf8)
+        else { return }
+        _ = try? catalog.updateSettings(patchJSON: json)
+    }
+
     public func setHdrPreference(_ pref: HdrModePreference, persistIn catalog: RustCatalogBridge? = nil) {
         guard hdrPreference != pref else { return }
         hdrPreference = pref
-        if let catalog {
-            _ = try? catalog.updateSettings(patchJSON: "{\"hdrPreference\":\"\(pref.code)\"}")
-        }
+        persistSettingsPatch(["hdrPreference": pref.code], catalog: catalog)
         restartActiveStreamIfPlaying()
     }
 
     public func setDecodePreference(_ pref: DecodeModePreference, persistIn catalog: RustCatalogBridge? = nil) {
         guard decodePreference != pref else { return }
         decodePreference = pref
-        if let catalog {
-            _ = try? catalog.updateSettings(patchJSON: "{\"decodeMode\":\"\(pref.code)\"}")
-        }
+        persistSettingsPatch(["decodeMode": pref.code], catalog: catalog)
         restartActiveStreamIfPlaying()
     }
 
     public func setBackgroundPlayOffscreen(_ enabled: Bool, persistIn catalog: RustCatalogBridge? = nil) {
         backgroundPlayOffscreen = enabled
-        if let catalog {
-            _ = try? catalog.updateSettings(patchJSON: "{\"backgroundPlayOffscreen\":\(enabled ? "true" : "false")}")
-        }
+        persistSettingsPatch(["backgroundPlayOffscreen": enabled], catalog: catalog)
     }
 
     public func handleOffscreenTransition(isOffscreen: Bool) {
@@ -321,9 +323,7 @@ public final class HybridPlayerCoordinator: Identifiable {
             externalSubtitleTask?.cancel()
             externalSubtitleTask = nil
         }
-        if let catalog {
-            _ = try? catalog.updateSettings(patchJSON: "{\"subtitlesEnabled\":\(subtitlesEnabled ? "true" : "false")}")
-        }
+        persistSettingsPatch(["subtitlesEnabled": subtitlesEnabled], catalog: catalog)
         if diagnostics.activeEngine == .rustSampleBuffer {
             rustEngine.selectSubtitleTrack(index)
         } else if diagnostics.activeEngine == .avPlayer {
@@ -387,64 +387,48 @@ public final class HybridPlayerCoordinator: Identifiable {
             subtitleDelayMs = max(-15_000, min(15_000, subtitleDelayMs + deltaMs))
         }
         rustEngine.setSubtitleDelayMs(subtitleDelayMs)
-        if let catalog {
-            _ = try? catalog.updateSettings(patchJSON: "{\"subtitleDelayMs\":\(subtitleDelayMs)}")
-        }
+        persistSettingsPatch(["subtitleDelayMs": subtitleDelayMs], catalog: catalog)
     }
 
     public func setSubtitleScale(_ scale: Float, persistIn catalog: RustCatalogBridge? = nil) {
         subtitleScale = max(0.6, min(2.2, scale))
         applyCurrentAVSubtitleStyle()
-        if let catalog {
-            _ = try? catalog.updateSettings(patchJSON: String(format: "{\"subtitleScale\":%.2f}", subtitleScale))
-        }
+        persistSettingsPatch(["subtitleScale": Double(subtitleScale)], catalog: catalog)
     }
 
     public func setSubtitleBgOpacity(_ opacity: Float, persistIn catalog: RustCatalogBridge? = nil) {
         subtitleBgOpacity = max(0.0, min(1.0, opacity))
         applyCurrentAVSubtitleStyle()
-        if let catalog {
-            _ = try? catalog.updateSettings(patchJSON: String(format: "{\"subtitleBgOpacity\":%.2f}", subtitleBgOpacity))
-        }
+        persistSettingsPatch(["subtitleBgOpacity": Double(subtitleBgOpacity)], catalog: catalog)
     }
 
     public func setSubtitleColor(_ colorHex: String, persistIn catalog: RustCatalogBridge? = nil) {
         subtitleColor = colorHex
         applyCurrentAVSubtitleStyle()
-        if let catalog {
-            _ = try? catalog.updateSettings(patchJSON: "{\"subtitleColor\":\"\(colorHex)\"}")
-        }
+        persistSettingsPatch(["subtitleColor": colorHex], catalog: catalog)
     }
 
     public func setSubtitleStyle(_ style: String, persistIn catalog: RustCatalogBridge? = nil) {
         subtitleStyle = style
         applyCurrentAVSubtitleStyle()
-        if let catalog {
-            _ = try? catalog.updateSettings(patchJSON: "{\"subtitleStyle\":\"\(style)\"}")
-        }
+        persistSettingsPatch(["subtitleStyle": style], catalog: catalog)
     }
 
     public func setSubtitleFontFamily(_ family: String, persistIn catalog: RustCatalogBridge? = nil) {
         subtitleFontFamily = family
         applyCurrentAVSubtitleStyle()
-        if let catalog {
-            _ = try? catalog.updateSettings(patchJSON: "{\"subtitleFontFamily\":\"\(family)\"}")
-        }
+        persistSettingsPatch(["subtitleFontFamily": family], catalog: catalog)
     }
 
     public func setSubtitleBold(_ bold: Bool, persistIn catalog: RustCatalogBridge? = nil) {
         subtitleBold = bold
         applyCurrentAVSubtitleStyle()
-        if let catalog {
-            _ = try? catalog.updateSettings(patchJSON: "{\"subtitleBold\":\(bold ? "true" : "false")}")
-        }
+        persistSettingsPatch(["subtitleBold": bold], catalog: catalog)
     }
 
     public func setSubtitlePosition(_ position: String, persistIn catalog: RustCatalogBridge? = nil) {
         subtitlePosition = position
-        if let catalog {
-            _ = try? catalog.updateSettings(patchJSON: "{\"subtitlePosition\":\"\(position)\"}")
-        }
+        persistSettingsPatch(["subtitlePosition": position], catalog: catalog)
     }
 
     private func applyCurrentAVSubtitleStyle() {
@@ -488,9 +472,16 @@ public final class HybridPlayerCoordinator: Identifiable {
                     if !self.activeSubtitleText.isEmpty { self.activeSubtitleText = "" }
                     continue
                 }
-                let nowSec: Double = (self.diagnostics.activeEngine == .avPlayer)
-                    ? self.avEngine.currentTimeSeconds()
-                    : max(0.0, CFAbsoluteTimeGetCurrent() - self.playbackStartedAt)
+                let nowSec: Double = {
+                    if self.diagnostics.activeEngine == .avPlayer {
+                        return self.avEngine.currentTimeSeconds()
+                    }
+                    let syncSec = self.rustEngine.synchronizer.currentTime().seconds
+                    if syncSec.isFinite && syncSec >= 0 {
+                        return syncSec
+                    }
+                    return max(0.0, CFAbsoluteTimeGetCurrent() - self.playbackStartedAt)
+                }()
                 let adjusted = nowSec - (Double(self.subtitleDelayMs) / 1000.0)
                 let hit = self.externalCues.first(where: { adjusted >= $0.startSec && adjusted <= $0.endSec })
                 let newText = hit?.text ?? ""
@@ -598,13 +589,22 @@ public final class HybridPlayerCoordinator: Identifiable {
         overrideProxyURL: String? = nil
     ) {
         watchdogTask?.cancel()
+        externalSubtitleTask?.cancel()
+        externalSubtitleTask = nil
+        externalCues = []
         rustEngine.stop()
         avEngine.stop()
         errorMessage = nil
 
-        let parsedURL: URL? = (urlStr.hasPrefix("/") || urlStr.hasPrefix("file://"))
-            ? URL(fileURLWithPath: urlStr.replacingOccurrences(of: "file://", with: ""))
-            : URL(string: urlStr)
+        let parsedURL: URL? = {
+            if urlStr.hasPrefix("file://") {
+                return URL(string: urlStr) ?? URL(fileURLWithPath: String(urlStr.dropFirst("file://".count)))
+            } else if urlStr.hasPrefix("/") {
+                return URL(fileURLWithPath: urlStr)
+            } else {
+                return URL(string: urlStr)
+            }
+        }()
         guard let url = parsedURL else {
             errorMessage = "Invalid stream URL: \(urlStr)"
             isLoading = false
@@ -831,6 +831,7 @@ extension HybridPlayerCoordinator: RustSampleBufferEngineDelegate {
         usingMetalDeinterlacer: Bool
     ) {
         Task { @MainActor in
+            guard self.diagnostics.activeEngine == .rustSampleBuffer else { return }
             self.watchdogTask?.cancel()
             self.isLoading = false
             self.diagnostics.startupLatencyMs = startupMs

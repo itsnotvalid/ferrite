@@ -89,25 +89,27 @@ public struct TvOSLivingRoomView: View {
                 }
             }
 
-            // Top-left Quick Universal Tab Pills on Apple TV
-            VStack {
-                HStack(spacing: 14) {
-                    ForEach(WorkspaceTab.allCases) { tab in
-                        if tab != .liveTV {
-                            Button {
-                                viewModel.universal.activeTab = tab
-                            } label: {
-                                Label(tab.rawValue, systemImage: tab.systemImage)
-                                    .font(.caption.weight(.semibold))
+            // Top-left Quick Universal Tab Pills on Apple TV (hidden during unobstructed fullscreen playback)
+            if isGuideOverlayVisible || viewModel.player.currentChannel == nil {
+                VStack {
+                    HStack(spacing: 14) {
+                        ForEach(WorkspaceTab.allCases) { tab in
+                            if tab != .liveTV {
+                                Button {
+                                    viewModel.universal.activeTab = tab
+                                } label: {
+                                    Label(tab.rawValue, systemImage: tab.systemImage)
+                                        .font(.caption.weight(.semibold))
+                                }
+                                .buttonStyle(.bordered)
                             }
-                            .buttonStyle(.bordered)
                         }
+                        Spacer()
                     }
+                    .padding(.horizontal, 44)
+                    .padding(.top, 24)
                     Spacer()
                 }
-                .padding(.horizontal, 44)
-                .padding(.top, 24)
-                Spacer()
             }
         }
         .preferredColorScheme(viewModel.universal.themeMode.colorScheme)

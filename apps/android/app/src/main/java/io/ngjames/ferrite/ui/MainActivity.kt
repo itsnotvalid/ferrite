@@ -19,6 +19,7 @@ import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.text.Editable
+import android.text.InputType
 import android.text.TextWatcher
 import android.util.Rational
 import android.view.GestureDetector
@@ -37,6 +38,7 @@ import android.widget.Button
 import android.widget.CheckBox
 import android.widget.EditText
 import android.widget.FrameLayout
+import android.widget.HorizontalScrollView
 import android.widget.LinearLayout
 import android.widget.ListView
 import android.widget.TextView
@@ -107,6 +109,8 @@ class MainActivity : AppCompatActivity() {
     private lateinit var rootContainer: FrameLayout
     private lateinit var surfaceView: SurfaceView
     private lateinit var guideOverlay: LinearLayout
+    private lateinit var leftRail: LinearLayout
+    private lateinit var rightPane: LinearLayout
     private lateinit var hudTextView: TextView
     private lateinit var subtitleTextView: TextView
     private lateinit var numericZapBadge: TextView
@@ -174,11 +178,69 @@ class MainActivity : AppCompatActivity() {
                     "Restored ${sum.optInt("mediaItemsRestored")} items & ${sum.optInt("sharesRestored")} shares",
                     Toast.LENGTH_LONG
                 ).show()
+                applyPersistedSettingsToRuntime()
                 reloadCatalogAndUi()
             }.onFailure {
                 Toast.makeText(this, "Restore failed: ${it.message}", Toast.LENGTH_LONG).show()
             }
         }
+    }
+
+    private fun persistSettingsPatch(vararg pairs: Pair<String, Any?>) {
+        val patch = JSONObject()
+        for ((k, v) in pairs) {
+            patch.put(k, v ?: JSONObject.NULL)
+        }
+        runCatching { catalog.updateSettings(patch.toString()) }
+    }
+
+    private fun engineModeFromPreference(pref: String): HybridAndroidPlayer.EngineMode =
+        when (pref.trim().lowercase(Locale.US)) {
+            "rust", "force_rust" -> HybridAndroidPlayer.EngineMode.FORCE_RUST
+            "native_fallback", "exoplayer", "mpv" -> HybridAndroidPlayer.EngineMode.FORCE_EXOPLAYER
+            else -> HybridAndroidPlayer.EngineMode.AUTO_HYBRID
+        }
+
+    private fun applyPersistedSettingsToRuntime() {
+        val settings = runCatching { catalog.getSettings() }.getOrNull() ?: return
+        val rawSettings = runCatching { catalog.getRawSettingsJson() }.getOrNull()
+        showHud = settings.showDiagnosticsHud
+        subtitleScale = settings.subtitleScale.coerceIn(0.6f, 2.2f)
+        subtitleBgOpacity = settings.subtitleBgOpacity.coerceIn(0.15f, 0.95f)
+        subtitleColor = rawSettings?.optString("subtitleColor", "#FFFFFF")?.ifBlank { "#FFFFFF" } ?: "#FFFFFF"
+        subtitleStyle = rawSettings?.optString("subtitleStyle", "boxed")?.ifBlank { "boxed" } ?: "boxed"
+        subtitleFontFamily = rawSettings?.optString("subtitleFontFamily", "system")?.ifBlank { "system" } ?: "system"
+        subtitleBold = rawSettings?.optBoolean("subtitleBold", true) ?: true
+        subtitlePosition = rawSettings?.optString("subtitlePosition", "bottom")?.ifBlank { "bottom" } ?: "bottom"
+        player.volumeLevel = settings.defaultVolume
+        player.engineMode = engineModeFromPreference(
+            rawSettings?.optString("enginePreference", "auto") ?: "auto"
+        )
+        player.hdrPreference = settings.hdrPreference
+        player.decodeMode = settings.decodeMode
+        player.audioOutputMode = rawSettings?.optString("audioOutputMode", "auto") ?: "auto"
+        player.backgroundPlayOffscreen = settings.backgroundPlayOffscreen
+        player.subtitlesEnabled = settings.subtitlesEnabled
+        player.subtitleDelayMs = settings.subtitleDelayMs
+        player.ipStackMode = settings.ipStackMode
+        player.smartRoutingEnabled = settings.smartRoutingEnabled
+        player.proxyMode = settings.proxyMode
+        player.proxyUrl = settings.proxyUrl
+        mcpConfiguredPort = settings.mcpPort
+        mcpAllowLan = settings.mcpAllowLan
+        if (::subtitleTextView.isInitialized) {
+            applySubtitleOverlayStyle()
+        }
+        if (::hudTextView.isInitialized) {
+            renderHud(player.telemetry, null)
+        }
+    }
+
+    private fun maskSecretToken(token: String): String {
+        val t = token.trim()
+        if (t.isEmpty()) return "(auto-generated on start)"
+        if (t.length <= 8) return "••••••••"
+        return "${t.take(4)}••••••••${t.takeLast(4)}"
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -196,32 +258,7 @@ class MainActivity : AppCompatActivity() {
         }
 
         val settings = runCatching { catalog.getSettings() }.getOrNull()
-        val rawSettings = runCatching { catalog.getRawSettingsJson() }.getOrNull()
-        if (settings != null) {
-            showHud = settings.showDiagnosticsHud
-            subtitleScale = settings.subtitleScale.coerceIn(0.6f, 2.2f)
-            subtitleBgOpacity = settings.subtitleBgOpacity.coerceIn(0.15f, 0.95f)
-            subtitleColor = rawSettings?.optString("subtitleColor", "#FFFFFF")?.ifBlank { "#FFFFFF" } ?: "#FFFFFF"
-            subtitleStyle = rawSettings?.optString("subtitleStyle", "boxed")?.ifBlank { "boxed" } ?: "boxed"
-            subtitleFontFamily = rawSettings?.optString("subtitleFontFamily", "system")?.ifBlank { "system" } ?: "system"
-            subtitleBold = rawSettings?.optBoolean("subtitleBold", true) ?: true
-            subtitlePosition = rawSettings?.optString("subtitlePosition", "bottom")?.ifBlank { "bottom" } ?: "bottom"
-            player.volumeLevel = settings.defaultVolume
-            player.hdrPreference = settings.hdrPreference
-            player.decodeMode = settings.decodeMode
-            player.audioOutputMode = rawSettings?.optString("audioOutputMode", "auto") ?: "auto"
-            player.backgroundPlayOffscreen = settings.backgroundPlayOffscreen
-            player.subtitlesEnabled = settings.subtitlesEnabled
-            player.subtitleDelayMs = settings.subtitleDelayMs
-            player.ipStackMode = settings.ipStackMode
-            player.smartRoutingEnabled = settings.smartRoutingEnabled
-            player.proxyMode = settings.proxyMode
-            player.proxyUrl = settings.proxyUrl
-            mcpConfiguredPort = settings.mcpPort
-            mcpAllowLan = if (isTelevision) true else settings.mcpAllowLan
-        } else if (isTelevision) {
-            mcpAllowLan = true
-        }
+        applyPersistedSettingsToRuntime()
 
         setContentView(buildRootLayout())
         reloadCatalogAndUi()
@@ -250,6 +287,7 @@ class MainActivity : AppCompatActivity() {
 
     override fun onDestroy() {
         mainHandler.removeCallbacks(mcpPollRunnable)
+        mainHandler.removeCallbacks(commitNumericZapRunnable)
         lanServer?.stop()
         player.stop()
         catalog.close()
@@ -344,8 +382,22 @@ class MainActivity : AppCompatActivity() {
         return super.onKeyDown(keyCode, event)
     }
 
+    private fun applyGuideOrientationLayout(config: Configuration) {
+        if (!::guideOverlay.isInitialized || !::leftRail.isInitialized || !::rightPane.isInitialized) return
+        val horizontal = isTelevision || config.orientation == Configuration.ORIENTATION_LANDSCAPE
+        guideOverlay.orientation = if (horizontal) LinearLayout.HORIZONTAL else LinearLayout.VERTICAL
+        if (horizontal) {
+            leftRail.layoutParams = LinearLayout.LayoutParams(dp(275), MATCH_PARENT).apply { rightMargin = dp(12) }
+            rightPane.layoutParams = LinearLayout.LayoutParams(dp(420), MATCH_PARENT)
+        } else {
+            leftRail.layoutParams = LinearLayout.LayoutParams(MATCH_PARENT, dp(220)).apply { bottomMargin = dp(10) }
+            rightPane.layoutParams = LinearLayout.LayoutParams(MATCH_PARENT, 0, 1f)
+        }
+    }
+
     override fun onConfigurationChanged(newConfig: Configuration) {
         super.onConfigurationChanged(newConfig)
+        applyGuideOrientationLayout(newConfig)
         if (::rootContainer.isInitialized) {
             rootContainer.post { updateVideoSurfaceAspectRatio(lastVideoWidth, lastVideoHeight) }
         }
@@ -493,6 +545,10 @@ class MainActivity : AppCompatActivity() {
             detector.onTouchEvent(ev)
             true
         }
+        root.setOnTouchListener { _, ev ->
+            detector.onTouchEvent(ev)
+            true
+        }
         root.addView(surfaceView, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT, Gravity.CENTER))
 
         // 2. Live Broadcast / WebVTT / CEA-608 / Teletext Subtitle Overlay
@@ -540,7 +596,7 @@ class MainActivity : AppCompatActivity() {
         root.addView(
             numericZapBadge,
             FrameLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT, Gravity.TOP or Gravity.START).apply {
-                setMargins(dp(24), dp(24), dp(24), dp(24))
+                setMargins(dp(24), dp(68), dp(24), dp(24))
             }
         )
 
@@ -566,7 +622,7 @@ class MainActivity : AppCompatActivity() {
             setPadding(dp(16), dp(16), dp(16), dp(16))
         }
 
-        val leftRail = LinearLayout(this).apply {
+        leftRail = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(14), dp(14), dp(14), dp(14))
             background = roundedCard("#D90F172A", "#26FFFFFF", dp(14))
@@ -599,7 +655,13 @@ class MainActivity : AppCompatActivity() {
         if (!isTelevision && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             actionRow1.addView(makeActionButton("PiP") { enterPip() })
         }
-        leftRail.addView(actionRow1)
+        leftRail.addView(
+            HorizontalScrollView(this).apply {
+                isHorizontalScrollBarEnabled = false
+                addView(actionRow1)
+            },
+            LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT)
+        )
 
         val actionRow2 = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -612,14 +674,20 @@ class MainActivity : AppCompatActivity() {
         val prefBtn = makeActionButton("Prefs") { showSettingsDialog() }
         mcpActionButton = null
         actionRow2.addView(prefBtn)
-        leftRail.addView(actionRow2)
+        leftRail.addView(
+            HorizontalScrollView(this).apply {
+                isHorizontalScrollBarEnabled = false
+                addView(actionRow2)
+            },
+            LinearLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT)
+        )
 
         groupListView = ListView(this).apply {
             dividerHeight = 0
         }
         leftRail.addView(groupListView, LinearLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
 
-        val rightPane = LinearLayout(this).apply {
+        rightPane = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(14), dp(14), dp(14), dp(14))
             background = roundedCard("#D90F172A", "#26FFFFFF", dp(14))
@@ -666,13 +734,9 @@ class MainActivity : AppCompatActivity() {
         }
         rightPane.addView(channelListView, LinearLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
 
-        if (guideOverlay.orientation == LinearLayout.HORIZONTAL) {
-            guideOverlay.addView(leftRail, LinearLayout.LayoutParams(dp(275), MATCH_PARENT).apply { rightMargin = dp(12) })
-            guideOverlay.addView(rightPane, LinearLayout.LayoutParams(dp(420), MATCH_PARENT))
-        } else {
-            guideOverlay.addView(leftRail, LinearLayout.LayoutParams(MATCH_PARENT, dp(220)).apply { bottomMargin = dp(10) })
-            guideOverlay.addView(rightPane, LinearLayout.LayoutParams(MATCH_PARENT, 0, 1f))
-        }
+        guideOverlay.addView(leftRail)
+        guideOverlay.addView(rightPane)
+        applyGuideOrientationLayout(resources.configuration)
 
         root.addView(guideOverlay, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
         return root
@@ -950,7 +1014,10 @@ class MainActivity : AppCompatActivity() {
         val nameIn = EditText(this).apply { hint = "Source Name (e.g. Sports IPTV)" }
         val srvIn = EditText(this).apply { hint = "http://panel.example.com:8080" }
         val userIn = EditText(this).apply { hint = "Username" }
-        val passIn = EditText(this).apply { hint = "Password" }
+        val passIn = EditText(this).apply {
+            hint = "Password"
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
+        }
         box.addView(nameIn); box.addView(srvIn); box.addView(userIn); box.addView(passIn)
 
         AlertDialog.Builder(this)
@@ -1014,6 +1081,10 @@ class MainActivity : AppCompatActivity() {
             .setPositiveButton("Done") { _, _ ->
                 server.stop()
                 lanServer = null
+            }
+            .setOnDismissListener {
+                server.stop()
+                if (lanServer === server) lanServer = null
             }
             .show()
     }
@@ -1080,7 +1151,7 @@ class MainActivity : AppCompatActivity() {
                     4 -> {
                         val next = !player.backgroundPlayOffscreen
                         player.backgroundPlayOffscreen = next
-                        runCatching { catalog.updateSettings("{\"backgroundPlayOffscreen\":$next}") }
+                        persistSettingsPatch("backgroundPlayOffscreen" to next)
                         Toast.makeText(
                             this,
                             if (next) "Off-screen background audio enabled" else "Playback will pause when off-screen",
@@ -1108,7 +1179,7 @@ class MainActivity : AppCompatActivity() {
             .setItems(labels) { _, idx ->
                 val chosen = modes[idx].first
                 player.decodeMode = chosen
-                runCatching { catalog.updateSettings("{\"decodeMode\":\"$chosen\"}") }
+                persistSettingsPatch("decodeMode" to chosen)
                 player.currentChannel?.let { ch ->
                     player.playChannel(ch, catalog.getStreams(ch.id), routeIndex = player.activeRouteIdx)
                 }
@@ -1135,7 +1206,7 @@ class MainActivity : AppCompatActivity() {
             .setItems(labels) { _, idx ->
                 val chosenCode = modes[idx].first
                 player.hdrPreference = chosenCode
-                runCatching { catalog.updateSettings("{\"hdrPreference\":\"$chosenCode\"}") }
+                persistSettingsPatch("hdrPreference" to chosenCode)
                 player.currentChannel?.let { ch ->
                     player.playChannel(ch, catalog.getStreams(ch.id), routeIndex = player.activeRouteIdx)
                 }
@@ -1181,7 +1252,7 @@ class MainActivity : AppCompatActivity() {
         val offPrefix = if (!player.subtitlesEnabled || selectedIdx < 0) "✓ " else ""
         entries.add("${offPrefix}Disable Subtitles" to {
             player.selectSubtitleTrack(-1)
-            runCatching { catalog.updateSettings("{\"subtitlesEnabled\":false}") }
+            persistSettingsPatch("subtitlesEnabled" to false)
         })
 
         if (tracksArr != null && tracksArr.length() > 0) {
@@ -1198,33 +1269,33 @@ class MainActivity : AppCompatActivity() {
                 }
                 entries.add(title to {
                     player.selectSubtitleTrack(i)
-                    runCatching { catalog.updateSettings("{\"subtitlesEnabled\":true}") }
+                    persistSettingsPatch("subtitlesEnabled" to true)
                 })
             }
         } else {
             val autoPrefix = if (player.subtitlesEnabled) "✓ " else ""
             entries.add("${autoPrefix}Enable Auto Captions (CEA-608 / Teletext / HLS WebVTT)" to {
                 player.selectSubtitleTrack(0)
-                runCatching { catalog.updateSettings("{\"subtitlesEnabled\":true}") }
+                persistSettingsPatch("subtitlesEnabled" to true)
             })
         }
 
         entries.add("Subtitle Timing: -250 ms (Current: ${player.subtitleDelayMs} ms)" to {
             val next = player.subtitleDelayMs - 250
             player.updateSubtitleDelay(next)
-            runCatching { catalog.updateSettings("{\"subtitleDelayMs\":$next}") }
+            persistSettingsPatch("subtitleDelayMs" to next)
             Toast.makeText(this, "Subtitle delay: $next ms", Toast.LENGTH_SHORT).show()
         })
         entries.add("Subtitle Timing: +250 ms (Current: ${player.subtitleDelayMs} ms)" to {
             val next = player.subtitleDelayMs + 250
             player.updateSubtitleDelay(next)
-            runCatching { catalog.updateSettings("{\"subtitleDelayMs\":$next}") }
+            persistSettingsPatch("subtitleDelayMs" to next)
             Toast.makeText(this, "Subtitle delay: $next ms", Toast.LENGTH_SHORT).show()
         })
         if (player.subtitleDelayMs != 0) {
             entries.add("Reset Subtitle Timing (0 ms)" to {
                 player.updateSubtitleDelay(0)
-                runCatching { catalog.updateSettings("{\"subtitleDelayMs\":0}") }
+                persistSettingsPatch("subtitleDelayMs" to 0)
             })
         }
         for ((sc, lbl) in listOf(0.85f to "85%", 1.0f to "100%", 1.25f to "125%", 1.5f to "150%")) {
@@ -1232,7 +1303,7 @@ class MainActivity : AppCompatActivity() {
             entries.add("${mark}Font Size: $lbl" to {
                 subtitleScale = sc
                 applySubtitleOverlayStyle()
-                runCatching { catalog.updateSettings("{\"subtitleScale\":$sc}") }
+                persistSettingsPatch("subtitleScale" to sc.toDouble())
             })
         }
 
@@ -1250,7 +1321,7 @@ class MainActivity : AppCompatActivity() {
             val next = colors[(idx + 1) % colors.size]
             subtitleColor = next.first
             applySubtitleOverlayStyle()
-            runCatching { catalog.updateSettings("{\"subtitleColor\":\"${next.first}\"}") }
+            persistSettingsPatch("subtitleColor" to next.first)
             Toast.makeText(this, "Subtitle color: ${next.second}", Toast.LENGTH_SHORT).show()
         })
 
@@ -1261,7 +1332,7 @@ class MainActivity : AppCompatActivity() {
             val next = styles[(idx + 1) % styles.size]
             subtitleStyle = next.first
             applySubtitleOverlayStyle()
-            runCatching { catalog.updateSettings("{\"subtitleStyle\":\"${next.first}\"}") }
+            persistSettingsPatch("subtitleStyle" to next.first)
             Toast.makeText(this, "Subtitle style: ${next.second}", Toast.LENGTH_SHORT).show()
         })
 
@@ -1272,14 +1343,14 @@ class MainActivity : AppCompatActivity() {
             val next = fonts[(idx + 1) % fonts.size]
             subtitleFontFamily = next.first
             applySubtitleOverlayStyle()
-            runCatching { catalog.updateSettings("{\"subtitleFontFamily\":\"${next.first}\"}") }
+            persistSettingsPatch("subtitleFontFamily" to next.first)
             Toast.makeText(this, "Subtitle font: ${next.second}", Toast.LENGTH_SHORT).show()
         })
 
         entries.add("Subtitle Bold Text: ${if (subtitleBold) "ON" else "OFF"}" to {
             subtitleBold = !subtitleBold
             applySubtitleOverlayStyle()
-            runCatching { catalog.updateSettings("{\"subtitleBold\":$subtitleBold}") }
+            persistSettingsPatch("subtitleBold" to subtitleBold)
             Toast.makeText(this, "Subtitle bold: ${if (subtitleBold) "ON" else "OFF"}", Toast.LENGTH_SHORT).show()
         })
 
@@ -1290,7 +1361,7 @@ class MainActivity : AppCompatActivity() {
             val next = opacities[(idx + 1) % opacities.size]
             subtitleBgOpacity = next.first
             applySubtitleOverlayStyle()
-            runCatching { catalog.updateSettings("{\"subtitleBgOpacity\":${next.first}}") }
+            persistSettingsPatch("subtitleBgOpacity" to next.first.toDouble())
             Toast.makeText(this, "Subtitle background opacity: ${next.second}", Toast.LENGTH_SHORT).show()
         })
 
@@ -1301,7 +1372,7 @@ class MainActivity : AppCompatActivity() {
             val next = positions[(idx + 1) % positions.size]
             subtitlePosition = next.first
             applySubtitleOverlayStyle()
-            runCatching { catalog.updateSettings("{\"subtitlePosition\":\"${next.first}\"}") }
+            persistSettingsPatch("subtitlePosition" to next.first)
             Toast.makeText(this, "Subtitle position: ${next.second}", Toast.LENGTH_SHORT).show()
         })
 
@@ -1560,7 +1631,7 @@ class MainActivity : AppCompatActivity() {
                 "Status: Stopped (port $mcpConfiguredPort)"
             }
             val authLine = if (authEnabled || mcpAllowLan) {
-                "\nBearer Auth: REQUIRED\nToken: ${currentToken.ifEmpty { "(auto-generated on start)" }}"
+                "\nBearer Auth: REQUIRED\nToken: ${maskSecretToken(currentToken)}"
             } else {
                 "\nBearer Auth: Optional (loopback only)"
             }
@@ -1593,7 +1664,7 @@ class MainActivity : AppCompatActivity() {
 
         authCheck.setOnCheckedChangeListener { _, reqAuth ->
             authEnabled = reqAuth
-            runCatching { catalog.updateSettings("{\"mcpAuthEnabled\":$reqAuth}") }
+            persistSettingsPatch("mcpAuthEnabled" to reqAuth)
             currentToken = runCatching { catalog.getRawSettingsJson().optString("mcpAuthToken", currentToken) }.getOrDefault(currentToken)
             refreshLabels()
         }
@@ -1602,7 +1673,7 @@ class MainActivity : AppCompatActivity() {
             mcpAllowLan = allowLan
             authCheck.isEnabled = !allowLan
             if (allowLan) authCheck.isChecked = true
-            runCatching { catalog.updateSettings("{\"mcpAllowLan\":$allowLan}") }
+            persistSettingsPatch("mcpAllowLan" to allowLan)
             currentToken = runCatching { catalog.getRawSettingsJson().optString("mcpAuthToken", currentToken) }.getOrDefault(currentToken)
             if (catalog.isMcpRunning) {
                 setMcpServerEnabled(true, persist = true)
@@ -1629,7 +1700,7 @@ class MainActivity : AppCompatActivity() {
                 Toast.makeText(this, "Copied MCP details", Toast.LENGTH_SHORT).show()
             }
             .setNegativeButton("Rotate Token") { _, _ ->
-                runCatching { catalog.updateSettings("{\"regenerateMcpAuthToken\":true}") }
+                persistSettingsPatch("regenerateMcpAuthToken" to true)
                 Toast.makeText(this, "Rotated MCP Bearer token", Toast.LENGTH_SHORT).show()
             }
             .setPositiveButton("Done", null)
@@ -1643,9 +1714,7 @@ class MainActivity : AppCompatActivity() {
             if (ok) {
                 mcpActionButton?.text = "MCP ●"
                 if (persist) {
-                    runCatching {
-                        catalog.updateSettings("{\"mcpEnabled\":true,\"mcpAllowLan\":$mcpAllowLan}")
-                    }
+                    persistSettingsPatch("mcpEnabled" to true, "mcpAllowLan" to mcpAllowLan)
                 }
                 pushMcpStatus()
                 mainHandler.postDelayed(mcpPollRunnable, 250L)
@@ -1657,7 +1726,7 @@ class MainActivity : AppCompatActivity() {
             catalog.stopMcpServer()
             mcpActionButton?.text = "MCP"
             if (persist) {
-                runCatching { catalog.updateSettings("{\"mcpEnabled\":false}") }
+                persistSettingsPatch("mcpEnabled" to false)
             }
         }
     }
@@ -1751,18 +1820,14 @@ class MainActivity : AppCompatActivity() {
                 "set_options" -> {
                     var requiresRestart = false
                     if (obj.has("enginePreference") && !obj.isNull("enginePreference")) {
-                        player.engineMode = when (obj.optString("enginePreference").lowercase(Locale.US)) {
-                            "rust", "force_rust" -> HybridAndroidPlayer.EngineMode.FORCE_RUST
-                            "native_fallback", "exoplayer" -> HybridAndroidPlayer.EngineMode.FORCE_EXOPLAYER
-                            else -> HybridAndroidPlayer.EngineMode.AUTO_HYBRID
-                        }
+                        player.engineMode = engineModeFromPreference(obj.optString("enginePreference"))
                         requiresRestart = true
                     }
                     if (obj.has("hdrPreference") && !obj.isNull("hdrPreference")) {
                         val hdrPref = obj.optString("hdrPreference", "auto").lowercase(Locale.US)
                         if (hdrPref.isNotEmpty() && hdrPref != player.hdrPreference) {
                             player.hdrPreference = hdrPref
-                            runCatching { catalog.updateSettings("{\"hdrPreference\":\"$hdrPref\"}") }
+                            persistSettingsPatch("hdrPreference" to hdrPref)
                             requiresRestart = true
                         }
                     }
@@ -1770,19 +1835,19 @@ class MainActivity : AppCompatActivity() {
                         val dec = obj.optString("decodeMode", "auto").lowercase(Locale.US)
                         if (dec.isNotEmpty() && dec != player.decodeMode) {
                             player.decodeMode = dec
-                            runCatching { catalog.updateSettings("{\"decodeMode\":\"$dec\"}") }
+                            persistSettingsPatch("decodeMode" to dec)
                             requiresRestart = true
                         }
                     }
                     if (obj.has("backgroundPlayOffscreen") && !obj.isNull("backgroundPlayOffscreen")) {
                         val bg = obj.optBoolean("backgroundPlayOffscreen", true)
                         player.backgroundPlayOffscreen = bg
-                        runCatching { catalog.updateSettings("{\"backgroundPlayOffscreen\":$bg}") }
+                        persistSettingsPatch("backgroundPlayOffscreen" to bg)
                     }
                     if (obj.has("subtitlesEnabled") && !obj.isNull("subtitlesEnabled")) {
                         val subOn = obj.optBoolean("subtitlesEnabled", true)
                         player.setSubtitlesActive(subOn)
-                        runCatching { catalog.updateSettings("{\"subtitlesEnabled\":$subOn}") }
+                        persistSettingsPatch("subtitlesEnabled" to subOn)
                     }
                     if (obj.has("subtitleTrackIndex") && !obj.isNull("subtitleTrackIndex")) {
                         player.selectSubtitleTrack(obj.optInt("subtitleTrackIndex", -1))
@@ -1790,7 +1855,7 @@ class MainActivity : AppCompatActivity() {
                     if (obj.has("subtitleDelayMs") && !obj.isNull("subtitleDelayMs")) {
                         val d = obj.optInt("subtitleDelayMs", 0)
                         player.updateSubtitleDelay(d)
-                        runCatching { catalog.updateSettings("{\"subtitleDelayMs\":$d}") }
+                        persistSettingsPatch("subtitleDelayMs" to d)
                     }
                     if (obj.has("audioTrackIndex") && !obj.isNull("audioTrackIndex")) {
                         player.selectAudioTrack(obj.optInt("audioTrackIndex", 0).coerceAtLeast(0))
@@ -1872,12 +1937,19 @@ class MainActivity : AppCompatActivity() {
                 "apply_settings" -> {
                     val st = obj.optJSONObject("settings")
                     if (st != null) {
+                        var subStyleDirty = false
                         player.volumeLevel = st.optDouble("defaultVolume", player.volumeLevel.toDouble()).toFloat()
+                        if (st.has("enginePreference") && !st.isNull("enginePreference")) {
+                            player.engineMode = engineModeFromPreference(st.optString("enginePreference", "auto"))
+                        }
                         if (st.has("hdrPreference") && !st.isNull("hdrPreference")) {
                             player.hdrPreference = st.optString("hdrPreference", player.hdrPreference)
                         }
                         if (st.has("decodeMode") && !st.isNull("decodeMode")) {
                             player.decodeMode = st.optString("decodeMode", player.decodeMode)
+                        }
+                        if (st.has("audioOutputMode") && !st.isNull("audioOutputMode")) {
+                            player.audioOutputMode = st.optString("audioOutputMode", player.audioOutputMode)
                         }
                         player.backgroundPlayOffscreen = st.optBoolean("backgroundPlayOffscreen", player.backgroundPlayOffscreen)
                         if (st.has("subtitlesEnabled")) {
@@ -1888,10 +1960,33 @@ class MainActivity : AppCompatActivity() {
                         }
                         if (st.has("subtitleScale")) {
                             subtitleScale = st.optDouble("subtitleScale", subtitleScale.toDouble()).toFloat()
-                            applySubtitleOverlayStyle()
+                            subStyleDirty = true
                         }
                         if (st.has("subtitleBgOpacity")) {
                             subtitleBgOpacity = st.optDouble("subtitleBgOpacity", subtitleBgOpacity.toDouble()).toFloat()
+                            subStyleDirty = true
+                        }
+                        if (st.has("subtitleColor") && !st.isNull("subtitleColor")) {
+                            subtitleColor = st.optString("subtitleColor", subtitleColor).ifBlank { "#FFFFFF" }
+                            subStyleDirty = true
+                        }
+                        if (st.has("subtitleStyle") && !st.isNull("subtitleStyle")) {
+                            subtitleStyle = st.optString("subtitleStyle", subtitleStyle).ifBlank { "boxed" }
+                            subStyleDirty = true
+                        }
+                        if (st.has("subtitleFontFamily") && !st.isNull("subtitleFontFamily")) {
+                            subtitleFontFamily = st.optString("subtitleFontFamily", subtitleFontFamily).ifBlank { "system" }
+                            subStyleDirty = true
+                        }
+                        if (st.has("subtitleBold")) {
+                            subtitleBold = st.optBoolean("subtitleBold", subtitleBold)
+                            subStyleDirty = true
+                        }
+                        if (st.has("subtitlePosition") && !st.isNull("subtitlePosition")) {
+                            subtitlePosition = st.optString("subtitlePosition", subtitlePosition).ifBlank { "bottom" }
+                            subStyleDirty = true
+                        }
+                        if (subStyleDirty) {
                             applySubtitleOverlayStyle()
                         }
                         player.ipStackMode = st.optString("ipStackMode", player.ipStackMode)
@@ -1957,7 +2052,10 @@ class MainActivity : AppCompatActivity() {
                         activeUserAgent = null, activeReferer = null, streamCount = 1
                     )
                     player.playChannel(ch, listOf(StreamRoute(0, url, "Direct", null, null)))
-                    if (isTelevision) isGuideVisible = false
+                    if (isTelevision) {
+                        isGuideVisible = false
+                        guideOverlay.visibility = View.GONE
+                    }
                 }
             }
             .setNeutralButton("Add URL/Path") { _, _ ->
@@ -2008,7 +2106,9 @@ class MainActivity : AppCompatActivity() {
                 if (lines.isEmpty()) setMessage("Import a playlist and sync XMLTV EPG to view the TV Guide.")
                 else setItems(lines) { _, which ->
                     val chId = rows.getJSONObject(which).getJSONObject("channel").optLong("id")
-                    channels.firstOrNull { it.id == chId }?.let { playChannel(it, hideGuideOnSelect = isTelevision) }
+                    val target = channels.firstOrNull { it.id == chId }
+                        ?: catalog.listChannels().firstOrNull { it.id == chId }
+                    target?.let { playChannel(it, hideGuideOnSelect = isTelevision) }
                 }
             }
             .setNegativeButton("Close", null)
@@ -2046,7 +2146,10 @@ class MainActivity : AppCompatActivity() {
                 val nameEt = EditText(this).apply { hint = "Display Name" }
                 val urlEt = EditText(this).apply { hint = "Endpoint URL or mounted path" }
                 val userEt = EditText(this).apply { hint = "Username (optional)" }
-                val tokenEt = EditText(this).apply { hint = "Password / API Token / OAuth Token" }
+                val tokenEt = EditText(this).apply {
+                    hint = "Password / API Token / OAuth Token"
+                    inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
+                }
                 listOf(protoEt, nameEt, urlEt, userEt, tokenEt).forEach { form.addView(it) }
                 AlertDialog.Builder(this)
                     .setTitle("Add Server or Cloud Drive")
@@ -2140,20 +2243,24 @@ class MainActivity : AppCompatActivity() {
                         val modes = listOf("dark_cinema", "amoled_black", "light", "system")
                         val cur = st.optString("themeMode", "dark_cinema")
                         val next = modes[(modes.indexOf(cur) + 1) % modes.size]
-                        catalog.updateSettings("{\"themeMode\":\"$next\"}")
+                        persistSettingsPatch("themeMode" to next)
                         Toast.makeText(this, "Theme: $next", Toast.LENGTH_SHORT).show()
                     }
                     7 -> {
                         val engines = listOf("auto", "rust", "native_fallback", "mpv")
                         val cur = st.optString("enginePreference", "auto")
                         val next = engines[(engines.indexOf(cur) + 1) % engines.size]
-                        catalog.updateSettings("{\"enginePreference\":\"$next\"}")
+                        player.engineMode = engineModeFromPreference(next)
+                        persistSettingsPatch("enginePreference" to next)
+                        player.currentChannel?.let { ch ->
+                            player.playChannel(ch, catalog.getStreams(ch.id), routeIndex = player.activeRouteIdx)
+                        }
                         Toast.makeText(this, "Engine: $next", Toast.LENGTH_SHORT).show()
                     }
                     8 -> {
                         val nv = !player.backgroundPlayOffscreen
                         player.backgroundPlayOffscreen = nv
-                        catalog.updateSettings("{\"backgroundPlayOffscreen\":$nv}")
+                        persistSettingsPatch("backgroundPlayOffscreen" to nv)
                         Toast.makeText(this, "Background Play: ${if (nv) "ON" else "OFF"}", Toast.LENGTH_SHORT).show()
                     }
                     9 -> if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && !isTelevision) enterPip()
@@ -2162,37 +2269,40 @@ class MainActivity : AppCompatActivity() {
                         val cur = st.optString("audioOutputMode", "auto")
                         val next = modes[(modes.indexOf(cur) + 1) % modes.size]
                         player.audioOutputMode = next
-                        catalog.updateSettings("{\"audioOutputMode\":\"$next\"}")
+                        persistSettingsPatch("audioOutputMode" to next)
                         Toast.makeText(this, "Audio Output: $next", Toast.LENGTH_SHORT).show()
                     }
                     11 -> {
                         val modes = listOf("off", "lanczos", "ai_cas")
                         val cur = st.optString("upscalingMode", "off")
                         val next = modes[(modes.indexOf(cur) + 1) % modes.size]
-                        catalog.updateSettings("{\"upscalingMode\":\"$next\"}")
+                        persistSettingsPatch("upscalingMode" to next)
                         Toast.makeText(this, "Upscaling: $next", Toast.LENGTH_SHORT).show()
                     }
                     12 -> {
                         val nv = !st.optBoolean("previewEnabled", true)
-                        catalog.updateSettings("{\"previewEnabled\":$nv,\"liveSnapshotsEnabled\":$nv}")
+                        persistSettingsPatch("previewEnabled" to nv, "liveSnapshotsEnabled" to nv)
                         Toast.makeText(this, "Preview: ${if (nv) "ON" else "OFF"}", Toast.LENGTH_SHORT).show()
                     }
                     13 -> {
                         val modes = listOf("off", "button", "auto")
                         val cur = st.optString("skipIntroMode", "button")
                         val next = modes[(modes.indexOf(cur) + 1) % modes.size]
-                        catalog.updateSettings("{\"skipIntroMode\":\"$next\"}")
+                        persistSettingsPatch("skipIntroMode" to next)
                         Toast.makeText(this, "Skip Intros: $next", Toast.LENGTH_SHORT).show()
                     }
                     14 -> {
-                        val et = EditText(this).apply { hint = "Enter 4-digit PIN (blank clears)" }
+                        val et = EditText(this).apply {
+                            hint = "Enter 4-digit PIN (blank clears)"
+                            inputType = InputType.TYPE_CLASS_NUMBER or InputType.TYPE_NUMBER_VARIATION_PASSWORD
+                        }
                         AlertDialog.Builder(this)
                             .setTitle("Parental PIN")
                             .setView(et)
                             .setPositiveButton("Save") { _, _ ->
                                 val pin = et.text.toString().trim()
                                 catalog.setParentalPin(pin)
-                                catalog.updateSettings("{\"parentalControlsEnabled\":${pin.isNotEmpty()}}")
+                                persistSettingsPatch("parentalControlsEnabled" to pin.isNotEmpty())
                                 Toast.makeText(this, "Parental PIN updated", Toast.LENGTH_SHORT).show()
                             }
                             .setNegativeButton("Cancel", null)
@@ -2206,6 +2316,7 @@ class MainActivity : AppCompatActivity() {
                         val msg = runCatching { catalog.pullCloudSync() }.getOrElse { it.message ?: "Sync failed" }
                         withContext(Dispatchers.Main) {
                             Toast.makeText(this@MainActivity, msg, Toast.LENGTH_LONG).show()
+                            applyPersistedSettingsToRuntime()
                             reloadCatalogAndUi()
                         }
                     }

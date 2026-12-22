@@ -255,6 +255,67 @@ impl AppSettings {
         out.push_str(&self.send_to_tv_port.to_string());
         out.push('}');
     }
+
+    /// Serializes settings for untrusted/remote consumers (MCP tools/resources) with secrets redacted.
+    pub fn to_json_redacted(&self, out: &mut String) {
+        let mut copy = self.clone();
+        copy.mcp_auth_token = copy.mcp_auth_token.as_deref().map(mask_secret_token);
+        copy.proxy_url = copy.proxy_url.as_deref().map(redact_url_credentials);
+        copy.tmdb_api_key = copy.tmdb_api_key.as_deref().map(|_| "[REDACTED]".to_string());
+        copy.opensubtitles_api_key = copy
+            .opensubtitles_api_key
+            .as_deref()
+            .map(|_| "[REDACTED]".to_string());
+        copy.trakt_client_id = copy
+            .trakt_client_id
+            .as_deref()
+            .map(|_| "[REDACTED]".to_string());
+        copy.trakt_access_token = copy
+            .trakt_access_token
+            .as_deref()
+            .map(|_| "[REDACTED]".to_string());
+        copy.cloud_sync_password = copy
+            .cloud_sync_password
+            .as_deref()
+            .map(|_| "[REDACTED]".to_string());
+        copy.to_json(out);
+    }
+}
+
+/// Masks a bearer token or secret for display/logging, keeping only a short non-sensitive prefix/suffix.
+pub fn mask_secret_token(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let chars: Vec<char> = trimmed.chars().collect();
+    if chars.len() <= 8 {
+        return "••••••••".to_string();
+    }
+    let prefix: String = chars.iter().take(4).collect();
+    let suffix: String = chars[chars.len() - 4..].iter().collect();
+    format!("{}••••{}", prefix, suffix)
+}
+
+/// Strips embedded `user:pass@` credentials from a URL (e.g. proxy URL) for safe UI/status display.
+pub fn redact_url_credentials(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let Some(scheme_idx) = trimmed.find("://") else {
+        return trimmed.to_string();
+    };
+    let after_scheme = &trimmed[scheme_idx + 3..];
+    let authority_end = after_scheme
+        .find(['/', '?', '#'])
+        .unwrap_or(after_scheme.len());
+    let authority = &after_scheme[..authority_end];
+    let Some(at_idx) = authority.rfind('@') else {
+        return trimmed.to_string();
+    };
+    format!(
+        "{}://••••@{}",
+        &trimmed[..scheme_idx],
+        &after_scheme[at_idx + 1..]
+    )
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

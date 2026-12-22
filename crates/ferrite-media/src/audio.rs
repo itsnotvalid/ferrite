@@ -487,6 +487,9 @@ impl BroadcastAudioFramer {
                 continue;
             }
 
+            if state.sample_rate == 0 {
+                continue;
+            }
             let new_format = self.update_format_if_changed(AudioFormat {
                 codec: state.codec,
                 sample_rate: state.sample_rate,
@@ -495,15 +498,16 @@ impl BroadcastAudioFramer {
                 samples_per_frame: state.samples_per_frame,
                 magic_cookie: state.asc_bytes,
             });
-            let pts_offset_90k = (samples_accum * 90_000) / i64::from(state.sample_rate);
+            let pts_offset_90k =
+                samples_accum.saturating_mul(90_000) / i64::from(state.sample_rate);
             frames.push(NormalizedAudioFrame {
                 codec: state.codec,
                 data: raw_au,
-                pts_90k: base_pts_90k + pts_offset_90k,
+                pts_90k: base_pts_90k.saturating_add(pts_offset_90k),
                 sample_count: state.samples_per_frame,
                 new_format,
             });
-            samples_accum += i64::from(state.samples_per_frame);
+            samples_accum = samples_accum.saturating_add(i64::from(state.samples_per_frame));
         }
 
         frames
@@ -1281,7 +1285,7 @@ fn read_asc_aot(br: &mut BitReader<'_>) -> Option<u8> {
 fn read_asc_freq(br: &mut BitReader<'_>) -> Option<u32> {
     let idx = br.read_bits(4)? as usize;
     if idx == 15 {
-        br.read_bits(24)
+        br.read_bits(24).filter(|&hz| hz > 0)
     } else {
         ADTS_SAMPLE_RATES.get(idx).copied()
     }

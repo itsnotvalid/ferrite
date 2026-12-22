@@ -1150,4 +1150,34 @@ mod tests {
         assert_eq!(meta.duration_ms, Some(1000));
         assert_eq!(meta.tracks.len(), 1);
     }
+
+    #[test]
+    fn media_demuxer_security_regression_guards() {
+        // 1. FLV oversized data_offset (> 1 MiB) must trigger fallback instead of unbounded buffering
+        let mut flv = FlvDemuxer::new();
+        let malicious_hdr: [u8; 13] = [
+            b'F', b'L', b'V', 0x01, 0x05, // FLV v1 audio+video
+            0x7F, 0xFF, 0xFF, 0xFF,       // huge 2 GiB data_offset
+            0x00, 0x00, 0x00, 0x00,
+        ];
+        let events = flv.push_bytes(&malicious_hdr);
+        assert!(
+            events.iter().any(|ev| matches!(ev, PipelineEvent::FallbackToNativePlayer(_))),
+            "FlvDemuxer must reject oversized data_offset"
+        );
+
+        // 2. LATM zero sample rate must not panic (divide-by-zero guard)
+        let mut audio_framer = BroadcastAudioFramer::new();
+        let latm_zero_hz = [0x56, 0xE0, 0x06, 0x20, 0x00, 0x17, 0x80, 0x00, 0x00, 0x00];
+        let frames = audio_framer.push_latm_loas_pes(&latm_zero_hz, 90_000);
+        assert!(frames.is_empty());
+
+        // 3. Deeply nested EBML Master elements must terminate cleanly without stack overflow
+        let mut deep_ebml = vec![0x1A, 0x45, 0xDF, 0xA3, 0x80]; // EBML header
+        for _ in 0..80 {
+            deep_ebml.extend_from_slice(&[0x10, 0x43, 0xA7, 0x70, 0xFF]);
+        }
+        let meta = inspect_container_bytes(&deep_ebml, Some("mkv"));
+        assert!(meta.map_or(true, |m| m.chapters.is_empty()));
+    }
 }

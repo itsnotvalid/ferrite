@@ -341,6 +341,25 @@ pub fn trigger_plugin_action(
                     plugin.name
                 ));
             }
+            let parsed = crate::network::ParsedHttpUrl::parse(&action.action_target)?;
+            let bare_host = parsed.host.trim_matches(['[', ']']).to_ascii_lowercase();
+            let blocked_host = bare_host == "localhost"
+                || bare_host.ends_with(".localhost")
+                || bare_host
+                    .parse::<std::net::IpAddr>()
+                    .is_ok_and(|ip| match ip {
+                        std::net::IpAddr::V4(v4) => {
+                            v4.is_loopback() || v4.is_link_local() || v4.is_unspecified()
+                        }
+                        std::net::IpAddr::V6(v6) => {
+                            v6.is_loopback()
+                                || v6.is_unspecified()
+                                || (v6.segments()[0] & 0xffc0) == 0xfe80
+                        }
+                    });
+            if blocked_host {
+                return Err("Plugin webhook blocked for loopback/link-local target".to_string());
+            }
             let policy = store.get_settings().map_err(|e| e.to_string())?.network_policy();
             let req = HttpRequestSpec {
                 method: "POST".to_string(),

@@ -846,6 +846,13 @@ fn parse_ebml_tracks(bytes: &[u8], meta: &mut ContainerMetadata) {
 }
 
 fn parse_ebml_chapters(bytes: &[u8], meta: &mut ContainerMetadata) {
+    parse_ebml_chapters_depth(bytes, meta, 0);
+}
+
+fn parse_ebml_chapters_depth(bytes: &[u8], meta: &mut ContainerMetadata, depth: usize) {
+    if depth >= 32 {
+        return;
+    }
     let mut pos = 0usize;
     while pos < bytes.len() {
         let Some((id, id_len)) = read_ebml_id(&bytes[pos..]) else {
@@ -857,7 +864,7 @@ fn parse_ebml_chapters(bytes: &[u8], meta: &mut ContainerMetadata) {
         let s = pos + id_len + sz_len;
         let e = s.saturating_add(sz as usize).min(bytes.len());
         match id {
-            0x45B9 => parse_ebml_chapters(&bytes[s..e], meta), // EditionEntry
+            0x45B9 => parse_ebml_chapters_depth(&bytes[s..e], meta, depth + 1), // EditionEntry
             0xB6 => {
                 // ChapterAtom
                 let atom = &bytes[s..e];
@@ -1048,7 +1055,11 @@ fn parse_bmff_boxes(bytes: &[u8], meta: &mut ContainerMetadata, depth: u8) {
             break;
         }
         let body_start = pos + hdr_len;
-        let box_end = pos.saturating_add(box_len as usize).min(bytes.len());
+        let box_len_usize = usize::try_from(box_len).unwrap_or(bytes.len());
+        let box_end = pos.saturating_add(box_len_usize).min(bytes.len());
+        if box_end < body_start {
+            break;
+        }
         let body = &bytes[body_start..box_end];
 
         match btype {
@@ -1065,18 +1076,18 @@ fn parse_bmff_boxes(bytes: &[u8], meta: &mut ContainerMetadata, depth: u8) {
             b"mvhd" if body.len() >= 20 => {
                 let version = body[0];
                 if version == 0 && body.len() >= 20 {
-                    let timescale = u32::from_be_bytes([body[12], body[13], body[14], body[15]]) as u64;
-                    let duration = u32::from_be_bytes([body[16], body[17], body[18], body[19]]) as u64;
+                    let timescale = u32::from_be_bytes([body[12], body[13], body[14], body[15]]) as u128;
+                    let duration = u32::from_be_bytes([body[16], body[17], body[18], body[19]]) as u128;
                     if timescale > 0 && duration > 0 {
-                        meta.duration_ms = Some((duration * 1000) / timescale);
+                        meta.duration_ms = Some(((duration * 1000) / timescale).min(u64::MAX as u128) as u64);
                     }
                 } else if version == 1 && body.len() >= 32 {
-                    let timescale = u32::from_be_bytes([body[20], body[21], body[22], body[23]]) as u64;
+                    let timescale = u32::from_be_bytes([body[20], body[21], body[22], body[23]]) as u128;
                     let duration = u64::from_be_bytes([
                         body[24], body[25], body[26], body[27], body[28], body[29], body[30], body[31],
-                    ]);
+                    ]) as u128;
                     if timescale > 0 && duration > 0 {
-                        meta.duration_ms = Some((duration * 1000) / timescale);
+                        meta.duration_ms = Some(((duration * 1000) / timescale).min(u64::MAX as u128) as u64);
                     }
                 }
             }

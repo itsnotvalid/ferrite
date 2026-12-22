@@ -62,6 +62,9 @@ pub struct GtkApi {
     pub gtk_window_present: unsafe extern "C" fn(*mut GtkWidget),
     pub gtk_window_fullscreen: unsafe extern "C" fn(*mut GtkWidget),
     pub gtk_window_unfullscreen: unsafe extern "C" fn(*mut GtkWidget),
+    pub gtk_window_is_fullscreen: Option<unsafe extern "C" fn(*mut GtkWidget) -> c_int>,
+    pub gtk_event_controller_key_new: Option<unsafe extern "C" fn() -> *mut c_void>,
+    pub gtk_widget_add_controller: Option<unsafe extern "C" fn(*mut GtkWidget, *mut c_void)>,
 
     pub gdk_display_get_default: unsafe extern "C" fn() -> *mut c_void,
     pub gtk_css_provider_new: unsafe extern "C" fn() -> *mut c_void,
@@ -96,6 +99,8 @@ pub struct GtkApi {
     pub gtk_label_new: unsafe extern "C" fn(*const c_char) -> *mut GtkWidget,
     pub gtk_label_set_text: unsafe extern "C" fn(*mut GtkWidget, *const c_char),
     pub gtk_label_set_xalign: unsafe extern "C" fn(*mut GtkWidget, f32),
+    pub gtk_label_set_ellipsize: Option<unsafe extern "C" fn(*mut GtkWidget, c_int)>,
+    pub gtk_label_set_wrap: Option<unsafe extern "C" fn(*mut GtkWidget, c_int)>,
 
     pub gtk_entry_new: unsafe extern "C" fn() -> *mut GtkWidget,
     pub gtk_entry_set_placeholder_text: unsafe extern "C" fn(*mut GtkWidget, *const c_char),
@@ -135,6 +140,9 @@ impl GtkApi {
                     gtk_window_present: gtk.sym("gtk_window_present")?,
                     gtk_window_fullscreen: gtk.sym("gtk_window_fullscreen")?,
                     gtk_window_unfullscreen: gtk.sym("gtk_window_unfullscreen")?,
+                    gtk_window_is_fullscreen: gtk.sym("gtk_window_is_fullscreen").ok(),
+                    gtk_event_controller_key_new: gtk.sym("gtk_event_controller_key_new").ok(),
+                    gtk_widget_add_controller: gtk.sym("gtk_widget_add_controller").ok(),
 
                     gdk_display_get_default: gtk.sym("gdk_display_get_default")?,
                     gtk_css_provider_new: gtk.sym("gtk_css_provider_new")?,
@@ -169,6 +177,8 @@ impl GtkApi {
                     gtk_label_new: gtk.sym("gtk_label_new")?,
                     gtk_label_set_text: gtk.sym("gtk_label_set_text")?,
                     gtk_label_set_xalign: gtk.sym("gtk_label_set_xalign")?,
+                    gtk_label_set_ellipsize: gtk.sym("gtk_label_set_ellipsize").ok(),
+                    gtk_label_set_wrap: gtk.sym("gtk_label_set_wrap").ok(),
 
                     gtk_entry_new: gtk.sym("gtk_entry_new")?,
                     gtk_entry_set_placeholder_text: gtk.sym("gtk_entry_set_placeholder_text")?,
@@ -241,6 +251,7 @@ fn build_theme_and_subtitle_css(ctx: &LinuxGuiContext) -> String {
         _ => "sans-serif",
     };
     let alpha = ctx.subtitle_bg_opacity.clamp(0.0, 1.0);
+    let safe_col = ferrite_core::normalize_subtitle_color(&ctx.subtitle_color);
     let (bg_css, shadow_css, pad_css) = match ctx.subtitle_style.as_str() {
         "outline" => (
             "background-color: transparent;".to_string(),
@@ -264,8 +275,7 @@ fn build_theme_and_subtitle_css(ctx: &LinuxGuiContext) -> String {
         ),
     };
     format!(
-        "{base}\n.subtitlelabel {{ {bg_css} color: {col}; font-family: {font_fam}; font-weight: {weight}; font-size: {font_px}px; {shadow_css} {pad_css} }}\n",
-        col = ctx.subtitle_color
+        "{base}\n.subtitlelabel {{ {bg_css} color: {safe_col}; font-family: {font_fam}; font-weight: {weight}; font-size: {font_px}px; {shadow_css} {pad_css} }}\n"
     )
 }
 
@@ -668,9 +678,82 @@ unsafe fn make_btn(
     btn
 }
 
+unsafe fn sync_linux_fullscreen_chrome(gtk: &GtkApi, ctx: &mut LinuxGuiContext, is_fs: bool) {
+    ctx.is_fullscreen = is_fs;
+    if is_fs {
+        ctx.pip_compact_active = false;
+    }
+    let chrome_vis = if is_fs || ctx.pip_compact_active { 0 } else { 1 };
+    if !ctx.tab_bar_box.is_null() {
+        (gtk.gtk_widget_set_visible)(ctx.tab_bar_box, chrome_vis);
+    }
+    if !ctx.sidebar_box.is_null() {
+        (gtk.gtk_widget_set_visible)(ctx.sidebar_box, chrome_vis);
+    }
+    if !ctx.chan_col_box.is_null() {
+        (gtk.gtk_widget_set_visible)(ctx.chan_col_box, chrome_vis);
+    }
+    if !ctx.epg_box.is_null() {
+        (gtk.gtk_widget_set_visible)(ctx.epg_box, chrome_vis);
+    }
+    if !ctx.fullscreen_btn.is_null() {
+        let lbl = if is_fs { "Exit Full Screen" } else { "Full Screen" };
+        if let Ok(cs) = CString::new(lbl) {
+            (gtk.gtk_button_set_label)(ctx.fullscreen_btn, cs.as_ptr());
+        }
+    }
+}
+
+unsafe extern "C" fn on_window_fullscreened_notify(
+    win: *mut GtkWidget,
+    _pspec: *mut c_void,
+    user_data: *mut c_void,
+) {
+    let Ok(gtk) = GtkApi::get() else { return };
+    let ctx = &mut *(user_data as *mut LinuxGuiContext);
+    if let Some(is_fs_fn) = gtk.gtk_window_is_fullscreen {
+        let is_fs = is_fs_fn(win) != 0;
+        if ctx.is_fullscreen != is_fs {
+            sync_linux_fullscreen_chrome(gtk, ctx, is_fs);
+        }
+    }
+}
+
+unsafe extern "C" fn on_window_key_pressed(
+    _ctrl: *mut c_void,
+    keyval: c_uint,
+    _keycode: c_uint,
+    _state: c_uint,
+    user_data: *mut c_void,
+) -> c_int {
+    const GDK_KEY_ESCAPE: c_uint = 0xff1b;
+    const GDK_KEY_F11: c_uint = 0xffc8;
+    let Ok(gtk) = GtkApi::get() else { return 0 };
+    let ctx = &mut *(user_data as *mut LinuxGuiContext);
+    if keyval == GDK_KEY_ESCAPE {
+        if ctx.is_fullscreen {
+            on_fullscreen_toggle_clicked(ptr::null_mut(), user_data);
+            return 1;
+        }
+        if ctx.pip_compact_active {
+            on_pip_toggle_clicked(ptr::null_mut(), user_data);
+            return 1;
+        }
+    } else if keyval == GDK_KEY_F11 {
+        on_fullscreen_toggle_clicked(ptr::null_mut(), user_data);
+        return 1;
+    }
+    let _ = gtk;
+    0
+}
+
 unsafe extern "C" fn on_app_activate(app: *mut GtkApplication, user_data: *mut c_void) {
     let Ok(gtk) = GtkApi::get() else { return };
     let ctx = &mut *(user_data as *mut LinuxGuiContext);
+    if !ctx.main_window.is_null() {
+        (gtk.gtk_window_present)(ctx.main_window);
+        return;
+    }
 
     let display = (gtk.gdk_display_get_default)();
     if !display.is_null() {
@@ -689,6 +772,30 @@ unsafe extern "C" fn on_app_activate(app: *mut GtkApplication, user_data: *mut c
     let title = CString::new("Ferrite — Universal Media & IPTV Player").unwrap();
     (gtk.gtk_window_set_title)(win, title.as_ptr());
     (gtk.gtk_window_set_default_size)(win, 1440, 840);
+    (gtk.g_signal_connect_data)(
+        win as *mut c_void,
+        CString::new("notify::fullscreened").unwrap().as_ptr(),
+        on_window_fullscreened_notify as *const c_void,
+        user_data,
+        ptr::null(),
+        0,
+    );
+    if let (Some(new_key_ctrl), Some(add_ctrl)) =
+        (gtk.gtk_event_controller_key_new, gtk.gtk_widget_add_controller)
+    {
+        let key_ctrl = new_key_ctrl();
+        if !key_ctrl.is_null() {
+            (gtk.g_signal_connect_data)(
+                key_ctrl,
+                CString::new("key-pressed").unwrap().as_ptr(),
+                on_window_key_pressed as *const c_void,
+                user_data,
+                ptr::null(),
+                0,
+            );
+            add_ctrl(win, key_ctrl);
+        }
+    }
 
     let root_vbox = (gtk.gtk_box_new)(GTK_ORIENTATION_VERTICAL, 0);
 
@@ -800,6 +907,9 @@ unsafe extern "C" fn on_app_activate(app: *mut GtkApplication, user_data: *mut c
             .as_ptr(),
     );
     (gtk.gtk_label_set_xalign)(hud_lbl, 0.0);
+    if let Some(ellipsize) = gtk.gtk_label_set_ellipsize {
+        ellipsize(hud_lbl, 3); // PANGO_ELLIPSIZE_END
+    }
     add_class(gtk, hud_lbl, "hudlabel");
     (gtk.gtk_widget_set_visible)(hud_lbl, if ctx.show_hud { 1 } else { 0 });
     ctx.hud_label = hud_lbl;
@@ -821,6 +931,9 @@ unsafe extern "C" fn on_app_activate(app: *mut GtkApplication, user_data: *mut c
 
     let sub_lbl = (gtk.gtk_label_new)(CString::new("").unwrap().as_ptr());
     add_class(gtk, sub_lbl, "subtitlelabel");
+    if let Some(wrap) = gtk.gtk_label_set_wrap {
+        wrap(sub_lbl, 1);
+    }
     (gtk.gtk_widget_set_halign)(sub_lbl, GTK_ALIGN_CENTER);
     (gtk.gtk_widget_set_valign)(sub_lbl, GTK_ALIGN_END);
     (gtk.gtk_widget_set_margin_bottom)(sub_lbl, 28);
@@ -853,6 +966,9 @@ unsafe extern "C" fn on_app_activate(app: *mut GtkApplication, user_data: *mut c
             .as_ptr(),
     );
     (gtk.gtk_label_set_xalign)(now_lbl, 0.0);
+    if let Some(ellipsize) = gtk.gtk_label_set_ellipsize {
+        ellipsize(now_lbl, 3); // PANGO_ELLIPSIZE_END
+    }
     (gtk.gtk_widget_set_hexpand)(now_lbl, 1);
     ctx.now_label = now_lbl;
     (gtk.gtk_box_append)(ctrl_bar, now_lbl);
@@ -969,10 +1085,20 @@ unsafe extern "C" fn on_pip_toggle_clicked(_btn: *mut GtkWidget, user_data: *mut
         set_status_label(gtk, ctx, "PiP is disabled in Settings");
         return;
     }
+    if ctx.is_fullscreen && !ctx.main_window.is_null() {
+        (gtk.gtk_window_unfullscreen)(ctx.main_window);
+        ctx.is_fullscreen = false;
+    }
     ctx.pip_compact_active = !ctx.pip_compact_active;
     let vis = if ctx.pip_compact_active { 0 } else { 1 };
+    if !ctx.tab_bar_box.is_null() {
+        (gtk.gtk_widget_set_visible)(ctx.tab_bar_box, vis);
+    }
     if !ctx.sidebar_box.is_null() {
         (gtk.gtk_widget_set_visible)(ctx.sidebar_box, vis);
+    }
+    if !ctx.chan_col_box.is_null() {
+        (gtk.gtk_widget_set_visible)(ctx.chan_col_box, vis);
     }
     if !ctx.epg_box.is_null() {
         (gtk.gtk_widget_set_visible)(ctx.epg_box, vis);
@@ -988,7 +1114,7 @@ unsafe extern "C" fn on_pip_toggle_clicked(_btn: *mut GtkWidget, user_data: *mut
         gtk,
         ctx,
         if ctx.pip_compact_active {
-            "PiP Mini-Player ON"
+            "PiP Mini-Player ON (Esc to restore)"
         } else {
             "PiP Mini-Player OFF"
         },
@@ -1241,7 +1367,11 @@ unsafe fn refresh_channels_list(gtk: &GtkApi, ctx: &mut LinuxGuiContext) {
                 format!(
                     "20. Proxy Routing : {} ({})",
                     ctx.proxy_mode.to_uppercase(),
-                    if ctx.proxy_url.is_empty() { "none" } else { &ctx.proxy_url }
+                    if ctx.proxy_url.is_empty() {
+                        "none".to_string()
+                    } else {
+                        ferrite_core::redact_url_credentials(&ctx.proxy_url)
+                    }
                 ),
                 format!(
                     "21. MCP Server (:{}) : {}",
@@ -1259,7 +1389,11 @@ unsafe fn refresh_channels_list(gtk: &GtkApi, ctx: &mut LinuxGuiContext) {
                 ),
                 format!(
                     "24. MCP Bearer Token (click to rotate) : {}",
-                    if ctx.mcp_auth_token.is_empty() { "(not generated)" } else { &ctx.mcp_auth_token }
+                    if ctx.mcp_auth_token.is_empty() {
+                        "(not generated)".to_string()
+                    } else {
+                        ferrite_core::mask_secret_token(&ctx.mcp_auth_token)
+                    }
                 ),
                 format!(
                     "25. Subtitle Delay Offset : {} ms",
@@ -1524,7 +1658,11 @@ unsafe extern "C" fn on_import_clicked(_btn: *mut GtkWidget, user_data: *mut c_v
         set_status_label(
             gtk,
             ctx,
-            &format!("Proxy saved ({}): {}", ctx.proxy_mode.to_uppercase(), ctx.proxy_url),
+            &format!(
+                "Proxy saved ({}): {}",
+                ctx.proxy_mode.to_uppercase(),
+                ferrite_core::redact_url_credentials(&ctx.proxy_url)
+            ),
         );
     } else {
         import_source_string(ctx, "Linux Playlist", &input);
@@ -1584,6 +1722,43 @@ unsafe extern "C" fn on_group_row_activated(
 unsafe fn cycle_setting<'a>(opts: &'a [&'a str], current: &str) -> &'a str {
     let pos = opts.iter().position(|o| *o == current).unwrap_or(0);
     opts[(pos + 1) % opts.len()]
+}
+
+unsafe fn reload_linux_settings_from_store(gtk: &GtkApi, ctx: &mut LinuxGuiContext) {
+    let settings = match ctx.store.lock() {
+        Ok(g) => g.get_settings().unwrap_or_default(),
+        Err(_) => return,
+    };
+    ctx.background_play_offscreen = settings.background_play_offscreen;
+    ctx.pip_enabled = settings.pip_enabled;
+    ctx.preview_enabled = settings.preview_enabled;
+    ctx.theme_mode = settings.theme_mode;
+    ctx.skip_intro_mode = settings.skip_intro_mode;
+    ctx.parental_controls_enabled = settings.parental_controls_enabled;
+    ctx.parental_max_rating = settings.parental_max_rating;
+    ctx.subtitle_color = settings.subtitle_color;
+    ctx.subtitle_style = settings.subtitle_style;
+    ctx.subtitle_font_family = settings.subtitle_font_family;
+    ctx.subtitle_bold = settings.subtitle_bold;
+    ctx.subtitle_scale = settings.subtitle_scale;
+    ctx.subtitle_bg_opacity = settings.subtitle_bg_opacity;
+    ctx.subtitle_position = settings.subtitle_position;
+    ctx.ip_stack_mode = settings.ip_stack_mode;
+    ctx.smart_routing_enabled = settings.smart_routing_enabled;
+    ctx.proxy_mode = settings.proxy_mode;
+    ctx.proxy_url = settings.proxy_url.unwrap_or_default();
+    ctx.no_proxy = settings.no_proxy;
+    ctx.show_hud = settings.show_diagnostics_hud;
+    ctx.player.set_hdr_preference(&settings.hdr_preference);
+    ctx.player.set_decode_mode(&settings.decode_mode);
+    ctx.player.set_engine_preference(&settings.engine_preference);
+    ctx.player.set_audio_output_mode(&settings.audio_output_mode);
+    ctx.player.set_upscaling_mode(&settings.upscaling_mode);
+    ctx.player.set_subtitles_enabled(settings.subtitles_enabled);
+    ctx.player.set_subtitle_delay_ms(settings.subtitle_delay_ms as i32);
+    ctx.sync_player_subtitle_appearance();
+    ctx.sync_player_network_policy();
+    apply_linux_theme(gtk, ctx);
 }
 
 unsafe fn handle_settings_row_click(gtk: &GtkApi, ctx: &mut LinuxGuiContext, idx: usize) {
@@ -1658,18 +1833,29 @@ unsafe fn handle_settings_row_click(gtk: &GtkApi, ctx: &mut LinuxGuiContext, idx
         }
         3 => {
             let path = default_linux_backup_path();
-            if let Ok(mut g) = ctx.store.lock() {
+            let restored = if let Ok(mut g) = ctx.store.lock() {
                 match g.import_backup_from_file(&path, true) {
-                    Ok(sum) => set_status_label(
-                        gtk,
-                        ctx,
-                        &format!(
-                            "Restored: {} playlists, {} shares, {} items",
-                            sum.playlists_restored, sum.shares_restored, sum.media_items_restored
-                        ),
-                    ),
-                    Err(e) => set_status_label(gtk, ctx, &format!("Backup restore error: {}", e)),
+                    Ok(sum) => {
+                        set_status_label(
+                            gtk,
+                            ctx,
+                            &format!(
+                                "Restored: {} playlists, {} shares, {} items",
+                                sum.playlists_restored, sum.shares_restored, sum.media_items_restored
+                            ),
+                        );
+                        true
+                    }
+                    Err(e) => {
+                        set_status_label(gtk, ctx, &format!("Backup restore error: {}", e));
+                        false
+                    }
                 }
+            } else {
+                false
+            };
+            if restored {
+                reload_linux_settings_from_store(gtk, ctx);
             }
             refresh_all_lists(gtk, ctx);
         }
@@ -1836,7 +2022,14 @@ unsafe fn handle_settings_row_click(gtk: &GtkApi, ctx: &mut LinuxGuiContext, idx
             if let Ok(g) = ctx.store.lock() {
                 if let Ok(tok) = g.regenerate_mcp_auth_token() {
                     ctx.mcp_auth_token = tok.clone();
-                    set_status_label(gtk, ctx, &format!("Rotated MCP Bearer token: {}", tok));
+                    set_status_label(
+                        gtk,
+                        ctx,
+                        &format!(
+                            "Rotated MCP Bearer token: {}",
+                            ferrite_core::mask_secret_token(&tok)
+                        ),
+                    );
                 }
             }
         }
@@ -1940,28 +2133,10 @@ unsafe extern "C" fn on_hud_toggle_clicked(_btn: *mut GtkWidget, user_data: *mut
 unsafe extern "C" fn on_fullscreen_toggle_clicked(_btn: *mut GtkWidget, user_data: *mut c_void) {
     let Ok(gtk) = GtkApi::get() else { return };
     let ctx = &mut *(user_data as *mut LinuxGuiContext);
-    ctx.is_fullscreen = !ctx.is_fullscreen;
-    let chrome_vis = if ctx.is_fullscreen { 0 } else { 1 };
-    if !ctx.tab_bar_box.is_null() {
-        (gtk.gtk_widget_set_visible)(ctx.tab_bar_box, chrome_vis);
-    }
-    if !ctx.sidebar_box.is_null() {
-        (gtk.gtk_widget_set_visible)(ctx.sidebar_box, chrome_vis);
-    }
-    if !ctx.chan_col_box.is_null() {
-        (gtk.gtk_widget_set_visible)(ctx.chan_col_box, chrome_vis);
-    }
-    if !ctx.epg_box.is_null() {
-        (gtk.gtk_widget_set_visible)(ctx.epg_box, chrome_vis);
-    }
-    if !ctx.fullscreen_btn.is_null() {
-        let lbl = if ctx.is_fullscreen { "Exit Full Screen" } else { "Full Screen" };
-        if let Ok(cs) = CString::new(lbl) {
-            (gtk.gtk_button_set_label)(ctx.fullscreen_btn, cs.as_ptr());
-        }
-    }
+    let next_fs = !ctx.is_fullscreen;
+    sync_linux_fullscreen_chrome(gtk, ctx, next_fs);
     if !ctx.main_window.is_null() {
-        if ctx.is_fullscreen {
+        if next_fs {
             (gtk.gtk_window_fullscreen)(ctx.main_window);
         } else {
             (gtk.gtk_window_unfullscreen)(ctx.main_window);
@@ -2566,6 +2741,9 @@ unsafe fn drain_linux_mcp_commands(gtk: &GtkApi, ctx: &mut LinuxGuiContext) {
                                 if let Some(hud) = st.get("showDiagnosticsHud").and_then(|v| v.as_bool()) {
                                     ctx.show_hud = hud;
                                 }
+                                if let Some(eng_p) = st.get("enginePreference").and_then(|v| v.as_str()) {
+                                    ctx.player.set_engine_preference(eng_p);
+                                }
                                 if let Some(hdr_p) = st.get("hdrPreference").and_then(|v| v.as_str()) {
                                     ctx.player.set_hdr_preference(hdr_p);
                                 }
@@ -2581,6 +2759,36 @@ unsafe fn drain_linux_mcp_commands(gtk: &GtkApi, ctx: &mut LinuxGuiContext) {
                                 if let Some(sub_d) = st.get("subtitleDelayMs").and_then(|v| v.as_flexible_i64()) {
                                     ctx.player.set_subtitle_delay_ms(sub_d as i32);
                                 }
+                                if let Some(sub_sc) = st.get("subtitleScale").and_then(|v| v.as_f64()) {
+                                    ctx.subtitle_scale = (sub_sc as f32).clamp(0.6, 2.2);
+                                }
+                                if let Some(sub_op) = st.get("subtitleBgOpacity").and_then(|v| v.as_f64()) {
+                                    ctx.subtitle_bg_opacity = (sub_op as f32).clamp(0.0, 1.0);
+                                }
+                                if let Some(sub_col) = st.get("subtitleColor").and_then(|v| v.as_str()) {
+                                    ctx.subtitle_color = ferrite_core::normalize_subtitle_color(sub_col);
+                                }
+                                if let Some(sub_st) = st.get("subtitleStyle").and_then(|v| v.as_str()) {
+                                    ctx.subtitle_style = sub_st.to_ascii_lowercase();
+                                }
+                                if let Some(sub_ff) = st.get("subtitleFontFamily").and_then(|v| v.as_str()) {
+                                    ctx.subtitle_font_family = sub_ff.to_ascii_lowercase();
+                                }
+                                if let Some(sub_b) = st.get("subtitleBold").and_then(|v| v.as_bool()) {
+                                    ctx.subtitle_bold = sub_b;
+                                }
+                                if let Some(sub_pos) = st.get("subtitlePosition").and_then(|v| v.as_str()) {
+                                    ctx.subtitle_position = sub_pos.to_ascii_lowercase();
+                                }
+                                if let Some(tm) = st.get("themeMode").and_then(|v| v.as_str()) {
+                                    ctx.theme_mode = tm.to_ascii_lowercase();
+                                }
+                                if let Some(ao) = st.get("audioOutputMode").and_then(|v| v.as_str()) {
+                                    ctx.player.set_audio_output_mode(ao);
+                                }
+                                if let Some(um) = st.get("upscalingMode").and_then(|v| v.as_str()) {
+                                    ctx.player.set_upscaling_mode(um);
+                                }
                                 if let Some(ip_m) = st.get("ipStackMode").and_then(|v| v.as_str()) {
                                     ctx.ip_stack_mode = ip_m.to_string();
                                 }
@@ -2593,6 +2801,8 @@ unsafe fn drain_linux_mcp_commands(gtk: &GtkApi, ctx: &mut LinuxGuiContext) {
                                 if let Some(pu) = st.get("proxyUrl").and_then(|v| v.as_str()) {
                                     ctx.proxy_url = pu.to_string();
                                 }
+                                apply_linux_theme(gtk, ctx);
+                                ctx.sync_player_subtitle_appearance();
                                 ctx.sync_player_network_policy();
                             }
                         }
@@ -2686,6 +2896,9 @@ unsafe fn drain_linux_send_to_tv_commands(gtk: &GtkApi, ctx: &mut LinuxGuiContex
                 }
             }
             "reload_catalog" | "reload_library" | "restore_backup" => {
+                if cmd.kind == "restore_backup" {
+                    reload_linux_settings_from_store(gtk, ctx);
+                }
                 refresh_all_lists(gtk, ctx);
                 if let Some(msg) = cmd.message {
                     set_status_label(gtk, ctx, &msg);
@@ -2744,6 +2957,7 @@ unsafe extern "C" fn on_ui_tick(user_data: *mut c_void) -> c_int {
             if ctx.player.subtitles_enabled()
                 && !h.active_subtitle.is_empty()
                 && h.engine_label != "IDLE"
+                && !h.engine_label.starts_with("LIBMPV")
             {
                 if let Ok(cs) = CString::new(h.active_subtitle.as_str()) {
                     (gtk.gtk_label_set_text)(ctx.subtitle_label, cs.as_ptr());

@@ -98,12 +98,17 @@ impl SendToTvServer {
         let stop_flag = Arc::new(AtomicBool::new(false));
         let commands = Arc::new(Mutex::new(VecDeque::new()));
         let shared_files = Arc::new(Mutex::new(HashMap::new()));
+        let active_conns = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let csrf_token = Arc::new(generate_random_hex_token());
+        const MAX_SEND_TO_TV_CONNS: usize = 16;
 
         let sf_http = stop_flag.clone();
         let cmd_http = commands.clone();
         let files_http = shared_files.clone();
         let inbox_http = inbox_dir.clone();
         let store_http = store.clone();
+        let conns_http = active_conns.clone();
+        let csrf_http = csrf_token.clone();
 
         let http_thread = thread::Builder::new()
             .name("ferrite-send-to-tv-http".to_string())
@@ -111,13 +116,30 @@ impl SendToTvServer {
                 while !sf_http.load(Ordering::Relaxed) {
                     match listener.accept() {
                         Ok((stream, _)) => {
+                            let prev = conns_http.fetch_add(1, Ordering::AcqRel);
+                            if prev >= MAX_SEND_TO_TV_CONNS {
+                                conns_http.fetch_sub(1, Ordering::AcqRel);
+                                drop(stream);
+                                continue;
+                            }
                             let s_store = store_http.clone();
                             let s_cmd = cmd_http.clone();
                             let s_files = files_http.clone();
                             let s_inbox = inbox_http.clone();
-                            thread::spawn(move || {
-                                let _ = handle_client(stream, s_store, s_cmd, s_files, &s_inbox);
-                            });
+                            let s_conns = conns_http.clone();
+                            let s_csrf = csrf_http.clone();
+                            if thread::Builder::new()
+                                .name("ferrite-send-to-tv-conn".to_string())
+                                .spawn(move || {
+                                    let _ = handle_client(
+                                        stream, s_store, s_cmd, s_files, &s_inbox, &s_csrf,
+                                    );
+                                    s_conns.fetch_sub(1, Ordering::AcqRel);
+                                })
+                                .is_err()
+                            {
+                                conns_http.fetch_sub(1, Ordering::AcqRel);
+                            }
                         }
                         Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                             thread::sleep(Duration::from_millis(60));
@@ -171,14 +193,13 @@ impl SendToTvServer {
     }
 
     pub fn register_local_file_for_streaming(&self, file_path: &Path) -> String {
-        let token = format!(
-            "{:x}",
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map(|d| d.as_nanos())
-                .unwrap_or(1)
-        );
+        let token = generate_random_hex_token();
         if let Ok(mut g) = self.shared_files.lock() {
+            if g.len() >= 128 {
+                if let Some(first_key) = g.keys().next().cloned() {
+                    g.remove(&first_key);
+                }
+            }
             g.insert(token.clone(), file_path.to_path_buf());
         }
         format!("/stream/{}", token)
@@ -278,6 +299,7 @@ fn handle_client(
     commands: Arc<Mutex<VecDeque<SendToTvCommand>>>,
     shared_files: Arc<Mutex<HashMap<String, PathBuf>>>,
     inbox_dir: &Path,
+    csrf_token: &str,
 ) -> std::io::Result<()> {
     let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
     let mut header_buf = Vec::with_capacity(4096);
@@ -310,6 +332,7 @@ fn handle_client(
     let mut file_name_hdr: Option<String> = None;
     let mut host_hdr: Option<String> = None;
     let mut origin_hdr: Option<String> = None;
+    let mut csrf_hdr: Option<String> = None;
     for line in hdr_str.lines().skip(1) {
         if let Some((k, v)) = line.split_once(':') {
             if k.eq_ignore_ascii_case("content-length") {
@@ -322,6 +345,8 @@ fn handle_client(
                 host_hdr = Some(v.trim().to_string());
             } else if k.eq_ignore_ascii_case("origin") {
                 origin_hdr = Some(v.trim().to_string());
+            } else if k.eq_ignore_ascii_case("x-ferrite-csrf") {
+                csrf_hdr = Some(v.trim().to_string());
             }
         }
     }
@@ -354,7 +379,20 @@ fn handle_client(
     }
 
     if method == "GET" && (path == "/" || path == "/index.html") {
-        return write_response(&mut stream, 200, "text/html; charset=utf-8", PORTAL_HTML.as_bytes());
+        let html = PORTAL_HTML.replace("__CSRF_TOKEN__", csrf_token);
+        return write_response(&mut stream, 200, "text/html; charset=utf-8", html.as_bytes());
+    }
+
+    // Require session CSRF token on upload/restore/import endpoints before reading large bodies.
+    if matches!(path, "/api/upload" | "/api/restore-backup" | "/api/import-m3u")
+        && csrf_hdr.as_deref() != Some(csrf_token)
+    {
+        return write_response(
+            &mut stream,
+            403,
+            "application/json",
+            br#"{"error":"csrf_token_required"}"#,
+        );
     }
 
     // Reject oversized bodies cleanly instead of silently truncating.
@@ -387,6 +425,21 @@ fn handle_client(
             if let Ok(val) = parse_json(&txt) {
                 if let Some(obj) = val.as_object() {
                     let url = obj.get("url").and_then(|v| v.as_str()).map(str::to_string);
+                    if let Some(ref u) = url {
+                        let lower = u.trim().to_ascii_lowercase();
+                        let allowed_scheme = lower.starts_with("http://")
+                            || lower.starts_with("https://")
+                            || lower.starts_with("udp://")
+                            || lower.starts_with("rtp://");
+                        if !allowed_scheme || u.contains(['\r', '\n', '\0']) {
+                            return write_response(
+                                &mut stream,
+                                400,
+                                "application/json",
+                                br#"{"error":"invalid_stream_url"}"#,
+                            );
+                        }
+                    }
                     let title = obj.get("title").and_then(|v| v.as_str()).map(str::to_string);
                     let subtitle_url = obj.get("subtitleUrl").and_then(|v| v.as_str()).map(str::to_string);
                     let position_ms = obj.get("positionMs").and_then(|v| v.as_flexible_i64()).unwrap_or(0);
@@ -613,6 +666,41 @@ fn sanitize_filename(raw: &str) -> String {
     }
 }
 
+fn generate_random_hex_token() -> String {
+    static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let mut entropy = [0u8; 32];
+    let mut filled = false;
+    #[cfg(unix)]
+    {
+        if let Ok(mut f) = File::open("/dev/urandom") {
+            if f.read_exact(&mut entropy[..16]).is_ok() {
+                filled = true;
+            }
+        }
+    }
+    if !filled {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let pid = std::process::id() as u64;
+        let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let mut seed = Vec::with_capacity(48);
+        seed.extend_from_slice(&nanos.to_le_bytes());
+        seed.extend_from_slice(&pid.to_le_bytes());
+        seed.extend_from_slice(&seq.to_le_bytes());
+        let addr = (&seed as *const Vec<u8>) as usize as u64;
+        seed.extend_from_slice(&addr.to_le_bytes());
+        entropy = crate::sha256::sha256_bytes(&seed);
+    }
+    let mut hex = String::with_capacity(32);
+    for b in &entropy[..16] {
+        use std::fmt::Write as _;
+        let _ = write!(hex, "{:02x}", b);
+    }
+    hex
+}
+
 fn json_quote(s: &str) -> String {
     let mut out = String::new();
     push_json_str(&mut out, s);
@@ -662,6 +750,7 @@ button{background:#f59e0b;color:#0b0e14;font-weight:700;border:none;cursor:point
 <button onclick="sendUrl()">Play on Ferrite Now</button>
 <div id="log"></div></div>
 <script>
+const CSRF='__CSRF_TOKEN__';
 const log=t=>document.getElementById('log').textContent=t;
 const dz=document.getElementById('drop'),fi=document.getElementById('file');
 dz.onclick=()=>fi.click();
@@ -669,6 +758,6 @@ dz.ondragover=e=>{e.preventDefault();dz.classList.add('over')};
 dz.ondragleave=()=>dz.classList.remove('over');
 dz.ondrop=e=>{e.preventDefault();dz.classList.remove('over');uploadAll(e.dataTransfer.files)};
 fi.onchange=()=>uploadAll(fi.files);
-async function uploadAll(files){for(const f of files){log('Uploading '+f.name+'...');await fetch('/api/upload',{method:'POST',headers:{'X-Filename':f.name},body:f});log('Sent '+f.name+'!');}}
-async function sendUrl(){const u=document.getElementById('url').value.trim();if(!u)return;const t=document.getElementById('title').value.trim();await fetch('/api/play-now',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({url:u,title:t||undefined})});log('Sent stream URL to Ferrite!');}
+async function uploadAll(files){for(const f of files){log('Uploading '+f.name+'...');await fetch('/api/upload',{method:'POST',headers:{'X-Filename':f.name,'X-Ferrite-Csrf':CSRF},body:f});log('Sent '+f.name+'!');}}
+async function sendUrl(){const u=document.getElementById('url').value.trim();if(!u)return;const t=document.getElementById('title').value.trim();await fetch('/api/play-now',{method:'POST',headers:{'Content-Type':'application/json','X-Ferrite-Csrf':CSRF},body:JSON.stringify({url:u,title:t||undefined})});log('Sent stream URL to Ferrite!');}
 </script></body></html>"#;

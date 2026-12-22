@@ -123,6 +123,7 @@ public final class RustSampleBufferEngine: NSObject {
 
     deinit {
         stopSync()
+        urlSession?.invalidateAndCancel()
     }
 
     private func rebuildURLSessionLocked(proxyMode: ProxyModePreference, proxyURL: String) {
@@ -130,6 +131,7 @@ public final class RustSampleBufferEngine: NSObject {
         if urlSession != nil && sig == activeProxySignature {
             return
         }
+        urlSession?.invalidateAndCancel()
         activeProxySignature = sig
         let cfg = URLSessionConfiguration.default
         cfg.requestCachePolicy = .reloadIgnoringLocalCacheData
@@ -437,6 +439,11 @@ public final class RustSampleBufferEngine: NSObject {
             defer { ferrite_hls_session_free(hlsHandle) }
 
             let fetchSession = Self.makeAsyncSession(proxyMode: proxyMode, proxyURL: proxyURL)
+            defer {
+                if fetchSession !== URLSession.shared {
+                    fetchSession.finishTasksAndInvalidate()
+                }
+            }
             var currentManifestURL = manifestURL
             var registeredSubRenditions = false
 

@@ -38,6 +38,7 @@ struct FerriteApp: App {
         .commands {
             CommandGroup(replacing: .appSettings) {
                 Button("Preferences…") {
+                    viewModel.exitVideoFullscreen()
                     viewModel.universal.activeTab = .settings
                 }
                 .keyboardShortcut(",", modifiers: [.command])
@@ -54,17 +55,17 @@ struct FerriteApp: App {
                 Button(viewModel.player.isPlaying ? "Pause" : "Play") {
                     viewModel.player.togglePlayPause()
                 }
-                .keyboardShortcut(.space, modifiers: [])
+                .keyboardShortcut(.space, modifiers: [.option])
 
                 Button("Previous Channel") {
                     viewModel.zapRelative(delta: -1)
                 }
-                .keyboardShortcut(.upArrow, modifiers: [])
+                .keyboardShortcut(.upArrow, modifiers: [.option])
 
                 Button("Next Channel") {
                     viewModel.zapRelative(delta: 1)
                 }
-                .keyboardShortcut(.downArrow, modifiers: [])
+                .keyboardShortcut(.downArrow, modifiers: [.option])
 
                 if viewModel.player.activeCatchup != nil {
                     Button("Return to Live Broadcast") {
@@ -81,6 +82,9 @@ struct FerriteApp: App {
                 .keyboardShortcut("m", modifiers: [.command])
 
                 Button("Toggle Programme Guide & Catch-up") {
+                    if viewModel.isVideoFullscreen {
+                        viewModel.exitVideoFullscreen()
+                    }
                     viewModel.isShowingEPGInspector.toggle()
                 }
                 .keyboardShortcut("g", modifiers: [.command])

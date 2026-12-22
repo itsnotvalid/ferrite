@@ -308,8 +308,13 @@ fn upsert_merged_channel(
 }
 
 fn strip_tag_ci<'a>(line: &'a str, tag: &str) -> Option<&'a str> {
-    if line.len() >= tag.len() && line[..tag.len()].eq_ignore_ascii_case(tag) {
-        Some(&line[tag.len()..])
+    let tb = tag.as_bytes();
+    if line
+        .as_bytes()
+        .get(..tb.len())
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(tb))
+    {
+        Some(&line[tb.len()..])
     } else {
         None
     }

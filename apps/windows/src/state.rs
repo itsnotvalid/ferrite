@@ -122,30 +122,37 @@ pub fn compute_workspace_layout(
     fullscreen: bool,
     show_epg: bool,
 ) -> WorkspaceLayout {
-    let w = client_w.max(640);
-    let h = client_h.max(420);
-
     if fullscreen {
+        let w = client_w.max(240);
+        let h = client_h.max(160);
+        let bar_h = if h < 320 { 42 } else { 52 };
+        let bar_pad_x = if w < 560 { 8 } else { 24 };
+        let bar_pad_b = if h < 320 { 6 } else { 16 };
+        let hud_w = (w - 32).clamp(200, 356);
+        let hud_h = (h - bar_h - 32).clamp(80, 158);
         return WorkspaceLayout {
             tab_bar: RectI32 { x: 0, y: 0, w: 0, h: 0 },
             sidebar: RectI32 { x: 0, y: 0, w: 0, h: 0 },
             channel_list: RectI32 { x: 0, y: 0, w: 0, h: 0 },
             video_stage: RectI32 { x: 0, y: 0, w, h },
             control_bar: RectI32 {
-                x: 24,
-                y: h - 68,
-                w: (w - 48).max(200),
-                h: 52,
+                x: bar_pad_x,
+                y: (h - bar_h - bar_pad_b).max(0),
+                w: (w - bar_pad_x * 2).max(200),
+                h: bar_h,
             },
             epg_panel: None,
             hud_box: RectI32 {
-                x: (w - 372).max(16),
-                y: 16,
-                w: 356,
-                h: 158,
+                x: (w - hud_w - 16).max(8),
+                y: 12,
+                w: hud_w,
+                h: hud_h,
             },
         };
     }
+
+    let w = client_w.max(640);
+    let h = client_h.max(420);
 
     let tab_h = 36;
     let body_h = (h - tab_h).max(240);
@@ -760,9 +767,9 @@ impl WinAppState {
             format!(
                 "23. MCP Bearer Token (click to rotate) : {}",
                 if self.mcp_auth_token.is_empty() {
-                    "(not generated)"
+                    "(not generated)".to_string()
                 } else {
-                    &self.mcp_auth_token
+                    ferrite_core::mask_secret_token(&self.mcp_auth_token)
                 }
             ),
             format!(
@@ -788,6 +795,39 @@ impl WinAppState {
                 self.subtitle_position.to_uppercase()
             ),
         ]
+    }
+
+    pub fn reload_settings_from_store(&mut self) {
+        let Ok(settings) = self.store.lock().and_then(|g| g.get_settings().map_err(|_| std::sync::PoisonError::new(g))) else {
+            return;
+        };
+        self.engine_preference = settings.engine_preference;
+        self.hdr_preference = settings.hdr_preference;
+        self.decode_mode = settings.decode_mode;
+        self.audio_output_mode = settings.audio_output_mode;
+        self.upscaling_mode = settings.upscaling_mode;
+        self.theme_mode = settings.theme_mode;
+        self.pip_enabled = settings.pip_enabled;
+        self.preview_enabled = settings.preview_enabled;
+        self.skip_intro_mode = settings.skip_intro_mode;
+        self.parental_controls_enabled = settings.parental_controls_enabled;
+        self.parental_max_rating = settings.parental_max_rating;
+        self.background_play_offscreen = settings.background_play_offscreen;
+        self.subtitles_enabled = settings.subtitles_enabled;
+        self.subtitle_delay_ms = settings.subtitle_delay_ms as i32;
+        self.subtitle_scale = settings.subtitle_scale;
+        self.subtitle_bg_opacity = settings.subtitle_bg_opacity;
+        self.subtitle_color = settings.subtitle_color;
+        self.subtitle_style = settings.subtitle_style;
+        self.subtitle_font_family = settings.subtitle_font_family;
+        self.subtitle_bold = settings.subtitle_bold;
+        self.subtitle_position = settings.subtitle_position;
+        self.ip_stack_mode = settings.ip_stack_mode;
+        self.smart_routing_enabled = settings.smart_routing_enabled;
+        self.proxy_mode = settings.proxy_mode;
+        self.proxy_url = settings.proxy_url.unwrap_or_default();
+        self.no_proxy = settings.no_proxy;
+        self.show_hud = settings.show_diagnostics_hud;
     }
 
     pub fn activate_settings_row(
@@ -859,6 +899,7 @@ impl WinAppState {
                     .and_then(|mut g| g.import_backup_from_file(backup_path, true).map_err(|e| e.to_string()));
                 match res {
                     Ok(sum) => {
+                        self.reload_settings_from_store();
                         self.reload_all();
                         format!(
                             "Restored {} playlists, {} shares, {} items",
@@ -1046,7 +1087,10 @@ impl WinAppState {
             }
             22 => {
                 let tok = self.regenerate_mcp_auth_token();
-                format!("Rotated MCP Bearer token: {}", tok)
+                format!(
+                    "Rotated MCP Bearer token: {}",
+                    ferrite_core::mask_secret_token(&tok)
+                )
             }
             26 => {
                 let next = Self::cycle_str(
@@ -1603,6 +1647,49 @@ impl WinAppState {
                                         st.get("subtitleScale").and_then(|v| v.as_f64())
                                     {
                                         self.subtitle_scale = (sub_sc as f32).clamp(0.6, 2.2);
+                                    }
+                                    if let Some(sub_op) =
+                                        st.get("subtitleBgOpacity").and_then(|v| v.as_f64())
+                                    {
+                                        self.subtitle_bg_opacity = (sub_op as f32).clamp(0.0, 1.0);
+                                    }
+                                    if let Some(sub_col) =
+                                        st.get("subtitleColor").and_then(|v| v.as_str())
+                                    {
+                                        self.subtitle_color = ferrite_core::normalize_subtitle_color(sub_col);
+                                    }
+                                    if let Some(sub_st) =
+                                        st.get("subtitleStyle").and_then(|v| v.as_str())
+                                    {
+                                        self.subtitle_style = sub_st.to_ascii_lowercase();
+                                    }
+                                    if let Some(sub_ff) =
+                                        st.get("subtitleFontFamily").and_then(|v| v.as_str())
+                                    {
+                                        self.subtitle_font_family = sub_ff.to_ascii_lowercase();
+                                    }
+                                    if let Some(sub_b) =
+                                        st.get("subtitleBold").and_then(|v| v.as_bool())
+                                    {
+                                        self.subtitle_bold = sub_b;
+                                    }
+                                    if let Some(sub_pos) =
+                                        st.get("subtitlePosition").and_then(|v| v.as_str())
+                                    {
+                                        self.subtitle_position = sub_pos.to_ascii_lowercase();
+                                    }
+                                    if let Some(tm) = st.get("themeMode").and_then(|v| v.as_str()) {
+                                        self.theme_mode = tm.to_ascii_lowercase();
+                                    }
+                                    if let Some(ao) =
+                                        st.get("audioOutputMode").and_then(|v| v.as_str())
+                                    {
+                                        self.audio_output_mode = ao.to_ascii_lowercase();
+                                    }
+                                    if let Some(um) =
+                                        st.get("upscalingMode").and_then(|v| v.as_str())
+                                    {
+                                        self.upscaling_mode = um.to_ascii_lowercase();
                                     }
                                     if let Some(ip_m) =
                                         st.get("ipStackMode").and_then(|v| v.as_str())

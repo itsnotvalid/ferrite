@@ -276,13 +276,14 @@ impl MpegTsDemuxer {
             }
         }
 
-        let stride = self.locked_stride.unwrap_or(188);
+        let mut stride = self.locked_stride.unwrap_or(188);
         let mut cursor = 0usize;
 
         while cursor + stride <= self.residual.len() {
             if self.residual[cursor] != 0x47 {
                 if let Some((new_stride, rel_off)) = detect_mpeg_ts_sync(&self.residual[cursor..]) {
                     self.locked_stride = Some(new_stride);
+                    stride = new_stride;
                     cursor += rel_off;
                     continue;
                 } else {

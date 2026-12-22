@@ -131,9 +131,10 @@ class FerriteCodecEngine(private val appContext: Context) {
     private var multicastLock: WifiManager.MulticastLock? = null
 
     @Volatile private var sessionHandle: Long = 0L
+    @Volatile private var latestPlayedPtsUs: Long = Long.MIN_VALUE
     private var videoCodec: MediaCodec? = null
     private var audioCodec: MediaCodec? = null
-    private var audioTrack: AudioTrack? = null
+    @Volatile private var audioTrack: AudioTrack? = null
 
     fun start(
         url: String,
@@ -450,10 +451,12 @@ class FerriteCodecEngine(private val appContext: Context) {
             val playlistText = String(fetchWithHeaders(target.uri, userAgent, referer), Charsets.UTF_8)
             val h = sessionHandle
             if (h == 0L) return
+            val playedUs = latestPlayedPtsUs
+            val pts90k = if (playedUs != Long.MIN_VALUE) (playedUs * 90L / 1000L) else 0L
             if (playlistText.trimStart().startsWith("WEBVTT")) {
                 val pushOnce = synchronized(fetchedVttUrls) { fetchedVttUrls.add(target.uri) }
                 if (pushOnce) {
-                    NativeBridge.nativeSessionPushSubtitleText(h, playlistText, 0L)
+                    NativeBridge.nativeSessionPushSubtitleText(h, playlistText, pts90k)
                 }
                 return
             }
@@ -474,7 +477,9 @@ class FerriteCodecEngine(private val appContext: Context) {
                     val vttText = String(fetchWithHeaders(vttUrl, userAgent, referer), Charsets.UTF_8)
                     val curH = sessionHandle
                     if (curH != 0L && vttText.isNotBlank()) {
-                        NativeBridge.nativeSessionPushSubtitleText(curH, vttText, 0L)
+                        val curPtsUs = latestPlayedPtsUs
+                        val curPts90k = if (curPtsUs != Long.MIN_VALUE) (curPtsUs * 90L / 1000L) else 0L
+                        NativeBridge.nativeSessionPushSubtitleText(curH, vttText, curPts90k)
                     }
                 }
             }
@@ -510,6 +515,7 @@ class FerriteCodecEngine(private val appContext: Context) {
         var baseWallNs = 0L
         var highestInputPtsUs = Long.MIN_VALUE
         var currentPlayedPtsUs = Long.MIN_VALUE
+        latestPlayedPtsUs = Long.MIN_VALUE
         var awaitingKeyframe = false
         var pendingVideoConfig: PendingVideoConfig? = null
 
@@ -570,9 +576,10 @@ class FerriteCodecEngine(private val appContext: Context) {
                 continue
             }
 
-            if (n > 0) {
+            if (n >= 4) {
                 when (directBuf.getInt(0)) {
                     NativeBridge.EVENT_VIDEO_FORMAT -> {
+                        if (n < 28) continue
                         val codecId = directBuf.getInt(4)
                         vWidth = directBuf.getInt(8)
                         vHeight = directBuf.getInt(12)
@@ -584,6 +591,9 @@ class FerriteCodecEngine(private val appContext: Context) {
                         val dvProfile = (flags ushr 16) and 0xFF
                         val csd0Len = directBuf.getInt(20)
                         val csd1Len = directBuf.getInt(24)
+                        if (csd0Len < 0 || csd1Len < 0 || 28L + csd0Len.toLong() + csd1Len.toLong() > n.toLong()) {
+                            continue
+                        }
 
                         val csd0 = ByteArray(csd0Len)
                         directBuf.position(28)
@@ -679,9 +689,11 @@ class FerriteCodecEngine(private val appContext: Context) {
                     }
 
                     NativeBridge.EVENT_VIDEO_SAMPLE -> {
+                        if (n < 24) continue
                         val ptsUs = directBuf.getLong(8)
                         val isKey = (directBuf.getInt(16) and 1) != 0
                         val payloadLen = directBuf.getInt(20)
+                        if (payloadLen < 0 || 24L + payloadLen.toLong() > n.toLong()) continue
                         if (baseMediaPtsUs == Long.MIN_VALUE) {
                             baseMediaPtsUs = ptsUs
                             baseWallNs = System.nanoTime()
@@ -689,6 +701,7 @@ class FerriteCodecEngine(private val appContext: Context) {
                         highestInputPtsUs = maxOf(highestInputPtsUs, ptsUs)
                         if (offscreenVideoSuspended || currentSurface == null) {
                             currentPlayedPtsUs = maxOf(currentPlayedPtsUs, ptsUs)
+                            latestPlayedPtsUs = currentPlayedPtsUs
                             if (!reportedFirstFrame) {
                                 reportedFirstFrame = true
                                 listener?.onFirstVideoFrame((System.nanoTime() - startNs) / 1_000_000L)
@@ -711,10 +724,12 @@ class FerriteCodecEngine(private val appContext: Context) {
                     }
 
                     NativeBridge.EVENT_AUDIO_FORMAT -> {
+                        if (n < 24) continue
                         val codecId = directBuf.getInt(4)
                         val sampleRate = directBuf.getInt(8)
                         val channels = directBuf.getInt(12)
                         val csdLen = directBuf.getInt(20)
+                        if (csdLen < 0 || 24L + csdLen.toLong() > n.toLong()) continue
                         val csd = if (csdLen > 0) {
                             ByteArray(csdLen).also {
                                 directBuf.position(24)
@@ -725,8 +740,10 @@ class FerriteCodecEngine(private val appContext: Context) {
                     }
 
                     NativeBridge.EVENT_AUDIO_SAMPLE -> {
+                        if (n < 24) continue
                         val ptsUs = directBuf.getLong(8)
                         val payloadLen = directBuf.getInt(20)
+                        if (payloadLen < 0 || 24L + payloadLen.toLong() > n.toLong()) continue
                         if (baseMediaPtsUs == Long.MIN_VALUE) {
                             baseMediaPtsUs = ptsUs
                             baseWallNs = System.nanoTime()
@@ -738,6 +755,7 @@ class FerriteCodecEngine(private val appContext: Context) {
                             rawSlice.limit(24 + payloadLen.coerceAtMost(rawSlice.capacity() - 24))
                             audioTrack?.write(rawSlice, rawSlice.remaining(), AudioTrack.WRITE_NON_BLOCKING)
                             currentPlayedPtsUs = maxOf(currentPlayedPtsUs, ptsUs)
+                            latestPlayedPtsUs = currentPlayedPtsUs
                         } else {
                             queueCodecSample(
                                 codec = audioCodec,
@@ -751,7 +769,11 @@ class FerriteCodecEngine(private val appContext: Context) {
                     }
 
                     NativeBridge.EVENT_FALLBACK -> {
-                        val reasonLen = directBuf.getInt(4)
+                        if (n < 8) {
+                            listener?.onFallbackRequired("native_fallback")
+                            return
+                        }
+                        val reasonLen = directBuf.getInt(4).coerceIn(0, (n - 8).coerceAtLeast(0))
                         val bytes = ByteArray(reasonLen)
                         directBuf.position(8)
                         directBuf.get(bytes)
@@ -760,10 +782,13 @@ class FerriteCodecEngine(private val appContext: Context) {
                     }
 
                     NativeBridge.EVENT_SUBTITLE -> {
+                        if (n < 28) continue
                         val startUs = directBuf.getLong(8)
                         val endUs = directBuf.getLong(16)
                         val txtLen = directBuf.getInt(24)
-                        if (txtLen > 0 && 28 + txtLen <= n) {
+                        if (txtLen == 0) {
+                            synchronized(subtitleCues) { subtitleCues.clear() }
+                        } else if (txtLen > 0 && 28L + txtLen.toLong() <= n.toLong()) {
                             val bytes = ByteArray(txtLen)
                             directBuf.position(28)
                             directBuf.get(bytes)
@@ -794,6 +819,7 @@ class FerriteCodecEngine(private val appContext: Context) {
                             outBuf.limit(aInfo.offset + aInfo.size)
                             audioTrack?.write(outBuf, aInfo.size, AudioTrack.WRITE_NON_BLOCKING)
                             currentPlayedPtsUs = maxOf(currentPlayedPtsUs, aInfo.presentationTimeUs)
+                            latestPlayedPtsUs = currentPlayedPtsUs
                         }
                         ac.releaseOutputBuffer(outIdx, false)
                     } else if (outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
@@ -815,6 +841,7 @@ class FerriteCodecEngine(private val appContext: Context) {
                         val outIdx = try { vc.dequeueOutputBuffer(vInfo, 0) } catch (_: Throwable) { break }
                         if (outIdx >= 0) {
                             currentPlayedPtsUs = maxOf(currentPlayedPtsUs, vInfo.presentationTimeUs)
+                            latestPlayedPtsUs = currentPlayedPtsUs
                             val renderTimestampNs = if (baseMediaPtsUs != Long.MIN_VALUE) {
                                 val deltaMediaNs = ((vInfo.presentationTimeUs - baseMediaPtsUs) * 1000L / activeRate).toLong()
                                 (baseWallNs + deltaMediaNs).coerceAtLeast(System.nanoTime() - 40_000_000L)
@@ -1168,36 +1195,42 @@ class FerriteCodecEngine(private val appContext: Context) {
 
     private fun ensurePcmAudioTrack(sampleRate: Int, channels: Int) {
         try { audioTrack?.run { stop(); release() } } catch (_: Throwable) {}
+        audioTrack = null
+        val safeRate = sampleRate.coerceIn(8_000, 192_000)
         val chMask = when (channels) {
             1 -> AudioFormat.CHANNEL_OUT_MONO
             6 -> AudioFormat.CHANNEL_OUT_5POINT1
             8 -> AudioFormat.CHANNEL_OUT_7POINT1_SURROUND
             else -> AudioFormat.CHANNEL_OUT_STEREO
         }
-        val minBuf = AudioTrack.getMinBufferSize(sampleRate, chMask, AudioFormat.ENCODING_PCM_16BIT)
-            .coerceAtLeast(8192)
+        try {
+            val minBuf = AudioTrack.getMinBufferSize(safeRate, chMask, AudioFormat.ENCODING_PCM_16BIT)
+                .coerceAtLeast(8192)
 
-        val track = AudioTrack.Builder()
-            .setAudioAttributes(
-                AudioAttributes.Builder()
-                    .setUsage(AudioAttributes.USAGE_MEDIA)
-                    .setContentType(AudioAttributes.CONTENT_TYPE_MOVIE)
-                    .build()
-            )
-            .setAudioFormat(
-                AudioFormat.Builder()
-                    .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
-                    .setSampleRate(sampleRate)
-                    .setChannelMask(chMask)
-                    .build()
-            )
-            .setBufferSizeInBytes(minBuf * 2)
-            .setTransferMode(AudioTrack.MODE_STREAM)
-            .setPerformanceMode(AudioTrack.PERFORMANCE_MODE_LOW_LATENCY)
-            .build()
-        track.setVolume(volume)
-        track.play()
-        audioTrack = track
+            val track = AudioTrack.Builder()
+                .setAudioAttributes(
+                    AudioAttributes.Builder()
+                        .setUsage(AudioAttributes.USAGE_MEDIA)
+                        .setContentType(AudioAttributes.CONTENT_TYPE_MOVIE)
+                        .build()
+                )
+                .setAudioFormat(
+                    AudioFormat.Builder()
+                        .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                        .setSampleRate(safeRate)
+                        .setChannelMask(chMask)
+                        .build()
+                )
+                .setBufferSizeInBytes(minBuf * 2)
+                .setTransferMode(AudioTrack.MODE_STREAM)
+                .setPerformanceMode(AudioTrack.PERFORMANCE_MODE_LOW_LATENCY)
+                .build()
+            track.setVolume(volume)
+            track.play()
+            audioTrack = track
+        } catch (_: Throwable) {
+            audioTrack = null
+        }
     }
 
     private fun queueCodecSample(
@@ -1208,14 +1241,18 @@ class FerriteCodecEngine(private val appContext: Context) {
         ptsUs: Long,
         flags: Int
     ) {
-        if (codec == null || length <= 0) return
+        if (codec == null || length <= 0 || offset < 0 || offset >= directBuf.capacity()) return
         val inIdx = try { codec.dequeueInputBuffer(4_000) } catch (_: Throwable) { -1 }
         if (inIdx < 0) return
         val dst = codec.getInputBuffer(inIdx) ?: return
         dst.clear()
         val slice = directBuf.duplicate()
+        val safeLen = length
+            .coerceAtMost(dst.remaining())
+            .coerceAtMost((slice.capacity() - offset).coerceAtLeast(0))
+        if (safeLen <= 0) return
         slice.position(offset)
-        slice.limit(offset + length.coerceAtMost(dst.remaining()))
+        slice.limit(offset + safeLen)
         val actualLen = slice.remaining()
         dst.put(slice)
         try {

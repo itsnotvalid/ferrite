@@ -40,6 +40,10 @@ const CURLOPT_NOSIGNAL: c_int = 99;
 const CURLOPT_IPRESOLVE: c_int = 113;
 const CURLOPT_TIMEOUT_MS: c_int = 155;
 const CURLOPT_CONNECTTIMEOUT_MS: c_int = 156;
+const CURLOPT_PROTOCOLS: c_int = 181;
+const CURLOPT_REDIR_PROTOCOLS: c_int = 182;
+const CURLPROTO_HTTP: c_long = 1 << 0;
+const CURLPROTO_HTTPS: c_long = 1 << 1;
 const CURLINFO_RESPONSE_CODE: c_int = 0x200000 + 2;
 
 pub const DEFAULT_LINUX_UA: &str = "Ferrite/0.2 (X11; Linux x86_64)";
@@ -50,9 +54,8 @@ pub struct CurlApi {
     curl_easy_init: unsafe extern "C" fn() -> CURL,
     curl_easy_cleanup: unsafe extern "C" fn(CURL),
     curl_easy_perform: unsafe extern "C" fn(CURL) -> c_int,
-    curl_easy_setopt_ptr: unsafe extern "C" fn(CURL, c_int, *const c_void) -> c_int,
-    curl_easy_setopt_long: unsafe extern "C" fn(CURL, c_int, c_long) -> c_int,
-    curl_easy_getinfo_long: unsafe extern "C" fn(CURL, c_int, *mut c_long) -> c_int,
+    curl_easy_setopt: unsafe extern "C" fn(CURL, c_int, ...) -> c_int,
+    curl_easy_getinfo: unsafe extern "C" fn(CURL, c_int, ...) -> c_int,
     _curl_slist_append: unsafe extern "C" fn(*mut curl_slist, *const c_char) -> *mut curl_slist,
     _curl_slist_free_all: unsafe extern "C" fn(*mut curl_slist),
 }
@@ -69,9 +72,8 @@ impl CurlApi {
                     curl_easy_init: lib.sym("curl_easy_init")?,
                     curl_easy_cleanup: lib.sym("curl_easy_cleanup")?,
                     curl_easy_perform: lib.sym("curl_easy_perform")?,
-                    curl_easy_setopt_ptr: lib.sym("curl_easy_setopt")?,
-                    curl_easy_setopt_long: lib.sym("curl_easy_setopt")?,
-                    curl_easy_getinfo_long: lib.sym("curl_easy_getinfo")?,
+                    curl_easy_setopt: lib.sym("curl_easy_setopt")?,
+                    curl_easy_getinfo: lib.sym("curl_easy_getinfo")?,
                     _curl_slist_append: lib.sym("curl_slist_append")?,
                     _curl_slist_free_all: lib.sym("curl_slist_free_all")?,
                     _lib: lib,
@@ -264,17 +266,22 @@ where
     F: FnMut(&[u8]) -> bool,
 {
     let api = CurlApi::get().map_err(|e| (e, 0, 0))?;
+    ParsedHttpUrl::parse(url).map_err(|e| (e, 0, 0))?;
     let url_c = CString::new(url.trim()).map_err(|_| ("Invalid URL".to_string(), 0, 0))?;
-    let ua_c = CString::new(
-        user_agent
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or(DEFAULT_LINUX_UA),
-    )
-    .unwrap();
-    let ref_c = referer
+    let ua_str = user_agent
         .filter(|s| !s.trim().is_empty())
-        .and_then(|r| CString::new(r).ok());
+        .unwrap_or(DEFAULT_LINUX_UA);
+    if ua_str.contains(['\r', '\n', '\0']) {
+        return Err(("Invalid User-Agent header".to_string(), 0, 0));
+    }
+    let ua_c = CString::new(ua_str).map_err(|_| ("Invalid User-Agent".to_string(), 0, 0))?;
+    let ref_c = match referer.filter(|s| !s.trim().is_empty()) {
+        Some(r) if !r.contains(['\r', '\n', '\0']) => CString::new(r).ok(),
+        Some(_) => return Err(("Invalid Referer header".to_string(), 0, 0)),
+        None => None,
+    };
     let proxy_c = proxy_override.and_then(|p| CString::new(p.to_url_string()).ok());
+    let empty_c = CString::new("").unwrap();
     let noproxy_c = if !policy.no_proxy_list.is_empty() {
         CString::new(policy.no_proxy_list.join(",")).ok()
     } else {
@@ -296,28 +303,36 @@ where
         }
         let _guard = EasyGuard(api, easy);
 
-        (api.curl_easy_setopt_ptr)(easy, CURLOPT_URL, url_c.as_ptr() as *const c_void);
-        (api.curl_easy_setopt_ptr)(easy, CURLOPT_USERAGENT, ua_c.as_ptr() as *const c_void);
+        (api.curl_easy_setopt)(easy, CURLOPT_URL, url_c.as_ptr());
+        (api.curl_easy_setopt)(easy, CURLOPT_USERAGENT, ua_c.as_ptr());
+        (api.curl_easy_setopt)(easy, CURLOPT_PROTOCOLS, CURLPROTO_HTTP | CURLPROTO_HTTPS);
+        (api.curl_easy_setopt)(
+            easy,
+            CURLOPT_REDIR_PROTOCOLS,
+            CURLPROTO_HTTP | CURLPROTO_HTTPS,
+        );
         if let Some(rc) = &ref_c {
-            (api.curl_easy_setopt_ptr)(easy, CURLOPT_REFERER, rc.as_ptr() as *const c_void);
+            (api.curl_easy_setopt)(easy, CURLOPT_REFERER, rc.as_ptr());
         }
         if let Some(pc) = &proxy_c {
-            (api.curl_easy_setopt_ptr)(easy, CURLOPT_PROXY, pc.as_ptr() as *const c_void);
+            (api.curl_easy_setopt)(easy, CURLOPT_PROXY, pc.as_ptr());
+        } else {
+            (api.curl_easy_setopt)(easy, CURLOPT_PROXY, empty_c.as_ptr());
         }
         if let Some(npc) = &noproxy_c {
-            (api.curl_easy_setopt_ptr)(easy, CURLOPT_NOPROXY, npc.as_ptr() as *const c_void);
+            (api.curl_easy_setopt)(easy, CURLOPT_NOPROXY, npc.as_ptr());
         }
         let _ = CURLOPT_HTTPHEADER;
-        (api.curl_easy_setopt_long)(
+        (api.curl_easy_setopt)(
             easy,
             CURLOPT_IPRESOLVE,
             policy.ip_stack.curl_ipresolve_value() as c_long,
         );
-        (api.curl_easy_setopt_long)(easy, CURLOPT_FOLLOWLOCATION, 1);
-        (api.curl_easy_setopt_long)(easy, CURLOPT_NOSIGNAL, 1);
-        (api.curl_easy_setopt_long)(easy, CURLOPT_CONNECTTIMEOUT_MS, 10_000);
+        (api.curl_easy_setopt)(easy, CURLOPT_FOLLOWLOCATION, 1 as c_long);
+        (api.curl_easy_setopt)(easy, CURLOPT_NOSIGNAL, 1 as c_long);
+        (api.curl_easy_setopt)(easy, CURLOPT_CONNECTTIMEOUT_MS, 10_000 as c_long);
         if timeout_ms > 0 {
-            (api.curl_easy_setopt_long)(easy, CURLOPT_TIMEOUT_MS, timeout_ms as c_long);
+            (api.curl_easy_setopt)(easy, CURLOPT_TIMEOUT_MS, timeout_ms as c_long);
         }
 
         let mut ctx = WriteCallbackCtx {
@@ -326,12 +341,12 @@ where
             bytes_delivered: 0,
             on_chunk,
         };
-        (api.curl_easy_setopt_ptr)(
+        (api.curl_easy_setopt)(
             easy,
             CURLOPT_WRITEFUNCTION,
             curl_write_trampoline as *const c_void,
         );
-        (api.curl_easy_setopt_ptr)(
+        (api.curl_easy_setopt)(
             easy,
             CURLOPT_WRITEDATA,
             &mut ctx as *mut _ as *mut c_void,
@@ -339,7 +354,7 @@ where
 
         let rc = (api.curl_easy_perform)(easy);
         let mut http_code: c_long = 0;
-        (api.curl_easy_getinfo_long)(easy, CURLINFO_RESPONSE_CODE, &mut http_code);
+        (api.curl_easy_getinfo)(easy, CURLINFO_RESPONSE_CODE, &mut http_code as *mut c_long);
 
         if rc != CURLE_OK && !(rc == CURLE_WRITE_ERROR && ctx.aborted_by_caller) {
             return Err((
