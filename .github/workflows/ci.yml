@@ -5,7 +5,7 @@ name: Build & Package All Platforms
 
 on:
   push:
-    branches: [main, "feat/**"]
+    branches: [master, main, "feat/**"]
     tags: ["v*"]
   pull_request:
   workflow_dispatch:
