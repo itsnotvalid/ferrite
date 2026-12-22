@@ -288,7 +288,10 @@ fn resolve_system_curl_path() -> std::path::PathBuf {
     }
 }
 
-pub(crate) fn escape_curl_config_value(val: &str) -> String {
+pub(crate) fn escape_curl_config_value(val: &str) -> Result<String, String> {
+    if val.contains(['\r', '\n', '\0']) {
+        return Err("Curl config value contains forbidden control characters".to_string());
+    }
     let mut out = String::with_capacity(val.len() + 2);
     out.push('"');
     for ch in val.chars() {
@@ -299,7 +302,7 @@ pub(crate) fn escape_curl_config_value(val: &str) -> String {
         }
     }
     out.push('"');
-    out
+    Ok(out)
 }
 
 pub(crate) fn build_curl_redirect_request(
@@ -339,40 +342,49 @@ fn write_private_curl_config(
     proxy_url: Option<&str>,
     headers: &[(String, String)],
 ) -> Result<CurlConfigGuard, String> {
-    static CFG_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-    let seq = CFG_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let pid = std::process::id();
-    let path = std::env::temp_dir().join(format!("ferrite-curl-{}-{}.cfg", pid, seq));
     let mut cfg = String::new();
     if let Some(p) = proxy_url {
+        let escaped = escape_curl_config_value(p)?;
         cfg.push_str("proxy = ");
-        cfg.push_str(&escape_curl_config_value(p));
+        cfg.push_str(&escaped);
         cfg.push('\n');
     }
     for (k, v) in headers {
+        if k.contains(['\r', '\n', '\0', ':']) || v.contains(['\r', '\n', '\0']) {
+            return Err("Invalid HTTP header containing control characters".to_string());
+        }
+        let escaped = escape_curl_config_value(&format!("{}: {}", k, v))?;
         cfg.push_str("header = ");
-        cfg.push_str(&escape_curl_config_value(&format!("{}: {}", k, v)));
+        cfg.push_str(&escaped);
         cfg.push('\n');
     }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        let mut f = std::fs::OpenOptions::new()
-            .create(true)
-            .truncate(true)
-            .write(true)
-            .mode(0o600)
-            .open(&path)
-            .map_err(|e| format!("Failed to create curl config: {}", e))?;
-        f.write_all(cfg.as_bytes())
-            .map_err(|e| format!("Failed to write curl config: {}", e))?;
+
+    let pid = std::process::id();
+    let tmp_dir = std::env::temp_dir();
+    for _ in 0..8 {
+        let rand_tok = crate::store::generate_secure_token();
+        let path = tmp_dir.join(format!("ferrite-curl-{}-{}.cfg", pid, rand_tok));
+        let mut opts = std::fs::OpenOptions::new();
+        // `create_new(true)` uses O_CREAT | O_EXCL on POSIX (and CREATE_NEW on Windows),
+        // atomically refusing pre-existing files and symlinks (even dangling symlinks).
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        match opts.open(&path) {
+            Ok(mut f) => {
+                let guard = CurlConfigGuard(path);
+                f.write_all(cfg.as_bytes())
+                    .map_err(|e| format!("Failed to write curl config: {}", e))?;
+                return Ok(guard);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(format!("Failed to create curl config: {}", e)),
+        }
     }
-    #[cfg(not(unix))]
-    {
-        std::fs::write(&path, cfg.as_bytes())
-            .map_err(|e| format!("Failed to write curl config: {}", e))?;
-    }
-    Ok(CurlConfigGuard(path))
+    Err("Failed to allocate unique temporary curl config file".to_string())
 }
 
 fn execute_via_system_curl(
@@ -709,8 +721,40 @@ mod security_tests {
     #[test]
     fn curl_config_value_escaping_quotes_and_backslashes() {
         assert_eq!(
-            escape_curl_config_value(r#"Authorization: Bearer a"b\c"#),
+            escape_curl_config_value(r#"Authorization: Bearer a"b\c"#).unwrap(),
             r#""Authorization: Bearer a\"b\\c""#
         );
+    }
+
+    #[test]
+    fn curl_config_rejects_control_char_injection() {
+        assert!(escape_curl_config_value("http://proxy:8080\noutput = /tmp/pwn").is_err());
+        assert!(escape_curl_config_value("http://proxy:8080\r\nurl = file:///etc/passwd").is_err());
+        assert!(escape_curl_config_value("Bearer tok\0en").is_err());
+        assert!(
+            write_private_curl_config(Some("http://127.0.0.1:8080\noutput = /tmp/evil"), &[])
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn curl_config_creates_private_unpredictable_file() {
+        let guard = write_private_curl_config(
+            Some("http://127.0.0.1:8080"),
+            &[("Authorization".to_string(), "Bearer secret".to_string())],
+        )
+        .unwrap();
+        let content = std::fs::read_to_string(&guard.0).unwrap();
+        assert!(content.contains("proxy = \"http://127.0.0.1:8080\""));
+        assert!(content.contains("header = \"Authorization: Bearer secret\""));
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&guard.0).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+        let path = guard.0.clone();
+        drop(guard);
+        assert!(!path.exists(), "temp curl config must be removed on drop");
     }
 }

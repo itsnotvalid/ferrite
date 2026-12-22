@@ -124,6 +124,9 @@ pub struct ProxyConfig {
 impl ProxyConfig {
     /// Parses `http://[user:pass@]host:port`, `https://...`, `socks5://...`, or `socks5h://...`.
     pub fn parse(raw_url: &str) -> Result<Self, String> {
+        if raw_url.contains(['\r', '\n', '\0']) {
+            return Err("Proxy URL contains forbidden control characters".to_string());
+        }
         let trimmed = raw_url.trim();
         if trimmed.is_empty() {
             return Err("Empty proxy URL".to_string());
@@ -163,6 +166,13 @@ impl ProxyConfig {
             ProxyScheme::Https => 443,
             ProxyScheme::Socks5 | ProxyScheme::Socks5RemoteDns => 1080,
         })?;
+
+        if host.contains(['\r', '\n', '\0'])
+            || username.as_deref().is_some_and(|u| u.contains(['\r', '\n', '\0']))
+            || password.as_deref().is_some_and(|p| p.contains(['\r', '\n', '\0']))
+        {
+            return Err("Proxy URL component contains forbidden control characters".to_string());
+        }
 
         Ok(Self {
             scheme,
