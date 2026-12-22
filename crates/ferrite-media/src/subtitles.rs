@@ -202,8 +202,8 @@ pub fn parse_ssa_ass(raw: &str, base_pts_90k: i64) -> Vec<SubtitleCue> {
         let cleaned = strip_ass_overrides_and_trim(&text_raw);
         if !cleaned.is_empty() && end_ms > start_ms {
             cues.push(SubtitleCue {
-                start_pts_90k: base_pts_90k + start_ms * 90,
-                end_pts_90k: base_pts_90k + end_ms * 90,
+                start_pts_90k: base_pts_90k.saturating_add(start_ms.saturating_mul(90)),
+                end_pts_90k: base_pts_90k.saturating_add(end_ms.saturating_mul(90)),
                 text: cleaned,
                 format: SubtitleFormat::SsaAss,
             });
@@ -261,8 +261,8 @@ pub fn parse_microdvd(raw: &str, base_pts_90k: i64, default_fps: f64) -> Vec<Sub
         let end_ms = ((end_f as f64 / fps) * 1000.0) as i64;
         if !cleaned.is_empty() && end_ms > start_ms {
             cues.push(SubtitleCue {
-                start_pts_90k: base_pts_90k + start_ms * 90,
-                end_pts_90k: base_pts_90k + end_ms * 90,
+                start_pts_90k: base_pts_90k.saturating_add(start_ms.saturating_mul(90)),
+                end_pts_90k: base_pts_90k.saturating_add(end_ms.saturating_mul(90)),
                 text: cleaned,
                 format: SubtitleFormat::MicroDvd,
             });
@@ -296,8 +296,8 @@ pub fn parse_mpl2(raw: &str, base_pts_90k: i64) -> Vec<SubtitleCue> {
             .join("\n");
         if !text.is_empty() && e_ds > s_ds {
             cues.push(SubtitleCue {
-                start_pts_90k: base_pts_90k + s_ds * 100 * 90,
-                end_pts_90k: base_pts_90k + e_ds * 100 * 90,
+                start_pts_90k: base_pts_90k.saturating_add(s_ds.saturating_mul(9_000)),
+                end_pts_90k: base_pts_90k.saturating_add(e_ds.saturating_mul(9_000)),
                 text,
                 format: SubtitleFormat::Mpl2,
             });
@@ -363,8 +363,8 @@ pub fn parse_sami(raw: &str, base_pts_90k: i64) -> Vec<SubtitleCue> {
             .unwrap_or(start_ms + 4_000);
         if end_ms > start_ms {
             cues.push(SubtitleCue {
-                start_pts_90k: base_pts_90k + start_ms * 90,
-                end_pts_90k: base_pts_90k + end_ms * 90,
+                start_pts_90k: base_pts_90k.saturating_add(start_ms.saturating_mul(90)),
+                end_pts_90k: base_pts_90k.saturating_add(end_ms.saturating_mul(90)),
                 text: txt.clone(),
                 format: SubtitleFormat::Sami,
             });
@@ -399,8 +399,8 @@ pub fn parse_tmp(raw: &str, base_pts_90k: i64) -> Vec<SubtitleCue> {
         let next_start = rows.get(i + 1).map(|(n, _)| *n).unwrap_or(start_ms + max_dur);
         let end_ms = (start_ms + max_dur).min(next_start).max(start_ms + 500);
         cues.push(SubtitleCue {
-            start_pts_90k: base_pts_90k + start_ms * 90,
-            end_pts_90k: base_pts_90k + end_ms * 90,
+            start_pts_90k: base_pts_90k.saturating_add(start_ms.saturating_mul(90)),
+            end_pts_90k: base_pts_90k.saturating_add(end_ms.saturating_mul(90)),
             text: txt.clone(),
             format: SubtitleFormat::Tmp,
         });
@@ -449,8 +449,8 @@ pub fn parse_ttml(raw: &str, base_pts_90k: i64) -> Vec<SubtitleCue> {
         .join("\n");
         if !text.is_empty() && end_ms > start_ms {
             cues.push(SubtitleCue {
-                start_pts_90k: base_pts_90k + start_ms * 90,
-                end_pts_90k: base_pts_90k + end_ms * 90,
+                start_pts_90k: base_pts_90k.saturating_add(start_ms.saturating_mul(90)),
+                end_pts_90k: base_pts_90k.saturating_add(end_ms.saturating_mul(90)),
                 text,
                 format: SubtitleFormat::Ttml,
             });
@@ -565,7 +565,7 @@ pub fn parse_webvtt(raw: &str, base_pts_90k: i64) -> Vec<SubtitleCue> {
                 }
             }
             if let (Some(mts), Some(lms)) = (mpegts_ticks, local_ms) {
-                ts_offset_90k = mts - lms * 90;
+                ts_offset_90k = mts.saturating_sub(lms.saturating_mul(90));
             }
         }
         idx += 1;
@@ -635,8 +635,8 @@ fn parse_timed_cue_blocks(
 
         if !payload_lines.is_empty() && end_ms > start_ms {
             cues.push(SubtitleCue {
-                start_pts_90k: offset_90k + start_ms * 90,
-                end_pts_90k: offset_90k + end_ms * 90,
+                start_pts_90k: offset_90k.saturating_add(start_ms.saturating_mul(90)),
+                end_pts_90k: offset_90k.saturating_add(end_ms.saturating_mul(90)),
                 text: payload_lines.join("\n"),
                 format,
             });
@@ -677,7 +677,7 @@ pub fn parse_timestamp_ms(tok: &str) -> Option<i64> {
     let total_secs: i64 = match parts.as_slice() {
         [mm, ss] => mm.parse::<i64>().ok()? * 60 + ss.parse::<i64>().ok()?,
         [hh, mm, ss] => {
-            hh.parse::<i64>().ok()? * 3600
+            hh.parse::<i64>().ok()?.checked_mul(3600)?
                 + mm.parse::<i64>().ok()? * 60
                 + ss.parse::<i64>().ok()?
         }

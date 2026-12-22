@@ -551,6 +551,9 @@ pub fn download_opensubtitles_content(
     let policy = settings.network_policy();
 
     if id_or_url.starts_with("http://") || id_or_url.starts_with("https://") {
+        if !id_or_url.starts_with("https://") {
+            return Err("Direct subtitle download URLs must use https://".to_string());
+        }
         let resp = execute_http_request(&HttpRequestSpec::get(id_or_url), &policy)?;
         if !resp.is_success() {
             return Err(format!("Subtitle download HTTP {}", resp.status));
@@ -564,7 +567,11 @@ pub fn download_opensubtitles_content(
         .filter(|s| !s.trim().is_empty())
         .ok_or_else(|| "Set your free OpenSubtitles API key in Settings to download subtitles".to_string())?;
 
-    let body = format!("{{\"file_id\":{}}}", id_or_url.trim());
+    let trimmed_id = id_or_url.trim();
+    if trimmed_id.is_empty() || !trimmed_id.bytes().all(|b| b.is_ascii_digit()) {
+        return Err("Invalid OpenSubtitles file_id: expected positive integer".to_string());
+    }
+    let body = format!("{{\"file_id\":{}}}", trimmed_id);
     let req = HttpRequestSpec {
         method: "POST".to_string(),
         url: "https://api.opensubtitles.com/api/v1/download".to_string(),

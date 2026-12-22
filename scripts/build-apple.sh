@@ -141,7 +141,12 @@ package_macos_app_and_dmg() {
     cp "$icns_file" "$app_dir/Contents/Resources/AppIcon.icns"
     printf "APPL????" > "$app_dir/Contents/PkgInfo"
 
-    codesign --force --deep --sign - "$app_dir"
+    if [[ -n "${APPLE_SIGN_IDENTITY:-}" ]]; then
+        codesign --force --deep --options runtime --timestamp --sign "$APPLE_SIGN_IDENTITY" "$app_dir"
+    else
+        echo "==> APPLE_SIGN_IDENTITY not set; applying ad-hoc dev signature"
+        codesign --force --deep --sign - "$app_dir"
+    fi
     rm -rf "$ROOT_DIR/build/Ferrite.app"
     cp -R "$app_dir" "$ROOT_DIR/build/Ferrite.app"
 

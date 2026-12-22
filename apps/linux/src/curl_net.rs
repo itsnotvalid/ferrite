@@ -36,6 +36,10 @@ const CURLOPT_HTTPHEADER: c_int = 10023;
 const CURLOPT_NOPROXY: c_int = 10177;
 const CURLOPT_WRITEFUNCTION: c_int = 20011;
 const CURLOPT_FOLLOWLOCATION: c_int = 52;
+const CURLOPT_SSL_VERIFYPEER: c_int = 64;
+const CURLOPT_MAXREDIRS: c_int = 68;
+const CURLOPT_SSL_VERIFYHOST: c_int = 81;
+const MAX_HTTP_GET_BYTES: usize = 32 * 1024 * 1024;
 const CURLOPT_NOSIGNAL: c_int = 99;
 const CURLOPT_IPRESOLVE: c_int = 113;
 const CURLOPT_TIMEOUT_MS: c_int = 155;
@@ -151,6 +155,7 @@ pub fn http_get_bytes_with_policy(
     router: Option<&SmartRouter>,
 ) -> Result<Vec<u8>, String> {
     let mut out = Vec::new();
+    let mut exceeded = false;
     let stop = AtomicBool::new(false);
     http_stream_chunks_with_policy(
         url,
@@ -161,10 +166,17 @@ pub fn http_get_bytes_with_policy(
         router,
         &stop,
         |chunk| {
+            if out.len().saturating_add(chunk.len()) > MAX_HTTP_GET_BYTES {
+                exceeded = true;
+                return false;
+            }
             out.extend_from_slice(chunk);
             true
         },
     )?;
+    if exceeded {
+        return Err(format!("HTTP response exceeded {} byte limit", MAX_HTTP_GET_BYTES));
+    }
     Ok(out)
 }
 
@@ -328,7 +340,10 @@ where
             CURLOPT_IPRESOLVE,
             policy.ip_stack.curl_ipresolve_value() as c_long,
         );
+        (api.curl_easy_setopt)(easy, CURLOPT_SSL_VERIFYPEER, 1 as c_long);
+        (api.curl_easy_setopt)(easy, CURLOPT_SSL_VERIFYHOST, 2 as c_long);
         (api.curl_easy_setopt)(easy, CURLOPT_FOLLOWLOCATION, 1 as c_long);
+        (api.curl_easy_setopt)(easy, CURLOPT_MAXREDIRS, 5 as c_long);
         (api.curl_easy_setopt)(easy, CURLOPT_NOSIGNAL, 1 as c_long);
         (api.curl_easy_setopt)(easy, CURLOPT_CONNECTTIMEOUT_MS, 10_000 as c_long);
         if timeout_ms > 0 {

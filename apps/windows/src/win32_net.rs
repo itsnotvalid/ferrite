@@ -149,7 +149,9 @@ pub fn http_get_bytes_with_policy(
     policy: &NetworkPolicy,
     router: Option<&SmartRouter>,
 ) -> Result<(String, Vec<u8>), String> {
+    const MAX_HTTP_GET_BYTES: usize = 32 * 1024 * 1024;
     let mut out = Vec::new();
+    let mut exceeded = false;
     let mut ct_captured = String::new();
     let stop = AtomicBool::new(false);
     http_stream_chunks_with_policy(
@@ -164,10 +166,17 @@ pub fn http_get_bytes_with_policy(
             ct_captured = content_type.to_string();
         },
         |chunk| {
+            if out.len().saturating_add(chunk.len()) > MAX_HTTP_GET_BYTES {
+                exceeded = true;
+                return false;
+            }
             out.extend_from_slice(chunk);
             true
         },
     )?;
+    if exceeded {
+        return Err(format!("HTTP response exceeded {} byte limit", MAX_HTTP_GET_BYTES));
+    }
     Ok((ct_captured, out))
 }
 
@@ -579,11 +588,26 @@ where
         sock.write_all(req.as_bytes())
             .map_err(|e| (e.to_string(), 0))?;
 
+        const MAX_HTTP_LINE_BYTES: usize = 8 * 1024;
+        const MAX_HTTP_HEADERS: usize = 128;
+        let read_bounded_line = |r: &mut BufReader<std::net::TcpStream>, code: u32| -> Result<Option<String>, (String, u32)> {
+            let mut buf = Vec::with_capacity(256);
+            let n = r
+                .by_ref()
+                .take((MAX_HTTP_LINE_BYTES + 1) as u64)
+                .read_until(b'\n', &mut buf)
+                .map_err(|e| (e.to_string(), code))?;
+            if n == 0 {
+                return Ok(None);
+            }
+            if buf.len() > MAX_HTTP_LINE_BYTES {
+                return Err(("HTTP header/status line exceeded 8 KiB limit".to_string(), code));
+            }
+            Ok(Some(String::from_utf8_lossy(&buf).into_owned()))
+        };
+
         let mut reader = BufReader::with_capacity(32_768, sock);
-        let mut status_line = String::new();
-        reader
-            .read_line(&mut status_line)
-            .map_err(|e| (e.to_string(), 0))?;
+        let status_line = read_bounded_line(&mut reader, 0)?.unwrap_or_default();
         let status_code = status_line
             .split_whitespace()
             .nth(1)
@@ -592,13 +616,17 @@ where
 
         let mut location: Option<String> = None;
         let mut is_chunked = false;
+        let mut header_count = 0usize;
         loop {
-            let mut line = String::new();
-            let n = reader
-                .read_line(&mut line)
-                .map_err(|e| (e.to_string(), status_code))?;
-            if n == 0 || line == "\r\n" || line == "\n" {
+            let Some(line) = read_bounded_line(&mut reader, status_code)? else {
                 break;
+            };
+            if line == "\r\n" || line == "\n" {
+                break;
+            }
+            header_count += 1;
+            if header_count > MAX_HTTP_HEADERS {
+                return Err(("HTTP response exceeded maximum header count".to_string(), status_code));
             }
             if let Some((k, v)) = line.split_once(':') {
                 let key = k.trim().to_ascii_lowercase();
@@ -616,7 +644,11 @@ where
 
         if matches!(status_code, 301 | 302 | 303 | 307 | 308) {
             if let Some(loc) = location {
-                current_url = ferrite_media::resolve_relative_url(&current_url, &loc);
+                let resolved = ferrite_media::resolve_relative_url(&current_url, &loc);
+                if !(resolved.starts_with("http://") || resolved.starts_with("https://")) {
+                    return Err(("Blocked redirect to unsupported URI scheme".to_string(), status_code));
+                }
+                current_url = resolved;
                 continue;
             }
         }
@@ -627,14 +659,9 @@ where
 
         if is_chunked {
             while !stop_flag.load(Ordering::Relaxed) {
-                let mut sz_line = String::new();
-                if reader
-                    .read_line(&mut sz_line)
-                    .map_err(|e| (e.to_string(), status_code))?
-                    == 0
-                {
+                let Some(sz_line) = read_bounded_line(&mut reader, status_code)? else {
                     break;
-                }
+                };
                 let hex = sz_line.trim().split(';').next().unwrap_or("0");
                 let Ok(chunk_len) = usize::from_str_radix(hex, 16) else {
                     break;

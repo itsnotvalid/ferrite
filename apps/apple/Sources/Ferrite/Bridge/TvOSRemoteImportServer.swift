@@ -179,17 +179,41 @@ public final class LanRemoteImportServer {
         }
     }
 
-    nonisolated private static func parseContentLength(_ headerText: String) -> Int {
+    nonisolated internal static func parseContentLength(_ headerText: String) -> Int {
+        var found: Int? = nil
         for line in headerText.split(separator: "\r\n") {
             if let colon = line.firstIndex(of: ":") {
                 let key = line[..<colon].trimmingCharacters(in: .whitespaces).lowercased()
+                if key == "transfer-encoding" {
+                    return -1
+                }
                 if key == "content-length" {
                     let val = line[line.index(after: colon)...].trimmingCharacters(in: .whitespaces)
-                    return Int(val) ?? -1
+                    guard let parsed = Int(val), parsed >= 0 else { return -1 }
+                    if let prev = found, prev != parsed {
+                        return -1
+                    }
+                    found = parsed
                 }
             }
         }
-        return 0
+        return found ?? 0
+    }
+
+    nonisolated internal static func escapeHTML(_ raw: String) -> String {
+        var out = ""
+        out.reserveCapacity(raw.count + 16)
+        for ch in raw {
+            switch ch {
+            case "&": out.append("&amp;")
+            case "<": out.append("&lt;")
+            case ">": out.append("&gt;")
+            case "\"": out.append("&quot;")
+            case "'": out.append("&#39;")
+            default: out.append(ch)
+            }
+        }
+        return out
     }
 
     nonisolated private static func sendHTTPResponse(_ conn: NWConnection, status: String, body: String) {
@@ -223,7 +247,7 @@ public final class LanRemoteImportServer {
 
     nonisolated private static func portalHTML(csrfToken: String, banner: String?) -> String {
         let bannerHTML = banner.map {
-            "<div style='padding:12px;background:#14532d;border-radius:8px;margin-bottom:16px;'>\($0)</div>"
+            "<div style='padding:12px;background:#14532d;border-radius:8px;margin-bottom:16px;'>\(escapeHTML($0))</div>"
         } ?? ""
         return """
         <!doctype html><html><head><meta charset="utf-8">

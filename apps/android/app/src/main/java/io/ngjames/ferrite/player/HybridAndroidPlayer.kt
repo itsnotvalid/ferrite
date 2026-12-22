@@ -93,6 +93,7 @@ class HybridAndroidPlayer(private val context: Context) : FerriteCodecEngine.Lis
     var proxyUrl: String = ""
 
     private val mainHandler = Handler(Looper.getMainLooper())
+    private val probeExecutor = java.util.concurrent.Executors.newFixedThreadPool(2)
     private val rustEngine = FerriteCodecEngine(context.applicationContext).also { it.listener = this }
     private var exoPlayer: ExoPlayer? = null
     private val sysSampler = AndroidSystemTelemetrySampler()
@@ -310,7 +311,7 @@ class HybridAndroidPlayer(private val context: Context) : FerriteCodecEngine.Lis
             (streamRoutes.size > 1 || (proxyMode.equals("smart", ignoreCase = true) && proxyUrl.isNotBlank()))
 
         if (shouldProbeSmart && cat != null) {
-            Thread({
+            probeExecutor.execute {
                 val picked = cat.selectSmartRoute(channel.id, idx, 750)
                 mainHandler.post {
                     if (gen != playGeneration) return@post
@@ -325,7 +326,7 @@ class HybridAndroidPlayer(private val context: Context) : FerriteCodecEngine.Lis
                     val ref = chosenRoute?.referer ?: channel.activeReferer
                     startUrl(targetUrl, ua, ref)
                 }
-            }, "ferrite-smart-probe").start()
+            }
             return
         }
 
@@ -583,9 +584,9 @@ class HybridAndroidPlayer(private val context: Context) : FerriteCodecEngine.Lis
     private fun reportRouteOutcome(url: String, success: Boolean, latencyMs: Long) {
         val cat = catalogRef ?: return
         val viaProxy = activeRouteViaProxy
-        Thread({
+        probeExecutor.execute {
             runCatching { cat.reportSmartRoute(url, success, latencyMs, viaProxy) }
-        }, "ferrite-route-report").start()
+        }
     }
 
     override fun onFirstVideoFrame(startupMs: Long) {

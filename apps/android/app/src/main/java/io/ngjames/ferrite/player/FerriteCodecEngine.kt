@@ -280,12 +280,14 @@ class FerriteCodecEngine(private val appContext: Context) {
         running.set(false)
         networkThread?.interrupt()
         decoderThread?.interrupt()
-        try { networkThread?.join(600) } catch (_: InterruptedException) {}
-        try { decoderThread?.join(600) } catch (_: InterruptedException) {}
+        val netT = networkThread
+        val decT = decoderThread
+        try { netT?.join(2_500) } catch (_: InterruptedException) {}
+        try { decT?.join(2_500) } catch (_: InterruptedException) {}
+        val workersStillAlive = (netT?.isAlive == true) || (decT?.isAlive == true)
         networkThread = null
         decoderThread = null
 
-        releaseCodecs()
         releaseMulticastLock()
         directLpcmMode = false
         synchronized(subtitleCues) { subtitleCues.clear() }
@@ -294,8 +296,21 @@ class FerriteCodecEngine(private val appContext: Context) {
 
         val h = sessionHandle
         sessionHandle = 0L
-        if (h != 0L) {
-            NativeBridge.nativeSessionDestroy(h)
+        if (!workersStillAlive) {
+            releaseCodecs()
+            if (h != 0L) {
+                NativeBridge.nativeSessionDestroy(h)
+            }
+        } else {
+            // Defer native teardown until blocked worker threads finish to prevent UAF
+            Thread({
+                try { netT?.join(10_000) } catch (_: InterruptedException) {}
+                try { decT?.join(10_000) } catch (_: InterruptedException) {}
+                releaseCodecs()
+                if (h != 0L) {
+                    NativeBridge.nativeSessionDestroy(h)
+                }
+            }, "ferrite-teardown-reaper").start()
         }
     }
 
@@ -843,7 +858,8 @@ class FerriteCodecEngine(private val appContext: Context) {
                             currentPlayedPtsUs = maxOf(currentPlayedPtsUs, vInfo.presentationTimeUs)
                             latestPlayedPtsUs = currentPlayedPtsUs
                             val renderTimestampNs = if (baseMediaPtsUs != Long.MIN_VALUE) {
-                                val deltaMediaNs = ((vInfo.presentationTimeUs - baseMediaPtsUs) * 1000L / activeRate).toLong()
+                                val safeRate = activeRate.coerceAtLeast(0.1f)
+                                val deltaMediaNs = ((vInfo.presentationTimeUs - baseMediaPtsUs) * 1000L / safeRate).toLong()
                                 (baseWallNs + deltaMediaNs).coerceAtLeast(System.nanoTime() - 40_000_000L)
                             } else {
                                 System.nanoTime()
@@ -1244,13 +1260,16 @@ class FerriteCodecEngine(private val appContext: Context) {
         if (codec == null || length <= 0 || offset < 0 || offset >= directBuf.capacity()) return
         val inIdx = try { codec.dequeueInputBuffer(4_000) } catch (_: Throwable) { -1 }
         if (inIdx < 0) return
-        val dst = codec.getInputBuffer(inIdx) ?: return
+        val dst = try { codec.getInputBuffer(inIdx) } catch (_: Throwable) { null } ?: return
         dst.clear()
         val slice = directBuf.duplicate()
         val safeLen = length
             .coerceAtMost(dst.remaining())
             .coerceAtMost((slice.capacity() - offset).coerceAtLeast(0))
-        if (safeLen <= 0) return
+        if (safeLen <= 0) {
+            try { codec.queueInputBuffer(inIdx, 0, 0, ptsUs, 0) } catch (_: Throwable) {}
+            return
+        }
         slice.position(offset)
         slice.limit(offset + safeLen)
         val actualLen = slice.remaining()

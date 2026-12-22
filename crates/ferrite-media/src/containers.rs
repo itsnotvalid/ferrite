@@ -96,7 +96,7 @@ impl ContainerMetadata {
                 let end = ch
                     .end_ms
                     .or_else(|| self.chapters.get(i + 1).map(|n| n.start_ms))
-                    .unwrap_or(ch.start_ms + 90_000);
+                    .unwrap_or(ch.start_ms.saturating_add(90_000));
                 if end > ch.start_ms {
                     return Some((ch.start_ms, end));
                 }
@@ -112,7 +112,7 @@ impl ContainerMetadata {
                 let end = ch
                     .end_ms
                     .or(self.duration_ms)
-                    .unwrap_or(ch.start_ms + 120_000);
+                    .unwrap_or(ch.start_ms.saturating_add(120_000));
                 if end > ch.start_ms {
                     return Some((ch.start_ms, end));
                 }

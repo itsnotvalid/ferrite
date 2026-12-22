@@ -1668,7 +1668,7 @@ fn run_single_route_attempt(
         // Drain newly decoded CEA-608, DVB Teletext, WebVTT, or SRT subtitle cues
         for mut cue in sess.drain_subtitles() {
             if cue.end_pts_90k <= cue.start_pts_90k {
-                cue.end_pts_90k = cue.start_pts_90k + 3 * 90_000;
+                cue.end_pts_90k = cue.start_pts_90k.saturating_add(3 * 90_000);
             }
             if !cue.text.trim().is_empty() {
                 subtitle_cues.push(cue);
@@ -1698,8 +1698,8 @@ fn run_single_route_attempt(
             let active_sub = if !subs_enabled.load(Ordering::Relaxed) {
                 String::new()
             } else if let Some(pts) = latest_pts_90k {
-                let delay_90k = sub_delay_arc.lock().map(|d| *d as i64).unwrap_or(0) * 90;
-                let query_pts = pts - delay_90k;
+                let delay_90k = sub_delay_arc.lock().map(|d| *d as i64).unwrap_or(0).saturating_mul(90);
+                let query_pts = pts.saturating_sub(delay_90k);
                 subtitle_cues
                     .iter()
                     .rev()

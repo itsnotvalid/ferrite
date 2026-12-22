@@ -2885,6 +2885,13 @@ unsafe fn drain_linux_send_to_tv_commands(gtk: &GtkApi, ctx: &mut LinuxGuiContex
         match cmd.kind.as_str() {
             "play_url" => {
                 if let Some(url) = cmd.url {
+                    let lower = url.trim().to_ascii_lowercase();
+                    if !(lower.starts_with("http://") || lower.starts_with("https://"))
+                        || url.contains(['\r', '\n', '\0'])
+                    {
+                        set_status_label(gtk, ctx, "Blocked unsupported Send to TV URL scheme");
+                        continue;
+                    }
                     let title = cmd.title.unwrap_or_else(|| "Send to TV Stream".to_string());
                     ctx.selected_channel_id = None;
                     ctx.active_media_url = Some(url.clone());

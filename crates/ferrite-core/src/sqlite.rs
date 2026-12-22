@@ -19,11 +19,11 @@ pub struct sqlite3_stmt {
     _private: [u8; 0],
 }
 
-type SqliteDestructor = Option<unsafe extern "C" fn(*mut c_void)>;
+type SqliteDestructor = *const c_void;
 
 fn sqlite_transient() -> SqliteDestructor {
     // SQLITE_TRANSIENT == ((sqlite3_destructor_type)-1), instructing SQLite to copy buffer immediately.
-    unsafe { std::mem::transmute::<isize, SqliteDestructor>(-1) }
+    (-1isize) as *const c_void
 }
 
 #[cfg_attr(target_os = "windows", link(name = "winsqlite3"))]
@@ -34,6 +34,7 @@ fn sqlite_transient() -> SqliteDestructor {
 extern "C" {
     fn sqlite3_open(filename: *const c_char, pp_db: *mut *mut sqlite3) -> c_int;
     fn sqlite3_close(db: *mut sqlite3) -> c_int;
+    fn sqlite3_busy_timeout(db: *mut sqlite3, ms: c_int) -> c_int;
     fn sqlite3_errmsg(db: *mut sqlite3) -> *const c_char;
     fn sqlite3_exec(
         db: *mut sqlite3,
@@ -130,6 +131,7 @@ impl Connection {
                 message: msg,
             });
         }
+        unsafe { sqlite3_busy_timeout(db, 5000); }
         let conn = Self { raw: db };
         conn.execute_batch(
             "PRAGMA journal_mode = WAL;

@@ -389,6 +389,7 @@ impl MpvRuntimeEngine {
     }
 
     pub fn load_file(&self, url_or_path: &str) -> Result<(), String> {
+        validate_mpv_media_uri(url_or_path)?;
         let c_cmd = CString::new("loadfile").map_err(|e| e.to_string())?;
         let c_url = CString::new(url_or_path).map_err(|e| e.to_string())?;
         let c_mode = CString::new("replace").map_err(|e| e.to_string())?;
@@ -412,6 +413,7 @@ impl MpvRuntimeEngine {
     }
 
     pub fn add_subtitle(&self, path_or_url: &str) -> Result<(), String> {
+        validate_mpv_media_uri(path_or_url)?;
         let c_cmd = CString::new("sub-add").map_err(|e| e.to_string())?;
         let c_path = CString::new(path_or_url).map_err(|e| e.to_string())?;
         let c_mode = CString::new("select").map_err(|e| e.to_string())?;
@@ -716,4 +718,27 @@ pub fn requires_ffmpeg_fallback_for_path(url_or_path: &str) -> bool {
         ".dtshd", ".thd", ".truehd", ".bdmv", ".vob", ".iso", ".img", ".dvdmedia", ".mkv", ".mka",
     ];
     EXTS.iter().any(|ext| clean.ends_with(ext))
+}
+
+
+/// Validates a URI or local filesystem path before passing it to libmpv `loadfile`/`sub-add`.
+/// Blocks dangerous libmpv/FFmpeg pseudo-protocols (`edl://`, `av://`, `fd://`, `lavfi://`, `memory://`, etc.).
+pub fn validate_mpv_media_uri(input: &str) -> Result<(), String> {
+    let trimmed = input.trim();
+    if trimmed.is_empty() || trimmed.contains(['\r', '\n', '\0']) {
+        return Err("Invalid empty or control-character media URI".to_string());
+    }
+    if let Some(idx) = trimmed.find("://") {
+        let scheme = trimmed[..idx].to_ascii_lowercase();
+        let allowed = matches!(
+            scheme.as_str(),
+            "http" | "https" | "udp" | "rtp" | "rtsp" | "rtmp" | "rtmps" | "srt" | "file"
+        );
+        if !allowed {
+            return Err(format!("Blocked unsupported media URI scheme '{}://'", scheme));
+        }
+    } else if trimmed.starts_with('-') {
+        return Err("Media path cannot start with '-' option prefix".to_string());
+    }
+    Ok(())
 }

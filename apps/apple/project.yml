@@ -35,7 +35,7 @@ targets:
         LSMinimumSystemVersion: "14.0"
         NSHighResolutionCapable: true
         NSAppTransportSecurity:
-          NSAllowsArbitraryLoads: true
+          NSAllowsLocalNetworking: true
     settings:
       base:
         PRODUCT_NAME: Ferrite
@@ -65,7 +65,7 @@ targets:
           - audio
         NSLocalNetworkUsageDescription: "Ferrite uses your local network for IPv4/IPv6 UDP/RTP multicast streams, AirPlay/DLNA/Google Cast discovery, and LAN playlist import."
         NSAppTransportSecurity:
-          NSAllowsArbitraryLoads: true
+          NSAllowsLocalNetworking: true
         UISupportedInterfaceOrientations:
           - UIInterfaceOrientationPortrait
           - UIInterfaceOrientationLandscapeLeft
@@ -106,7 +106,7 @@ targets:
           - audio
         NSLocalNetworkUsageDescription: "Ferrite uses your local network for IPv4/IPv6 UDP/RTP multicast streams, AirPlay/DLNA/Google Cast discovery, and the Apple TV LAN playlist importer."
         NSAppTransportSecurity:
-          NSAllowsArbitraryLoads: true
+          NSAllowsLocalNetworking: true
     settings:
       base:
         PRODUCT_NAME: Ferrite

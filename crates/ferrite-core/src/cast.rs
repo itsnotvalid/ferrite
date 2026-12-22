@@ -670,10 +670,13 @@ pub fn parse_upnp_device_xml(
             extract_xml_tag_text(svc_block, "serviceType"),
             extract_xml_tag_text(svc_block, "controlURL"),
         ) {
-            if stype.contains("AVTransport:") {
-                av_ctrl = Some(resolve_http_url(location_url, &curl));
-            } else if stype.contains("RenderingControl:") {
-                rc_ctrl = Some(resolve_http_url(location_url, &curl));
+            let resolved = resolve_http_url(location_url, &curl);
+            if is_same_origin_url(location_url, &resolved) {
+                if stype.contains("AVTransport:") {
+                    av_ctrl = Some(resolved);
+                } else if stype.contains("RenderingControl:") {
+                    rc_ctrl = Some(resolved);
+                }
             }
         }
     }
@@ -777,6 +780,9 @@ fn dlna_soap_call(
 }
 
 fn airplay_start_playback(base_url: &str, stream_url: &str) -> Result<(), String> {
+    if stream_url.contains(['\r', '\n', '\0']) {
+        return Err("Invalid control characters in AirPlay stream URL".to_string());
+    }
     let url = format!("{}/play", base_url.trim_end_matches('/'));
     let body = format!(
         "Content-Location: {}\nStart-Position: 0.000000\n",
@@ -1185,6 +1191,18 @@ fn resolve_http_url(base_url: &str, path: &str) -> String {
         }
     }
     trimmed.to_string()
+}
+
+pub(crate) fn is_same_origin_url(base_url: &str, candidate_url: &str) -> bool {
+    let (Ok(base), Ok(cand)) = (
+        ParsedHttpUrl::parse(base_url),
+        ParsedHttpUrl::parse(candidate_url),
+    ) else {
+        return false;
+    };
+    base.is_https == cand.is_https
+        && base.port == cand.port
+        && base.host.eq_ignore_ascii_case(&cand.host)
 }
 
 fn xml_escape(s: &str) -> String {

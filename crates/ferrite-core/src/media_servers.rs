@@ -474,11 +474,12 @@ pub fn sync_progress_to_media_server(
         "jellyfin" | "emby" => {
             let prefix = if share.protocol == "emby" { "/emby" } else { "" };
             let url = format!("{}{}/Sessions/Playing/Progress", base, prefix);
-            let body = format!(
-                "{{\"ItemId\":\"{}\",\"PositionTicks\":{},\"IsPaused\":true}}",
-                remote_id,
+            let mut body = String::from("{\"ItemId\":");
+            crate::json::push_json_str(&mut body, remote_id);
+            body.push_str(&format!(
+                ",\"PositionTicks\":{},\"IsPaused\":true}}",
                 position_ms.saturating_mul(10_000)
-            );
+            ));
             let mut req = HttpRequestSpec {
                 method: "POST".to_string(),
                 url,

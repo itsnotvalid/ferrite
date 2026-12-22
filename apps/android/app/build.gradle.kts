@@ -28,12 +28,29 @@ android {
         }
     }
 
+    signingConfigs {
+        create("release") {
+            val ksPath = System.getenv("FERRITE_RELEASE_KEYSTORE")
+            if (!ksPath.isNullOrBlank()) {
+                storeFile = file(ksPath)
+                storePassword = System.getenv("FERRITE_RELEASE_STORE_PASSWORD") ?: ""
+                keyAlias = System.getenv("FERRITE_RELEASE_KEY_ALIAS") ?: ""
+                keyPassword = System.getenv("FERRITE_RELEASE_KEY_PASSWORD") ?: ""
+            }
+        }
+    }
+
     buildTypes {
         release {
             isMinifyEnabled = true
             isShrinkResources = true
-            // Sign with debug key when no custom release keystore is injected so CI release APKs install directly
-            signingConfig = signingConfigs.getByName("debug")
+            val hasReleaseKeystore = !System.getenv("FERRITE_RELEASE_KEYSTORE").isNullOrBlank()
+            val allowDebugSign = System.getenv("FERRITE_ALLOW_DEBUG_RELEASE_SIGNING") == "true"
+            signingConfig = when {
+                hasReleaseKeystore -> signingConfigs.getByName("release")
+                allowDebugSign -> signingConfigs.getByName("debug")
+                else -> null
+            }
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"
@@ -52,6 +69,7 @@ android {
 }
 
 dependencies {
+    testImplementation("junit:junit:4.13.2")
     implementation("androidx.core:core-ktx:1.15.0")
     implementation("androidx.activity:activity-ktx:1.9.3")
     implementation("androidx.appcompat:appcompat:1.7.0")

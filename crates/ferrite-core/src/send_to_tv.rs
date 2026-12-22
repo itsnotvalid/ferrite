@@ -383,16 +383,22 @@ fn handle_client(
         return write_response(&mut stream, 200, "text/html; charset=utf-8", html.as_bytes());
     }
 
-    // Require session CSRF token on upload/restore/import endpoints before reading large bodies.
-    if matches!(path, "/api/upload" | "/api/restore-backup" | "/api/import-m3u")
-        && csrf_hdr.as_deref() != Some(csrf_token)
-    {
-        return write_response(
-            &mut stream,
-            403,
-            "application/json",
-            br#"{"error":"csrf_token_required"}"#,
-        );
+    // Require session CSRF token on ALL state-changing API endpoints before reading bodies.
+    if matches!(
+        path,
+        "/api/play-now" | "/api/upload" | "/api/restore-backup" | "/api/import-m3u"
+    ) {
+        let token_ok = csrf_hdr
+            .as_deref()
+            .is_some_and(|hdr| crate::sha256::constant_time_eq(hdr.as_bytes(), csrf_token.as_bytes()));
+        if !token_ok {
+            return write_response(
+                &mut stream,
+                403,
+                "application/json",
+                br#"{"error":"csrf_token_required"}"#,
+            );
+        }
     }
 
     // Reject oversized bodies cleanly instead of silently truncating.
@@ -502,8 +508,26 @@ fn handle_client(
             }
         }
         ("POST", "/api/upload") => {
-            let fname = file_name_hdr.unwrap_or_else(|| "upload.mp4".to_string());
-            let dest = inbox_dir.join(&fname);
+            let raw_fname = file_name_hdr.unwrap_or_else(|| "upload.mp4".to_string());
+            if !is_allowed_upload_filename(&raw_fname) {
+                return write_response(
+                    &mut stream,
+                    400,
+                    "application/json",
+                    br#"{"error":"unsupported_file_type"}"#,
+                );
+            }
+            const MAX_INBOX_QUOTA_BYTES: u64 = 256 * 1024 * 1024;
+            let current_used = inbox_dir_usage_bytes(inbox_dir);
+            if current_used.saturating_add(body.len() as u64) > MAX_INBOX_QUOTA_BYTES {
+                return write_response(
+                    &mut stream,
+                    507,
+                    "application/json",
+                    br#"{"error":"inbox_quota_exceeded"}"#,
+                );
+            }
+            let (fname, dest) = unique_inbox_path(inbox_dir, &raw_fname);
             std::fs::write(&dest, &body)?;
             let lower = fname.to_ascii_lowercase();
             if lower.ends_with(".m3u") || lower.ends_with(".m3u8") {
@@ -565,6 +589,11 @@ fn serve_file_with_range(
 ) -> std::io::Result<()> {
     let mut file = File::open(path)?;
     let total = file.metadata()?.len();
+    if total == 0 && range_hdr.is_some() {
+        let hdr = "HTTP/1.1 416 Range Not Satisfiable\r\nContent-Range: bytes */0\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+        stream.write_all(hdr.as_bytes())?;
+        return stream.flush();
+    }
     let (start, end, is_partial) = if let Some(rh) = range_hdr.and_then(|r| r.strip_prefix("bytes=")) {
         let (s_str, e_str) = rh.split_once('-').unwrap_or((rh, ""));
         let s = s_str.trim().parse::<u64>().unwrap_or(0).min(total.saturating_sub(1));
@@ -666,6 +695,50 @@ fn sanitize_filename(raw: &str) -> String {
     }
 }
 
+pub(crate) fn is_allowed_upload_filename(fname: &str) -> bool {
+    let lower = fname.to_ascii_lowercase();
+    const ALLOWED_EXTS: &[&str] = &[
+        ".m3u", ".m3u8", ".txt", ".json", ".mp4", ".mkv", ".ts", ".m2ts", ".mov",
+        ".webm", ".avi", ".flv", ".mp3", ".aac", ".flac", ".srt", ".vtt", ".ass", ".ssa",
+    ];
+    ALLOWED_EXTS.iter().any(|ext| lower.ends_with(ext))
+}
+
+fn inbox_dir_usage_bytes(dir: &Path) -> u64 {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return 0;
+    };
+    let mut total: u64 = 0;
+    for entry in entries.flatten() {
+        if let Ok(meta) = entry.metadata() {
+            if meta.is_file() {
+                total = total.saturating_add(meta.len());
+            }
+        }
+    }
+    total
+}
+
+fn unique_inbox_path(inbox_dir: &Path, fname: &str) -> (String, PathBuf) {
+    let candidate = inbox_dir.join(fname);
+    if !candidate.exists() {
+        return (fname.to_string(), candidate);
+    }
+    let stem = Path::new(fname)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("upload");
+    let ext = Path::new(fname)
+        .extension()
+        .and_then(|s| s.to_str())
+        .map(|e| format!(".{}", e))
+        .unwrap_or_default();
+    let suffix = &generate_random_hex_token()[..8];
+    let unique_name = format!("{}-{}{}", stem, suffix, ext);
+    let path = inbox_dir.join(&unique_name);
+    (unique_name, path)
+}
+
 fn generate_random_hex_token() -> String {
     static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
     let mut entropy = [0u8; 32];
@@ -679,18 +752,23 @@ fn generate_random_hex_token() -> String {
         }
     }
     if !filled {
+        use std::collections::hash_map::RandomState;
+        use std::hash::{BuildHasher, Hasher};
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_nanos())
             .unwrap_or(0);
         let pid = std::process::id() as u64;
         let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
-        let mut seed = Vec::with_capacity(48);
+        let mut seed = Vec::with_capacity(80);
         seed.extend_from_slice(&nanos.to_le_bytes());
         seed.extend_from_slice(&pid.to_le_bytes());
         seed.extend_from_slice(&seq.to_le_bytes());
-        let addr = (&seed as *const Vec<u8>) as usize as u64;
-        seed.extend_from_slice(&addr.to_le_bytes());
+        for i in 0..4u64 {
+            let mut h = RandomState::new().build_hasher();
+            h.write_u64(seq.wrapping_add(i));
+            seed.extend_from_slice(&h.finish().to_le_bytes());
+        }
         entropy = crate::sha256::sha256_bytes(&seed);
     }
     let mut hex = String::with_capacity(32);

@@ -104,7 +104,7 @@ pub fn execute_http_request(
         return execute_plain_http(req, policy, 0);
     }
     if lower.starts_with("https://") {
-        return execute_via_system_curl(req, policy);
+        return execute_via_system_curl(req, policy, 0);
     }
     Err(format!("Unsupported HTTP scheme in URL: {}", req.url))
 }
@@ -119,7 +119,7 @@ fn execute_plain_http(
     }
     let parsed = ParsedHttpUrl::parse(&req.url)?;
     if parsed.is_https {
-        return execute_via_system_curl(req, policy);
+        return execute_via_system_curl(req, policy, redirects);
     }
 
     let timeout = Duration::from_millis(req.timeout_ms as u64);
@@ -210,16 +210,141 @@ fn execute_plain_http(
     Ok(resp)
 }
 
+const MAX_CURL_RESPONSE_BYTES: usize = 32 * 1024 * 1024;
+
+struct CurlConfigGuard(std::path::PathBuf);
+
+impl Drop for CurlConfigGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+fn resolve_system_curl_path() -> std::path::PathBuf {
+    #[cfg(windows)]
+    {
+        if let Ok(root) = std::env::var("SystemRoot") {
+            let candidate = std::path::PathBuf::from(root).join("System32").join("curl.exe");
+            if candidate.is_file() {
+                return candidate;
+            }
+        }
+        std::path::PathBuf::from("curl.exe")
+    }
+    #[cfg(not(windows))]
+    {
+        for p in ["/usr/bin/curl", "/bin/curl", "/usr/local/bin/curl"] {
+            let candidate = std::path::PathBuf::from(p);
+            if candidate.is_file() {
+                return candidate;
+            }
+        }
+        std::path::PathBuf::from("curl")
+    }
+}
+
+pub(crate) fn escape_curl_config_value(val: &str) -> String {
+    let mut out = String::with_capacity(val.len() + 2);
+    out.push('"');
+    for ch in val.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            _ => out.push(ch),
+        }
+    }
+    out.push('"');
+    out
+}
+
+pub(crate) fn build_curl_redirect_request(
+    req: &HttpRequestSpec,
+    current_parsed: &ParsedHttpUrl,
+    status: u16,
+    location: &str,
+) -> Result<HttpRequestSpec, String> {
+    let next_url = resolve_redirect_url(&req.url, location);
+    let next_parsed = ParsedHttpUrl::parse(&next_url)?;
+    if current_parsed.is_https && !next_parsed.is_https {
+        return Err("Refused HTTPS-to-HTTP downgrade redirect".to_string());
+    }
+    let mut next_req = req.clone();
+    let same_origin = next_parsed.is_https == current_parsed.is_https
+        && next_parsed.host.eq_ignore_ascii_case(&current_parsed.host)
+        && next_parsed.port == current_parsed.port;
+    if !same_origin {
+        next_req.headers.retain(|(k, _)| {
+            !k.eq_ignore_ascii_case("authorization")
+                && !k.eq_ignore_ascii_case("cookie")
+                && !k.eq_ignore_ascii_case("x-emby-token")
+                && !k.eq_ignore_ascii_case("x-plex-token")
+                && !k.eq_ignore_ascii_case("api-key")
+                && !k.eq_ignore_ascii_case("proxy-authorization")
+        });
+    }
+    next_req.url = next_url;
+    if status == 303 {
+        next_req.method = "GET".to_string();
+        next_req.body.clear();
+    }
+    Ok(next_req)
+}
+
+fn write_private_curl_config(
+    proxy_url: Option<&str>,
+    headers: &[(String, String)],
+) -> Result<CurlConfigGuard, String> {
+    static CFG_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let seq = CFG_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let pid = std::process::id();
+    let path = std::env::temp_dir().join(format!("ferrite-curl-{}-{}.cfg", pid, seq));
+    let mut cfg = String::new();
+    if let Some(p) = proxy_url {
+        cfg.push_str("proxy = ");
+        cfg.push_str(&escape_curl_config_value(p));
+        cfg.push('\n');
+    }
+    for (k, v) in headers {
+        cfg.push_str("header = ");
+        cfg.push_str(&escape_curl_config_value(&format!("{}: {}", k, v)));
+        cfg.push('\n');
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut f = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(true)
+            .write(true)
+            .mode(0o600)
+            .open(&path)
+            .map_err(|e| format!("Failed to create curl config: {}", e))?;
+        f.write_all(cfg.as_bytes())
+            .map_err(|e| format!("Failed to write curl config: {}", e))?;
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::write(&path, cfg.as_bytes())
+            .map_err(|e| format!("Failed to write curl config: {}", e))?;
+    }
+    Ok(CurlConfigGuard(path))
+}
+
 fn execute_via_system_curl(
     req: &HttpRequestSpec,
     policy: &NetworkPolicy,
+    redirects: u8,
 ) -> Result<HttpResponseData, String> {
+    if redirects > 5 {
+        return Err("Too many HTTP redirects".to_string());
+    }
     let trimmed_url = req.url.trim();
     if !(trimmed_url.starts_with("http://") || trimmed_url.starts_with("https://"))
         || trimmed_url.contains(['\r', '\n', '\0'])
     {
         return Err("Unsupported or invalid HTTP(S) URL".to_string());
     }
+    let current_parsed = ParsedHttpUrl::parse(trimmed_url)?;
     if req.method.contains(['\r', '\n', '\0', ' ', '\t']) {
         return Err("Invalid HTTP method".to_string());
     }
@@ -229,17 +354,23 @@ fn execute_via_system_curl(
         }
     }
 
-    let curl_bin = if cfg!(windows) { "curl.exe" } else { "curl" };
+    let curl_bin = resolve_system_curl_path();
     let secs = ((req.timeout_ms as f64) / 1000.0).ceil().max(2.0) as u32;
-    let mut cmd = Command::new(curl_bin);
+    let proxy_url = policy
+        .effective_proxy_for_url(trimmed_url, None)
+        .map(|p| p.to_url_string());
+    let cfg_guard = if proxy_url.is_some() || !req.headers.is_empty() {
+        Some(write_private_curl_config(proxy_url.as_deref(), &req.headers)?)
+    } else {
+        None
+    };
+
+    let mut cmd = Command::new(&curl_bin);
     cmd.args([
         "-sS",
-        "-L",
         "-i",
         "--http1.1",
         "--proto",
-        "=http,https",
-        "--proto-redir",
         "=http,https",
         "--max-filesize",
         "33554432",
@@ -257,11 +388,8 @@ fn execute_via_system_curl(
         }
         _ => {}
     }
-    if let Some(proxy_cfg) = policy.effective_proxy_for_url(trimmed_url, None) {
-        cmd.args(["-x", &proxy_cfg.to_url_string()]);
-    }
-    for (k, v) in &req.headers {
-        cmd.args(["-H", &format!("{}: {}", k, v)]);
+    if let Some(ref cfg) = cfg_guard {
+        cmd.arg("-K").arg(&cfg.0);
     }
     if !req.body.is_empty() {
         cmd.args(["--data-binary", "@-"]);
@@ -275,7 +403,7 @@ fn execute_via_system_curl(
 
     let mut child = cmd
         .spawn()
-        .map_err(|e| format!("Failed to invoke {}: {}", curl_bin, e))?;
+        .map_err(|e| format!("Failed to invoke {}: {}", curl_bin.display(), e))?;
     let body_writer = if !req.body.is_empty() {
         if let Some(mut stdin) = child.stdin.take() {
             let body_clone = req.body.clone();
@@ -288,12 +416,40 @@ fn execute_via_system_curl(
     } else {
         None
     };
-    let output = child
-        .wait_with_output()
+
+    let mut stdout_buf = Vec::new();
+    let mut exceeded = false;
+    if let Some(stdout) = child.stdout.take() {
+        let mut limited = stdout.take((MAX_CURL_RESPONSE_BYTES + 1) as u64);
+        limited
+            .read_to_end(&mut stdout_buf)
+            .map_err(|e| format!("Failed to read curl stdout: {}", e))?;
+        if stdout_buf.len() > MAX_CURL_RESPONSE_BYTES {
+            exceeded = true;
+            let _ = child.kill();
+        }
+    }
+    let mut stderr_buf = Vec::new();
+    if let Some(stderr) = child.stderr.take() {
+        let _ = stderr.take(65_536).read_to_end(&mut stderr_buf);
+    }
+    let status = child
+        .wait()
         .map_err(|e| format!("curl execution failed: {}", e))?;
     if let Some(handle) = body_writer {
         let _ = handle.join();
     }
+    if exceeded {
+        return Err(format!(
+            "HTTP response exceeded {} byte limit",
+            MAX_CURL_RESPONSE_BYTES
+        ));
+    }
+    let output = std::process::Output {
+        status,
+        stdout: stdout_buf,
+        stderr: stderr_buf,
+    };
     if !output.status.success() && output.stdout.is_empty() {
         let err = String::from_utf8_lossy(&output.stderr).trim().to_string();
         return Err(if err.is_empty() {
@@ -303,8 +459,14 @@ fn execute_via_system_curl(
         });
     }
 
-    // With `-L -i`, curl emits one header block per redirect; take the final HTTP response block.
-    parse_final_http_response(&output.stdout)
+    let resp = parse_final_http_response(&output.stdout)?;
+    if matches!(resp.status, 301 | 302 | 303 | 307 | 308) {
+        if let Some(loc) = resp.header("location") {
+            let next_req = build_curl_redirect_request(req, &current_parsed, resp.status, loc)?;
+            return execute_via_system_curl(&next_req, policy, redirects + 1);
+        }
+    }
+    Ok(resp)
 }
 
 fn parse_final_http_response(raw: &[u8]) -> Result<HttpResponseData, String> {
@@ -438,4 +600,51 @@ pub fn url_encode_component(raw: &str) -> String {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod security_tests {
+    use super::*;
+
+    #[test]
+    fn curl_redirect_blocks_https_to_http_downgrade() {
+        let req = HttpRequestSpec::get("https://api.example.com/v1")
+            .with_header("Authorization", "Bearer secret-tok");
+        let parsed = ParsedHttpUrl::parse(&req.url).unwrap();
+        let err = build_curl_redirect_request(&req, &parsed, 302, "http://api.example.com/v1")
+            .expect_err("HTTPS->HTTP downgrade must be rejected");
+        assert!(err.contains("downgrade"));
+    }
+
+    #[test]
+    fn curl_redirect_strips_sensitive_headers_cross_origin() {
+        let req = HttpRequestSpec::get("https://api.example.com/v1")
+            .with_header("Authorization", "Bearer secret-tok")
+            .with_header("X-Emby-Token", "emby-secret")
+            .with_header("X-Plex-Token", "plex-secret")
+            .with_header("Cookie", "sid=123")
+            .with_header("Accept", "application/json");
+        let parsed = ParsedHttpUrl::parse(&req.url).unwrap();
+        let next = build_curl_redirect_request(&req, &parsed, 302, "https://cdn.other.org/v1").unwrap();
+        assert_eq!(next.headers.len(), 1);
+        assert_eq!(next.headers[0].0, "Accept");
+    }
+
+    #[test]
+    fn curl_redirect_preserves_headers_same_origin() {
+        let req = HttpRequestSpec::get("https://api.example.com/v1")
+            .with_header("Authorization", "Bearer secret-tok");
+        let parsed = ParsedHttpUrl::parse(&req.url).unwrap();
+        let next = build_curl_redirect_request(&req, &parsed, 302, "/v2").unwrap();
+        assert_eq!(next.headers.len(), 1);
+        assert_eq!(next.url, "https://api.example.com/v2");
+    }
+
+    #[test]
+    fn curl_config_value_escaping_quotes_and_backslashes() {
+        assert_eq!(
+            escape_curl_config_value(r#"Authorization: Bearer a"b\c"#),
+            r#""Authorization: Bearer a\"b\\c""#
+        );
+    }
 }

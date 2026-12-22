@@ -19,8 +19,11 @@ class LanDropServer(
     private val onSubmission: (Map<String, String>) -> Unit
 ) {
     private val active = AtomicBoolean(false)
+    @Volatile
     private var serverSocket: ServerSocket? = null
+    @Volatile
     private var acceptThread: Thread? = null
+    private val clientPool = java.util.concurrent.Executors.newFixedThreadPool(4)
     private val csrfToken: String = java.util.UUID.randomUUID().toString().replace("-", "")
 
     val listeningUrl: String
@@ -39,13 +42,15 @@ class LanDropServer(
                         if (!active.get()) break
                         continue
                     }
-                    try {
-                        sock.soTimeout = 5_000
-                        sock.use { client ->
-                            handleClient(client)
+                    clientPool.execute {
+                        try {
+                            sock.soTimeout = 5_000
+                            sock.use { client ->
+                                handleClient(client)
+                            }
+                        } catch (_: Throwable) {
+                            // Isolate per-client errors so a single malformed request cannot kill the server
                         }
-                    } catch (_: Throwable) {
-                        // Isolate per-client errors so a single malformed request cannot kill the server
                     }
                 }
             } catch (_: Throwable) {
@@ -59,12 +64,28 @@ class LanDropServer(
         val headerBuf = java.io.ByteArrayOutputStream()
         val tmp = ByteArray(4096)
         var headerEnd = -1
+        var state = 0
+        var scanned = 0
         while (headerBuf.size() < 32_768) {
             val n = inp.read(tmp)
             if (n <= 0) break
             headerBuf.write(tmp, 0, n)
-            val arr = headerBuf.toByteArray()
-            headerEnd = findHeaderEnd(arr)
+            for (i in 0 until n) {
+                val b = tmp[i]
+                state = when {
+                    state == 0 && b == 13.toByte() -> 1
+                    state == 1 && b == 10.toByte() -> 2
+                    state == 2 && b == 13.toByte() -> 3
+                    state == 3 && b == 10.toByte() -> {
+                        headerEnd = scanned + i - 3
+                        4
+                    }
+                    b == 13.toByte() -> 1
+                    else -> 0
+                }
+                if (headerEnd >= 0) break
+            }
+            scanned += n
             if (headerEnd >= 0) break
         }
         if (headerEnd < 0) return
@@ -125,10 +146,21 @@ class LanDropServer(
 
         var banner: String? = null
         if (method == "POST") {
+            val reqPath = firstLine.split(' ').getOrNull(1)?.substringBefore('?') ?: ""
+            if (reqPath != "/" && reqPath != "/import") {
+                writeHttp(client, 404, "Not Found", "text/plain; charset=utf-8", "Not found")
+                return
+            }
             val bodyStr = String(bodyOut.toByteArray(), Charsets.UTF_8)
             val form = parseForm(bodyStr)
-            if (form["csrf"] != csrfToken) {
+            val providedCsrf = form["csrf"] ?: ""
+            if (!constantTimeEquals(providedCsrf, csrfToken)) {
                 writeHttp(client, 403, "Forbidden", "text/html; charset=utf-8", buildPortalHtml("Session expired — reload page and retry."))
+                return
+            }
+            val candidateUrls = listOfNotNull(form["url"], form["epg"], form["server"]).filter { it.isNotBlank() }
+            if (candidateUrls.any { !isSafeRemoteHttpUrl(it) }) {
+                writeHttp(client, 400, "Bad Request", "text/html; charset=utf-8", buildPortalHtml("Blocked unsupported or local/loopback URL."))
                 return
             }
             onSubmission(form)
@@ -218,7 +250,7 @@ class LanDropServer(
 
     private fun buildPortalHtml(banner: String?): String {
         val b = if (banner != null) {
-            "<div style='padding:12px;background:#14532d;border-radius:8px;margin-bottom:16px;'>$banner</div>"
+            "<div style='padding:12px;background:#14532d;border-radius:8px;margin-bottom:16px;'>${escapeHtml(banner)}</div>"
         } else ""
         return """
             <!doctype html><html><head><meta charset="utf-8">
@@ -252,5 +284,41 @@ class LanDropServer(
             </form>
             </body></html>
         """.trimIndent()
+    }
+
+    companion object {
+        fun escapeHtml(raw: String): String = buildString(raw.length + 16) {
+            for (ch in raw) {
+                when (ch) {
+                    '&' -> append("&amp;")
+                    '<' -> append("&lt;")
+                    '>' -> append("&gt;")
+                    '"' -> append("&quot;")
+                    '\'' -> append("&#39;")
+                    else -> append(ch)
+                }
+            }
+        }
+
+        fun constantTimeEquals(a: String, b: String): Boolean {
+            return java.security.MessageDigest.isEqual(
+                a.toByteArray(Charsets.UTF_8),
+                b.toByteArray(Charsets.UTF_8)
+            )
+        }
+
+        fun isSafeRemoteHttpUrl(raw: String): Boolean {
+            val trimmed = raw.trim()
+            if (trimmed.isEmpty() || trimmed.contains('\r') || trimmed.contains('\n')) return false
+            val uri = try { java.net.URI(trimmed) } catch (_: Throwable) { return false }
+            val scheme = uri.scheme?.lowercase() ?: return false
+            if (scheme != "http" && scheme != "https") return false
+            val host = uri.host?.lowercase()?.trim('[', ']') ?: return false
+            if (host == "localhost" || host.endsWith(".localhost") || host == "127.0.0.1" || host == "::1" || host == "0.0.0.0") {
+                return false
+            }
+            if (host.startsWith("169.254.") || host.startsWith("fe80:")) return false
+            return true
+        }
     }
 }

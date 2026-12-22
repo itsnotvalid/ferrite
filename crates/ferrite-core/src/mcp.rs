@@ -914,6 +914,17 @@ fn handle_http_connection(stream: TcpStream, ctx: &Arc<McpSharedContext>, stop: 
         if method.eq_ignore_ascii_case("GET")
             && (path_only == "/sse" || (path_only == "/mcp" && accept_sse))
         {
+            const MAX_CONCURRENT_SSE_CLIENTS: usize = 8;
+            let sse_count = ctx.sse_clients.lock().map(|l| l.len()).unwrap_or(MAX_CONCURRENT_SSE_CLIENTS);
+            if sse_count >= MAX_CONCURRENT_SSE_CLIENTS {
+                let busy = format!(
+                    "HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\n{}\r\n{{\"error\":\"sse_capacity_exceeded\"}}",
+                    cors
+                );
+                let _ = write_stream.write_all(busy.as_bytes());
+                let _ = write_stream.flush();
+                break;
+            }
             let sse_hdr = format!(
                 "HTTP/1.1 200 OK\r\n\
                  Content-Type: text/event-stream\r\n\
@@ -2323,7 +2334,7 @@ fn handle_tool_impl(
             })
         }
 
-        "backup_export" => ctx.backend.with_store(|store| store.export_backup_json().map_err(|e| e.to_string())),
+        "backup_export" => ctx.backend.with_store(|store| store.export_backup_json_redacted().map_err(|e| e.to_string())),
 
         "send_to_tv_discover" => {
             let timeout = args.get("timeout_ms").and_then(|v| v.as_flexible_i64()).unwrap_or(900) as u32;
@@ -2375,12 +2386,14 @@ mod tests {
         let mut server = McpServer::start_with_db_path(None, 0, false).expect("bind ephemeral MCP port");
         let port = server.port();
         assert!(port > 0);
+        let tok = server.auth_token();
 
         // 1. Initialize handshake
-        let init_resp = forward_jsonrpc_over_http(
+        let init_resp = forward_jsonrpc_over_http_with_token(
             "127.0.0.1",
             port,
             r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"test","version":"1.0"}}}"#,
+            tok.as_deref(),
         )
         .unwrap()
         .unwrap();
@@ -2388,19 +2401,21 @@ mod tests {
         assert!(init_resp.contains("\"2025-03-26\""));
 
         // 2. Notification returns HTTP 202 (None)
-        let notif = forward_jsonrpc_over_http(
+        let notif = forward_jsonrpc_over_http_with_token(
             "127.0.0.1",
             port,
             r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#,
+            tok.as_deref(),
         )
         .unwrap();
         assert!(notif.is_none());
 
         // 3. Add M3U source via tools/call
-        let add_src = forward_jsonrpc_over_http(
+        let add_src = forward_jsonrpc_over_http_with_token(
             "127.0.0.1",
             port,
             r##"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"sources_add_m3u","arguments":{"name":"HK Live","raw_text":"#EXTM3U\n#EXTINF:-1 group-title=\"News\",RTHK 31 HD\nhttp://rthk.test/31.ts\n"}}}"##,
+            tok.as_deref(),
         )
         .unwrap()
         .unwrap();
@@ -2408,38 +2423,42 @@ mod tests {
         assert!(add_src.contains("\\\"channelCount\\\":1"));
 
         // 4. Add a custom channel, modify it to favorite, and play it by fuzzy name!
-        let add_ch = forward_jsonrpc_over_http(
+        let add_ch = forward_jsonrpc_over_http_with_token(
             "127.0.0.1",
             port,
             r#"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"channels_add","arguments":{"playlist_id":1,"name":"ViuTV 99","group_name":"Entertainment","stream_url":"http://viu.test/99.m3u8"}}}"#,
+            tok.as_deref(),
         )
         .unwrap()
         .unwrap();
         assert!(add_ch.contains("ViuTV 99"));
 
-        let upd_ch = forward_jsonrpc_over_http(
+        let upd_ch = forward_jsonrpc_over_http_with_token(
             "127.0.0.1",
             port,
             r#"{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"channels_update","arguments":{"channel_id":2,"is_favorite":true,"name":"ViuTV 99 UHD"}}}"#,
+            tok.as_deref(),
         )
         .unwrap()
         .unwrap();
         assert!(upd_ch.contains("ViuTV 99 UHD"));
 
-        let play_ch = forward_jsonrpc_over_http(
+        let play_ch = forward_jsonrpc_over_http_with_token(
             "127.0.0.1",
             port,
             r#"{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"playback_play_channel","arguments":{"channel_name":"ViuTV"}}}"#,
+            tok.as_deref(),
         )
         .unwrap()
         .unwrap();
         assert!(play_ch.contains("\\\"status\\\":\\\"playing\\\""));
 
         // 5. Update settings & verify UI command queue received play_channel + apply_settings
-        let set_upd = forward_jsonrpc_over_http(
+        let set_upd = forward_jsonrpc_over_http_with_token(
             "127.0.0.1",
             port,
             r#"{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"settings_update","arguments":{"defaultVolume":0.75,"liveSnapshotsEnabled":true}}}"#,
+            tok.as_deref(),
         )
         .unwrap()
         .unwrap();
@@ -2451,10 +2470,11 @@ mod tests {
         assert_eq!(server.poll_commands_json(), "[]");
 
         // 6. Read resource `ferrite://status`
-        let res_read = forward_jsonrpc_over_http(
+        let res_read = forward_jsonrpc_over_http_with_token(
             "127.0.0.1",
             port,
             r#"{"jsonrpc":"2.0","id":7,"method":"resources/read","params":{"uri":"ferrite://status"}}"#,
+            tok.as_deref(),
         )
         .unwrap()
         .unwrap();

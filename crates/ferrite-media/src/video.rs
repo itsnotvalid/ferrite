@@ -1192,8 +1192,11 @@ pub(crate) fn parse_h264_sps(nal: &[u8]) -> Option<ParsedSpsMeta> {
     };
 
     let frame_mbs_mult = if frame_mbs_only_flag { 1u32 } else { 2u32 };
-    let raw_w = (pic_width_in_mbs_minus1 + 1) * 16;
-    let raw_h = (pic_height_in_map_units_minus1 + 1) * 16 * frame_mbs_mult;
+    let raw_w = pic_width_in_mbs_minus1.checked_add(1)?.checked_mul(16)?;
+    let raw_h = pic_height_in_map_units_minus1
+        .checked_add(1)?
+        .checked_mul(16)?
+        .checked_mul(frame_mbs_mult)?;
 
     let chroma_array_type = if separate_colour_plane {
         0
@@ -1207,8 +1210,10 @@ pub(crate) fn parse_h264_sps(nal: &[u8]) -> Option<ParsedSpsMeta> {
         _ => (1u32, frame_mbs_mult),
     };
 
-    let width = raw_w.saturating_sub((crop_left + crop_right) * crop_unit_x);
-    let height = raw_h.saturating_sub((crop_top + crop_bottom) * crop_unit_y);
+    let crop_w = crop_left.saturating_add(crop_right).saturating_mul(crop_unit_x);
+    let crop_h = crop_top.saturating_add(crop_bottom).saturating_mul(crop_unit_y);
+    let width = raw_w.saturating_sub(crop_w);
+    let height = raw_h.saturating_sub(crop_h);
 
     Some(ParsedSpsMeta {
         width: width.max(16),
@@ -1227,7 +1232,7 @@ fn skip_h264_scaling_list(br: &mut BitReader<'_>, size: usize) -> Option<()> {
     for _ in 0..size {
         if next_scale != 0 {
             let delta = br.read_se()?;
-            next_scale = (last_scale + delta + 256) % 256;
+            next_scale = last_scale.wrapping_add(delta).rem_euclid(256);
         }
         last_scale = if next_scale == 0 {
             last_scale
@@ -1313,8 +1318,8 @@ pub(crate) fn parse_hevc_sps(nal: &[u8]) -> Option<ParsedSpsMeta> {
 
     let sub_w_c = if matches!(chroma_format_idc, 1 | 2) { 2 } else { 1 };
     let sub_h_c = if chroma_format_idc == 1 { 2 } else { 1 };
-    let width = pic_w.saturating_sub((crop_l + crop_r) * sub_w_c);
-    let height = pic_h.saturating_sub((crop_t + crop_b) * sub_h_c);
+    let width = pic_w.saturating_sub(crop_l.saturating_add(crop_r).saturating_mul(sub_w_c));
+    let height = pic_h.saturating_sub(crop_t.saturating_add(crop_b).saturating_mul(sub_h_c));
 
     let (colorimetry, is_interlaced) =
         parse_hevc_sps_tail_vui(&mut br, max_sub_layers_minus1).unwrap_or_default();
@@ -1335,7 +1340,7 @@ fn parse_hevc_sps_tail_vui(
     max_sub_layers_minus1: usize,
 ) -> Option<(VideoColorimetry, bool)> {
     let log2_max_poc_lsb_minus4 = br.read_ue()?;
-    let log2_max_poc_lsb = (log2_max_poc_lsb_minus4 + 4).min(16) as usize;
+    let log2_max_poc_lsb = log2_max_poc_lsb_minus4.saturating_add(4).min(16) as usize;
 
     let sub_layer_ordering_present = br.read_bool()?;
     let start_i = if sub_layer_ordering_present {

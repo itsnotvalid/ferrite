@@ -1914,7 +1914,9 @@ mod tests {
         app.activate_settings_row(31, Path::new("b.json"), Path::new("in"));
         assert_eq!(app.subtitle_position, "middle");
 
-        // Opt-in MCP Bearer Auth toggle & token rotation
+        // Default-on MCP Bearer Auth toggle & token rotation
+        assert!(app.mcp_auth_enabled);
+        app.activate_settings_row(21, Path::new("b.json"), Path::new("in"));
         assert!(!app.mcp_auth_enabled);
         app.activate_settings_row(21, Path::new("b.json"), Path::new("in"));
         assert!(app.mcp_auth_enabled);

@@ -330,7 +330,7 @@ http://cdn1.example.com/live/f1_4k.ts
         assert_eq!(summary.channel_count, 1);
         assert_eq!(
             summary.epg_url.as_deref(),
-            Some("http://panel.example.hk:8080/xmltv.php?username=demo&password=p%40ss")
+            Some("https://panel.example.hk:8080/xmltv.php?username=demo&password=p%40ss")
         );
 
         let chs = store.list_channels(Some(summary.id), None, false).unwrap();

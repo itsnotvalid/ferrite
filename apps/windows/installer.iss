@@ -57,4 +57,4 @@ Name: "{autoprograms}\Ferrite"; Filename: "{app}\Ferrite.exe"
 Name: "{autodesktop}\Ferrite"; Filename: "{app}\Ferrite.exe"; Tasks: desktopicon
 
 [Run]
-Filename: "{app}\Ferrite.exe"; Description: "{cm:LaunchProgram,Ferrite}"; Flags: nowait postinstall skipifsilent
+Filename: "{app}\Ferrite.exe"; Description: "{cm:LaunchProgram,Ferrite}"; Flags: nowait postinstall skipifsilent runasoriginaluser

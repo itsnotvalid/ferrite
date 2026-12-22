@@ -1,0 +1,166 @@
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Security & bug regression tests for ferrite-core audit findings.
+
+use std::net::IpAddr;
+
+use ferrite_core::enrichment::download_opensubtitles_content;
+use ferrite_core::json::{parse_json, JsonValue};
+use ferrite_core::plugins::{is_blocked_webhook_ip, validate_plugin_webhook_target, PluginRecord};
+use ferrite_core::sha256::{constant_time_eq, hash_parental_pin, verify_parental_pin_hash};
+use ferrite_core::store::{AppSettings, CatalogStore};
+use ferrite_core::vfs::validate_cloud_sync_url;
+use ferrite_core::xtream::{normalize_xtream_base_url, parse_xtream_live_bundle};
+
+#[test]
+fn h01_export_backup_json_redacted_strips_secrets() {
+    let store = CatalogStore::open_in_memory().expect("in-memory store");
+    store
+        .update_settings_json(
+            r#"{
+                "mcpAuthToken": "super-secret-mcp-token",
+                "tmdbApiKey": "secret-tmdb-key",
+                "opensubtitlesApiKey": "secret-os-key",
+                "cloudSyncPassword": "secret-dav-pass",
+                "proxyUrl": "http://user:proxypass@proxy.example.com:8080"
+            }"#,
+        )
+        .unwrap();
+
+    let redacted = store.export_backup_json_redacted().unwrap();
+    assert!(!redacted.contains("super-secret-mcp-token"));
+    assert!(!redacted.contains("secret-tmdb-key"));
+    assert!(!redacted.contains("secret-os-key"));
+    assert!(!redacted.contains("secret-dav-pass"));
+    assert!(!redacted.contains("proxypass"));
+}
+
+#[test]
+fn h01_cloud_sync_url_requires_https_except_loopback() {
+    assert!(validate_cloud_sync_url("https://dav.example.com/ferrite").is_ok());
+    assert!(validate_cloud_sync_url("http://127.0.0.1:8080/dav").is_ok());
+    assert!(validate_cloud_sync_url("http://localhost:8080/dav").is_ok());
+    assert!(validate_cloud_sync_url("http://dav.example.com/ferrite").is_err());
+    assert!(validate_cloud_sync_url("   ").is_err());
+}
+
+#[test]
+fn m01_default_settings_enable_mcp_auth() {
+    let defaults = AppSettings::default();
+    assert!(defaults.mcp_auth_enabled, "MCP auth must default to enabled");
+}
+
+#[test]
+fn h06_plugin_webhook_ssrf_blocks_private_loopback_metadata_and_mapped_v6() {
+    let blocked = [
+        "127.0.0.1",
+        "10.0.0.1",
+        "172.16.0.1",
+        "192.168.1.10",
+        "169.254.169.254",
+        "100.64.0.1",
+        "0.0.0.0",
+        "::1",
+        "fe80::1",
+        "fc00::1",
+        "::ffff:127.0.0.1",
+        "::ffff:192.168.1.1",
+        "::ffff:169.254.169.254",
+    ];
+    for ip_s in blocked {
+        let ip: IpAddr = ip_s.parse().unwrap();
+        assert!(is_blocked_webhook_ip(ip), "expected {} to be blocked", ip_s);
+    }
+    let public_v4: IpAddr = "93.184.216.34".parse().unwrap();
+    assert!(!is_blocked_webhook_ip(public_v4));
+
+    assert!(validate_plugin_webhook_target("http://localhost:9876/mcp").is_err());
+    assert!(validate_plugin_webhook_target("http://169.254.169.254/latest/meta-data/").is_err());
+    assert!(validate_plugin_webhook_target("http://[::ffff:127.0.0.1]:8080/").is_err());
+    assert!(validate_plugin_webhook_target("http://service.internal/hook").is_err());
+}
+
+#[test]
+fn m06_plugin_record_invalid_config_json_sanitized() {
+    let rec = PluginRecord {
+        identifier: "io.test.plugin".to_string(),
+        name: "Test".to_string(),
+        version: "1.0".to_string(),
+        author: "Tester".to_string(),
+        description: "Desc".to_string(),
+        permissions: vec![],
+        events: vec![],
+        menu_items: vec![],
+        config_json: r#"{invalid json, "injected": true"#.to_string(),
+        enabled: true,
+        is_builtin: false,
+    };
+    let mut out = String::new();
+    rec.to_json(&mut out);
+    let parsed: serde_json::Value = serde_json::from_str(&out).expect("serialized plugin must be valid JSON");
+    assert_eq!(parsed["config"], serde_json::json!({}));
+}
+
+#[test]
+fn m06_m08_opensubtitles_rejects_http_and_non_numeric_file_id() {
+    let store = CatalogStore::open_in_memory().unwrap();
+    store
+        .update_settings_json(r#"{"opensubtitlesApiKey":"dummy-key"}"#)
+        .unwrap();
+
+    let err_http = download_opensubtitles_content(&store, "http://subs.example.com/a.srt")
+        .expect_err("plain http direct subtitle URL must be rejected");
+    assert!(err_http.contains("https://"));
+
+    let err_inj = download_opensubtitles_content(&store, r#"123,"extra":true"#)
+        .expect_err("JSON injection in file_id must be rejected");
+    assert!(err_inj.contains("file_id"));
+}
+
+#[test]
+fn m07_parental_pin_pbkdf2_and_store_verification() {
+    let store = CatalogStore::open_in_memory().unwrap();
+    let h = hash_parental_pin("9042");
+    assert!(h.starts_with("pbkdf2-sha256$100000$"));
+    assert!(verify_parental_pin_hash("9042", &h));
+    assert!(!verify_parental_pin_hash("9041", &h));
+    assert!(constant_time_eq(b"abc", b"abc"));
+    assert!(!constant_time_eq(b"abc", b"abd"));
+    // Verify store roundtrip when no PIN is set returns Ok(true)
+    assert!(store.verify_parental_pin("anything").unwrap());
+}
+
+#[test]
+fn m08_xtream_defaults_https_and_encodes_stream_id() {
+    assert_eq!(
+        normalize_xtream_base_url("panel.example.com:8443/").unwrap(),
+        "https://panel.example.com:8443"
+    );
+    assert_eq!(
+        normalize_xtream_base_url("http://legacy.example.com/").unwrap(),
+        "http://legacy.example.com"
+    );
+    let parsed = parse_xtream_live_bundle(
+        "panel.example.com",
+        "alice",
+        "secret",
+        Some("{}"),
+        "[]",
+        r#"[{"stream_id":"100/../../admin","name":"TestCh"}]"#,
+    )
+    .unwrap();
+    assert_eq!(parsed.playlist.channels.len(), 1);
+    let url = &parsed.playlist.channels[0].streams[0].url;
+    assert!(url.starts_with("https://panel.example.com/live/"));
+    assert!(!url.contains("/../"), "stream_id path traversal chars must be percent-encoded");
+}
+
+#[test]
+fn l10_json_value_preserves_64bit_integer_precision() {
+    let large_id: i64 = 9_007_199_254_740_993; // 2^53 + 1 (loses precision in f64)
+    let raw = format!(r#"{{"id": {}}}"#, large_id);
+    let parsed = parse_json(&raw).unwrap();
+    let obj = parsed.as_object().unwrap();
+    assert_eq!(obj["id"], JsonValue::Int(large_id));
+    assert_eq!(obj["id"].as_flexible_i64(), Some(large_id));
+    assert_eq!(obj["id"].as_flexible_string(), Some(large_id.to_string()));
+}

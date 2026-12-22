@@ -425,10 +425,11 @@ public final class AppViewModel {
     public func handleSendToTvCommand(_ cmd: SendToTvCommandRecord) {
         switch cmd.kind {
         case "play_url":
-            if let urlStr = cmd.url, !urlStr.isEmpty {
+            if let urlStr = cmd.url, !urlStr.isEmpty, let parsedUrl = URL(string: urlStr), Self.isSafeHttpURL(parsedUrl) {
                 let title = cmd.title ?? "Send to TV"
+                let nonNegHash = Int64(bitPattern: UInt64(bitPattern: Int64(urlStr.hashValue)) & 0x7fff_ffff_ffff_ffff)
                 let ch = ChannelRecord(
-                    id: -Int64(abs(urlStr.hashValue)),
+                    id: -max(1, nonNegHash),
                     playlistId: 0,
                     name: title,
                     groupName: "Send to TV",
@@ -907,8 +908,16 @@ public final class AppViewModel {
         let pb = NSPasteboard.general
         pb.clearContents()
         pb.setString(mcpAuthToken, forType: .string)
+        pb.setData(Data(), forType: NSPasteboard.PasteboardType("org.nspasteboard.ConcealedType"))
+        pb.setData(Data(), forType: NSPasteboard.PasteboardType("org.nspasteboard.TransientType"))
         #elseif os(iOS)
-        UIPasteboard.general.string = mcpAuthToken
+        UIPasteboard.general.setItems(
+            [[UIPasteboard.typeAutomatic: mcpAuthToken]],
+            options: [
+                .localOnly: true,
+                .expirationDate: Date().addingTimeInterval(120)
+            ]
+        )
         #endif
     }
 

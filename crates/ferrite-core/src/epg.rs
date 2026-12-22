@@ -60,7 +60,7 @@ where
     FC: FnMut(EpgChannelDef) -> Result<(), String>,
     FP: FnMut(EpgProgramme) -> Result<(), String>,
 {
-    const MAX_DECOMPRESSED_EPG_BYTES: usize = 512 * 1024 * 1024; // 512 MB cap
+    const MAX_DECOMPRESSED_EPG_BYTES: usize = 128 * 1024 * 1024; // 128 MB cap
 
     if is_gzip_bytes(raw_or_gzipped) {
         let gz = LimitedReader {

@@ -1186,7 +1186,7 @@ impl CatalogStore {
         if stored.trim().is_empty() {
             return Ok(true);
         }
-        Ok(stored == hash_parental_pin(pin))
+        Ok(crate::sha256::verify_parental_pin_hash(pin, &stored))
     }
 
     fn get_setting_raw(&self, key: &str) -> Option<String> {
@@ -1206,6 +1206,15 @@ impl CatalogStore {
     // Local File Backup & Restore + Cross-Device Cloud Sync Bundle
     // ------------------------------------------------------------------------
     pub fn export_backup_json(&self) -> Result<String> {
+        self.export_backup_json_inner(false)
+    }
+
+    /// Exports the backup bundle with all sensitive credentials/API keys redacted in `settings`.
+    pub fn export_backup_json_redacted(&self) -> Result<String> {
+        self.export_backup_json_inner(true)
+    }
+
+    fn export_backup_json_inner(&self, redact_secrets: bool) -> Result<String> {
         let settings = self.get_settings()?;
         let playlists = self.list_playlists()?;
         let shares = self.list_media_shares()?;
@@ -1217,7 +1226,11 @@ impl CatalogStore {
         out.push_str("{\"formatVersion\":3,\"app\":\"Ferrite\",\"exportedAt\":");
         out.push_str(&now_secs().to_string());
         out.push_str(",\"settings\":");
-        settings.to_json(&mut out);
+        if redact_secrets {
+            settings.to_json_redacted(&mut out);
+        } else {
+            settings.to_json(&mut out);
+        }
 
         out.push_str(",\"playlists\":[");
         for (i, p) in playlists.iter().enumerate() {
@@ -1314,6 +1327,8 @@ impl CatalogStore {
                     patch.push(':');
                     match v {
                         crate::json::JsonValue::Bool(b) => patch.push_str(if *b { "true" } else { "false" }),
+                        crate::json::JsonValue::Int(i) => patch.push_str(&i.to_string()),
+                        crate::json::JsonValue::UInt(u) => patch.push_str(&u.to_string()),
                         crate::json::JsonValue::Number(n) => patch.push_str(&n.to_string()),
                         crate::json::JsonValue::Str(s) => push_json_str(&mut patch, s),
                         crate::json::JsonValue::Null => patch.push_str("null"),

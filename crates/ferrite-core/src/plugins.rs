@@ -87,10 +87,13 @@ impl PluginRecord {
             m.to_json(out);
         }
         out.push_str("],\"config\":");
-        if self.config_json.trim().is_empty() {
+        let trimmed_cfg = self.config_json.trim();
+        if trimmed_cfg.is_empty() {
             out.push_str("{}");
+        } else if let Ok(parsed_cfg) = serde_json::from_str::<serde_json::Value>(trimmed_cfg) {
+            out.push_str(&parsed_cfg.to_string());
         } else {
-            out.push_str(&self.config_json);
+            out.push_str("{}");
         }
         out.push_str(",\"enabled\":");
         out.push_str(if self.enabled { "true" } else { "false" });
@@ -285,6 +288,12 @@ pub fn install_plugin_from_dir(store: &CatalogStore, dir: &Path) -> Result<Plugi
     } else {
         dir.join("Info.json")
     };
+    const MAX_PLUGIN_MANIFEST_BYTES: u64 = 1024 * 1024;
+    let meta = std::fs::metadata(&info_path)
+        .map_err(|e| format!("Could not stat {}: {}", info_path.display(), e))?;
+    if meta.len() > MAX_PLUGIN_MANIFEST_BYTES {
+        return Err(format!("Plugin manifest {} exceeds 1 MiB limit", info_path.display()));
+    }
     let raw = std::fs::read_to_string(&info_path)
         .map_err(|e| format!("Could not read {}: {}", info_path.display(), e))?;
     let rec = parse_plugin_manifest(&raw, false)?;
@@ -341,25 +350,7 @@ pub fn trigger_plugin_action(
                     plugin.name
                 ));
             }
-            let parsed = crate::network::ParsedHttpUrl::parse(&action.action_target)?;
-            let bare_host = parsed.host.trim_matches(['[', ']']).to_ascii_lowercase();
-            let blocked_host = bare_host == "localhost"
-                || bare_host.ends_with(".localhost")
-                || bare_host
-                    .parse::<std::net::IpAddr>()
-                    .is_ok_and(|ip| match ip {
-                        std::net::IpAddr::V4(v4) => {
-                            v4.is_loopback() || v4.is_link_local() || v4.is_unspecified()
-                        }
-                        std::net::IpAddr::V6(v6) => {
-                            v6.is_loopback()
-                                || v6.is_unspecified()
-                                || (v6.segments()[0] & 0xffc0) == 0xfe80
-                        }
-                    });
-            if blocked_host {
-                return Err("Plugin webhook blocked for loopback/link-local target".to_string());
-            }
+            validate_plugin_webhook_target(&action.action_target)?;
             let policy = store.get_settings().map_err(|e| e.to_string())?.network_policy();
             let req = HttpRequestSpec {
                 method: "POST".to_string(),
@@ -385,4 +376,71 @@ pub fn trigger_plugin_action(
             },
         }),
     }
+}
+
+
+/// Returns `true` if `ip` is loopback, link-local, RFC 1918 private, CGNAT, ULA, multicast,
+/// unspecified, or an IPv4-mapped IPv6 address pointing to any of those ranges.
+pub fn is_blocked_webhook_ip(ip: std::net::IpAddr) -> bool {
+    match ip {
+        std::net::IpAddr::V4(v4) => {
+            let oct = v4.octets();
+            let is_cgnat = oct[0] == 100 && (oct[1] & 0b1100_0000) == 64;
+            v4.is_loopback()
+                || v4.is_private()
+                || v4.is_link_local()
+                || v4.is_unspecified()
+                || v4.is_broadcast()
+                || v4.is_multicast()
+                || is_cgnat
+        }
+        std::net::IpAddr::V6(v6) => {
+            if let Some(mapped_v4) = v6.to_ipv4_mapped() {
+                return is_blocked_webhook_ip(std::net::IpAddr::V4(mapped_v4));
+            }
+            let seg0 = v6.segments()[0];
+            let is_link_local = (seg0 & 0xffc0) == 0xfe80;
+            let is_ula = (seg0 & 0xfe00) == 0xfc00;
+            v6.is_loopback()
+                || v6.is_unspecified()
+                || v6.is_multicast()
+                || is_link_local
+                || is_ula
+        }
+    }
+}
+
+/// Validates a plugin webhook URL against SSRF targets, resolving DNS hostnames before dispatch.
+pub fn validate_plugin_webhook_target(url: &str) -> Result<(), String> {
+    use std::net::ToSocketAddrs;
+    let parsed = crate::network::ParsedHttpUrl::parse(url)?;
+    let bare_host = parsed.host.trim_matches(['[', ']']).to_ascii_lowercase();
+    if bare_host.is_empty()
+        || bare_host == "localhost"
+        || bare_host.ends_with(".localhost")
+        || bare_host.ends_with(".local")
+        || bare_host.ends_with(".internal")
+    {
+        return Err("Plugin webhook blocked for local/internal hostname".to_string());
+    }
+    if let Ok(ip) = bare_host.parse::<std::net::IpAddr>() {
+        if is_blocked_webhook_ip(ip) {
+            return Err("Plugin webhook blocked for private/loopback/link-local IP".to_string());
+        }
+        return Ok(());
+    }
+    let addrs = (bare_host.as_str(), parsed.port)
+        .to_socket_addrs()
+        .map_err(|e| format!("Plugin webhook DNS resolution failed: {}", e))?;
+    let mut resolved_any = false;
+    for addr in addrs {
+        resolved_any = true;
+        if is_blocked_webhook_ip(addr.ip()) {
+            return Err("Plugin webhook blocked: resolved to private/loopback/link-local IP".to_string());
+        }
+    }
+    if !resolved_any {
+        return Err("Plugin webhook DNS resolution returned no addresses".to_string());
+    }
+    Ok(())
 }

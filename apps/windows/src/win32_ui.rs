@@ -1936,6 +1936,13 @@ unsafe extern "system" fn wnd_proc(
                 match cmd.kind.as_str() {
                     "play_url" => {
                         if let Some(url) = cmd.url {
+                            let lower = url.trim().to_ascii_lowercase();
+                            if !(lower.starts_with("http://") || lower.starts_with("https://"))
+                                || url.contains(['\r', '\n', '\0'])
+                            {
+                                rt.show_toast("Blocked unsupported Send to TV URL scheme".to_string());
+                                continue;
+                            }
                             let title = cmd.title.unwrap_or_else(|| "Send to TV".to_string());
                             rt.app.selected_channel_id = None;
                             rt.app.active_media_title = Some(title.clone());

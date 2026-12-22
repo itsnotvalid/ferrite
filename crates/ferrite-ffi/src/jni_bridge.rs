@@ -94,10 +94,20 @@ unsafe fn jni_get_string(env: JNIEnv, jstr: JString) -> Option<String> {
     if ptr.is_null() {
         return None;
     }
+    struct StringCharsGuard {
+        env: JNIEnv,
+        jstr: JString,
+        ptr: *const u16,
+        rel_fn: unsafe extern "C" fn(JNIEnv, JString, *const u16),
+    }
+    impl Drop for StringCharsGuard {
+        fn drop(&mut self) {
+            unsafe { (self.rel_fn)(self.env, self.jstr, self.ptr) };
+        }
+    }
+    let _guard = StringCharsGuard { env, jstr, ptr, rel_fn };
     let units = slice::from_raw_parts(ptr, len as usize);
-    let owned = String::from_utf16_lossy(units);
-    rel_fn(env, jstr, ptr);
-    Some(owned)
+    Some(String::from_utf16_lossy(units))
 }
 
 unsafe fn jni_new_string(env: JNIEnv, s: &str) -> JString {
@@ -107,12 +117,15 @@ unsafe fn jni_new_string(env: JNIEnv, s: &str) -> JString {
     let new_fn: unsafe extern "C" fn(JNIEnv, *const u16, JSize) -> JString =
         std::mem::transmute(jni_fn(env, SLOT_NEW_STRING));
     let utf16: Vec<u16> = s.encode_utf16().collect();
+    let Ok(jsize) = JSize::try_from(utf16.len()) else {
+        return ptr::null_mut();
+    };
     let ptr = if utf16.is_empty() {
         [].as_ptr()
     } else {
         utf16.as_ptr()
     };
-    new_fn(env, ptr, utf16.len() as JSize)
+    new_fn(env, ptr, jsize)
 }
 
 unsafe fn jni_json_err(env: JNIEnv, msg: &str) -> JString {
@@ -1482,7 +1495,8 @@ pub unsafe extern "C" fn Java_io_ngjames_ferrite_NativeBridge_nativeSessionDrain
             return 0;
         };
         if front.len() > dst.len() {
-            return -(front.len() as JInt);
+            let needed = JInt::try_from(front.len()).unwrap_or(JInt::MAX);
+            return -needed;
         }
         let pkt = q.pop_front().unwrap();
         dst[..pkt.len()].copy_from_slice(&pkt);

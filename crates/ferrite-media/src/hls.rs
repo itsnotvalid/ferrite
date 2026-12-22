@@ -239,7 +239,7 @@ pub fn parse_hls_manifest(base_url: &str, text: &str) -> HlsManifest {
                 duration_secs: dur,
                 discontinuity: disc,
             });
-            next_seq += 1;
+            next_seq = next_seq.saturating_add(1);
         }
 
         HlsManifest::Media(HlsMediaPlaylist {
@@ -366,7 +366,7 @@ impl HlsLiveTracker {
             Some(last_seq) => {
                 // Handle normal progression; if sequence jumped backwards cleanly (server restart), reset window.
                 let last_avail = media.segments.last().map(|s| s.sequence).unwrap_or(0);
-                if last_avail + 5 < last_seq {
+                if last_avail.saturating_add(5) < last_seq {
                     let start = media.segments.len().saturating_sub(self.live_edge_segments);
                     &media.segments[start..]
                 } else {
@@ -397,10 +397,17 @@ impl HlsLiveTracker {
 
 pub fn resolve_relative_url(base_url: &str, reference: &str) -> String {
     let trimmed = reference.trim();
-    if trimmed.starts_with("http://")
-        || trimmed.starts_with("https://")
-        || trimmed.starts_with("file://")
-    {
+    let lower_ref = trimmed.to_ascii_lowercase();
+    let lower_base = base_url.trim().to_ascii_lowercase();
+    let base_is_remote = lower_base.starts_with("http://") || lower_base.starts_with("https://");
+    if lower_ref.starts_with("http://") || lower_ref.starts_with("https://") {
+        return trimmed.to_string();
+    }
+    if lower_ref.starts_with("file://") {
+        // Never allow remote HTTP(S) manifests to redirect or resolve to local file:// URIs.
+        if base_is_remote {
+            return String::new();
+        }
         return trimmed.to_string();
     }
 

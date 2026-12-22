@@ -10,7 +10,7 @@
 use std::ffi::{c_char, c_int, c_void, CStr, CString};
 
 const RTLD_NOW: c_int = 2;
-const RTLD_GLOBAL: c_int = 0x100;
+const RTLD_LOCAL: c_int = 0x0;
 
 extern "C" {
     fn dlopen(filename: *const c_char, flags: c_int) -> *mut c_void;
@@ -32,7 +32,7 @@ impl SharedLib {
         let mut last_err = String::new();
         for &soname in candidates {
             let cs = CString::new(soname).unwrap();
-            let handle = unsafe { dlopen(cs.as_ptr(), RTLD_NOW | RTLD_GLOBAL) };
+            let handle = unsafe { dlopen(cs.as_ptr(), RTLD_NOW | RTLD_LOCAL) };
             if !handle.is_null() {
                 return Ok(Self {
                     handle,

@@ -88,9 +88,6 @@ END
 }
 
 fn find_windows_rc_exe() -> Option<PathBuf> {
-    if Command::new("rc.exe").arg("/?").output().is_ok() {
-        return Some(PathBuf::from("rc.exe"));
-    }
     let kits_bin = Path::new(r"C:\Program Files (x86)\Windows Kits\10\bin");
     if let Ok(entries) = fs::read_dir(kits_bin) {
         let mut versions: Vec<PathBuf> = entries
@@ -102,6 +99,9 @@ fn find_windows_rc_exe() -> Option<PathBuf> {
         if let Some(best) = versions.pop() {
             return Some(best.join("x64").join("rc.exe"));
         }
+    }
+    if Command::new("rc.exe").arg("/?").output().is_ok() {
+        return Some(PathBuf::from("rc.exe"));
     }
     None
 }

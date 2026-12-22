@@ -255,7 +255,7 @@ pub fn scan_local_directory(
         if fname.to_ascii_lowercase().ends_with(".strm")
             || fname.to_ascii_lowercase().ends_with(".strmlnk")
         {
-            if let Ok(raw) = std::fs::read_to_string(path) {
+            if let Ok(raw) = read_to_string_bounded(path, 64 * 1024) {
                 if let Some(target) = raw.lines().map(str::trim).find(|l| !l.is_empty() && !l.starts_with('#')) {
                     stream_url = target.split('|').next().unwrap_or(target).trim().to_string();
                 }
@@ -462,10 +462,21 @@ fn scan_ftp_plain(
         Some((h, p)) => (h, p.parse::<u16>().unwrap_or(21)),
         None => (auth, 21),
     };
-    let mut ctrl = TcpStream::connect((host, port)).map_err(|e| format!("FTP connect failed: {}", e))?;
+    use std::net::ToSocketAddrs;
+    let resolved_addr = (host, port)
+        .to_socket_addrs()
+        .map_err(|e| format!("FTP DNS resolve failed: {}", e))?
+        .next()
+        .ok_or_else(|| "FTP host resolved to no addresses".to_string())?;
+    let mut ctrl = TcpStream::connect_timeout(&resolved_addr, Duration::from_secs(8))
+        .map_err(|e| format!("FTP connect failed: {}", e))?;
     let _ = ctrl.set_read_timeout(Some(Duration::from_secs(8)));
+    let _ = ctrl.set_write_timeout(Some(Duration::from_secs(8)));
     let mut reader = BufReader::new(ctrl.try_clone().map_err(|e| e.to_string())?);
-    let _ = read_ftp_reply(&mut reader)?;
+    let greet = read_ftp_reply(&mut reader)?;
+    if !greet.starts_with('2') {
+        return Err(format!("FTP greeting rejected: {}", greet.trim()));
+    }
 
     let user = if username.is_empty() { "anonymous" } else { username };
     let pass = if password.is_empty() { "ferrite@" } else { password };
@@ -476,13 +487,25 @@ fn scan_ftp_plain(
         return Err("Invalid control character in FTP credentials or path".to_string());
     }
     write!(ctrl, "USER {}\r\n", user).map_err(|e| e.to_string())?;
-    let _ = read_ftp_reply(&mut reader)?;
+    let user_reply = read_ftp_reply(&mut reader)?;
+    if !(user_reply.starts_with('2') || user_reply.starts_with('3')) {
+        return Err(format!("FTP USER rejected: {}", user_reply.trim()));
+    }
     write!(ctrl, "PASS {}\r\n", pass).map_err(|e| e.to_string())?;
-    let _ = read_ftp_reply(&mut reader)?;
+    let pass_reply = read_ftp_reply(&mut reader)?;
+    if !pass_reply.starts_with('2') {
+        return Err(format!("FTP authentication failed: {}", pass_reply.trim()));
+    }
     write!(ctrl, "CWD {}\r\n", path).map_err(|e| e.to_string())?;
-    let _ = read_ftp_reply(&mut reader)?;
+    let cwd_reply = read_ftp_reply(&mut reader)?;
+    if !cwd_reply.starts_with('2') {
+        return Err(format!("FTP CWD failed: {}", cwd_reply.trim()));
+    }
     write!(ctrl, "PASV\r\n").map_err(|e| e.to_string())?;
     let pasv_reply = read_ftp_reply(&mut reader)?;
+    if !pasv_reply.starts_with('2') {
+        return Err(format!("FTP PASV failed: {}", pasv_reply.trim()));
+    }
     let (_dh, dp) = parse_pasv_addr(&pasv_reply)?;
     let peer_ip = ctrl.peer_addr().map_err(|e| e.to_string())?.ip();
     let data_addr = std::net::SocketAddr::new(peer_ip, dp);
@@ -510,20 +533,40 @@ fn scan_ftp_plain(
     Ok(count)
 }
 
+fn read_to_string_bounded(path: &Path, max_bytes: u64) -> Result<String, String> {
+    let meta = std::fs::metadata(path).map_err(|e| e.to_string())?;
+    if meta.len() > max_bytes {
+        return Err(format!("File exceeds {} byte limit", max_bytes));
+    }
+    let file = std::fs::File::open(path).map_err(|e| e.to_string())?;
+    let mut out = String::new();
+    file.take(max_bytes + 1)
+        .read_to_string(&mut out)
+        .map_err(|e| e.to_string())?;
+    if out.len() as u64 > max_bytes {
+        return Err(format!("File exceeds {} byte limit", max_bytes));
+    }
+    Ok(out)
+}
+
 fn read_ftp_reply(reader: &mut BufReader<TcpStream>) -> Result<String, String> {
-    let mut line = String::new();
+    const MAX_FTP_LINE: u64 = 8192;
+    let mut buf = Vec::with_capacity(256);
     for _ in 0..64 {
-        line.clear();
-        let n = reader.read_line(&mut line).map_err(|e| e.to_string())?;
+        buf.clear();
+        let n = reader
+            .by_ref()
+            .take(MAX_FTP_LINE + 1)
+            .read_until(b'\n', &mut buf)
+            .map_err(|e| e.to_string())?;
         if n == 0 {
             return Err("FTP connection closed".to_string());
         }
-        if line.len() > 8192 {
+        if buf.len() as u64 > MAX_FTP_LINE {
             return Err("FTP reply line too long".to_string());
         }
-        let b = line.as_bytes();
-        if b.len() >= 4 && b[3] == b' ' {
-            return Ok(line);
+        if buf.len() >= 4 && buf[3] == b' ' {
+            return Ok(String::from_utf8_lossy(&buf).into_owned());
         }
     }
     Err("FTP reply exceeded line limit".to_string())
@@ -796,6 +839,27 @@ fn scan_yandex_disk(store: &CatalogStore, share_id: i64, root_path: &str, token:
 
 /// Pushes Ferrite's full sync bundle (`settings`, `playlists`, `mediaShares`, `mediaItems`, `collections`)
 /// to a user-configured **WebDAV** cloud sync URL (`ferrite-sync.json`).
+/// Validates that a cloud sync URL uses HTTPS (allowing plain HTTP only for loopback testing).
+pub fn validate_cloud_sync_url(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("Configure a WebDAV Cloud Sync URL in Settings".to_string());
+    }
+    let parsed = crate::network::ParsedHttpUrl::parse(trimmed)?;
+    let bare_host = parsed.host.trim_matches(['[', ']']).to_ascii_lowercase();
+    let is_loopback = bare_host == "localhost"
+        || bare_host == "127.0.0.1"
+        || bare_host == "::1";
+    if !parsed.is_https && !is_loopback {
+        return Err("Cloud Sync URL must use https:// to protect credentials and settings".to_string());
+    }
+    if trimmed.ends_with(".json") {
+        Ok(trimmed.to_string())
+    } else {
+        Ok(format!("{}/ferrite-sync.json", trimmed.trim_end_matches('/')))
+    }
+}
+
 pub fn push_cloud_sync(store: &CatalogStore) -> Result<String, String> {
     let settings = store.get_settings().map_err(|e| e.to_string())?;
     let url = settings
@@ -803,11 +867,7 @@ pub fn push_cloud_sync(store: &CatalogStore) -> Result<String, String> {
         .as_deref()
         .filter(|s| !s.trim().is_empty())
         .ok_or_else(|| "Configure a WebDAV Cloud Sync URL in Settings".to_string())?;
-    let sync_url = if url.ends_with(".json") {
-        url.to_string()
-    } else {
-        format!("{}/ferrite-sync.json", url.trim_end_matches('/'))
-    };
+    let sync_url = validate_cloud_sync_url(url)?;
     let payload = store.export_backup_json().map_err(|e| e.to_string())?;
     let mut req = HttpRequestSpec {
         method: "PUT".to_string(),
@@ -838,11 +898,7 @@ pub fn pull_cloud_sync(store: &mut CatalogStore) -> Result<BackupRestoreSummary,
         .as_deref()
         .filter(|s| !s.trim().is_empty())
         .ok_or_else(|| "Configure a WebDAV Cloud Sync URL in Settings".to_string())?;
-    let sync_url = if url.ends_with(".json") {
-        url.to_string()
-    } else {
-        format!("{}/ferrite-sync.json", url.trim_end_matches('/'))
-    };
+    let sync_url = validate_cloud_sync_url(url)?;
     let mut req = HttpRequestSpec::get(&sync_url).with_timeout_ms(15_000);
     if let Some(u) = settings.cloud_sync_username.as_deref().filter(|s| !s.is_empty()) {
         let p = settings.cloud_sync_password.as_deref().unwrap_or("");

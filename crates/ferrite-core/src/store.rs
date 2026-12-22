@@ -78,7 +78,7 @@ impl Default for AppSettings {
             mcp_enabled: false,
             mcp_port: 9876,
             mcp_allow_lan: false,
-            mcp_auth_enabled: false,
+            mcp_auth_enabled: true,
             mcp_auth_token: None,
             engine_preference: "auto".to_string(),
             decode_mode: "auto".to_string(),

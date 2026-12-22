@@ -80,6 +80,7 @@ public enum CMSampleBufferBuilder {
             guard VTIsHardwareDecodeSupported(fourCC_AV01) else {
                 return nil
             }
+            guard sizes[0] > 0 else { return nil }
             let seqObu = Array(UnsafeBufferPointer(start: pointers[0], count: sizes[0]))
             var av1C = Data([0x81, 0x0D, 0x0C, 0x00])
             av1C.append(contentsOf: seqObu)
@@ -458,6 +459,7 @@ public enum CMSampleBufferBuilder {
             varFrames = 0
         }
 
+        guard dataLen >= 0, dataLen <= Int(UInt32.max) else { return nil }
         var packetDesc = AudioStreamPacketDescription(
             mStartOffset: 0,
             mVariableFramesInPacket: varFrames,
@@ -506,18 +508,19 @@ public enum CMSampleBufferBuilder {
         return block
     }
 
-    private static func buildMPEG4AudioESDSCookie(asc: [UInt8]) -> [UInt8] {
-        let ascLen = UInt8(clamping: asc.count)
+    internal static func buildMPEG4AudioESDSCookie(asc: [UInt8]) -> [UInt8] {
+        let safeAsc = Array(asc.prefix(232))
+        let ascLen = UInt8(safeAsc.count)
         var cookie: [UInt8] = []
-        cookie.reserveCapacity(25 + asc.count)
+        cookie.reserveCapacity(25 + safeAsc.count)
 
         cookie.append(0x03)
-        cookie.append(23 + ascLen)
+        cookie.append(23 &+ ascLen)
         cookie.append(contentsOf: [0x00, 0x00])
         cookie.append(0x00)
 
         cookie.append(0x04)
-        cookie.append(15 + ascLen)
+        cookie.append(15 &+ ascLen)
         cookie.append(0x40)
         cookie.append(0x15)
         cookie.append(contentsOf: [0x00, 0x00, 0x00])
@@ -526,7 +529,7 @@ public enum CMSampleBufferBuilder {
 
         cookie.append(0x05)
         cookie.append(ascLen)
-        cookie.append(contentsOf: asc)
+        cookie.append(contentsOf: safeAsc)
 
         cookie.append(0x06)
         cookie.append(0x01)

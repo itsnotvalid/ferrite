@@ -53,10 +53,20 @@ unsafe fn jni_get_str(env: JNIEnv, jstr: JString) -> Option<String> {
     if ptr.is_null() {
         return None;
     }
+    struct StringCharsGuard {
+        env: JNIEnv,
+        jstr: JString,
+        ptr: *const u16,
+        rel_fn: FnReleaseStringChars,
+    }
+    impl Drop for StringCharsGuard {
+        fn drop(&mut self) {
+            unsafe { (self.rel_fn)(self.env, self.jstr, self.ptr) };
+        }
+    }
+    let _guard = StringCharsGuard { env, jstr, ptr, rel_fn };
     let units = std::slice::from_raw_parts(ptr, len as usize);
-    let s = String::from_utf16_lossy(units);
-    rel_fn(env, jstr, ptr);
-    Some(s)
+    Some(String::from_utf16_lossy(units))
 }
 
 unsafe fn jni_new_str(env: JNIEnv, s: &str) -> JString {
@@ -66,12 +76,15 @@ unsafe fn jni_new_str(env: JNIEnv, s: &str) -> JString {
     let table = *env;
     let new_fn: FnNewString = std::mem::transmute(*table.add(IDX_NEW_STRING));
     let utf16: Vec<u16> = s.encode_utf16().collect();
+    let Ok(jsize) = JInt::try_from(utf16.len()) else {
+        return std::ptr::null_mut();
+    };
     let ptr = if utf16.is_empty() {
         [].as_ptr()
     } else {
         utf16.as_ptr()
     };
-    new_fn(env, ptr, utf16.len() as JInt)
+    new_fn(env, ptr, jsize)
 }
 
 unsafe fn jni_err(env: JNIEnv, msg: &str) -> JString {

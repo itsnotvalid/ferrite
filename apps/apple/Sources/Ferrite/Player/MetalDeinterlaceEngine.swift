@@ -215,11 +215,10 @@ public final class MetalDeinterlaceEngine {
 
     public func decodeAndDeinterlace(sampleBuffer: CMSampleBuffer) {
         renderLock.lock()
+        defer { renderLock.unlock() }
         guard let session = decompressionSession else {
-            renderLock.unlock()
             return
         }
-        renderLock.unlock()
 
         var infoFlags = VTDecodeInfoFlags()
         VTDecompressionSessionDecodeFrame(

@@ -26,6 +26,8 @@ pub fn push_json_opt_str(out: &mut String, value: Option<&str>) {
 pub enum JsonValue {
     Null,
     Bool(bool),
+    Int(i64),
+    UInt(u64),
     Number(f64),
     Str(String),
     Array(Vec<JsonValue>),
@@ -37,7 +39,15 @@ impl From<serde_json::Value> for JsonValue {
         match v {
             serde_json::Value::Null => Self::Null,
             serde_json::Value::Bool(b) => Self::Bool(b),
-            serde_json::Value::Number(n) => Self::Number(n.as_f64().unwrap_or(0.0)),
+            serde_json::Value::Number(n) => {
+                if let Some(i) = n.as_i64() {
+                    Self::Int(i)
+                } else if let Some(u) = n.as_u64() {
+                    Self::UInt(u)
+                } else {
+                    Self::Number(n.as_f64().unwrap_or(0.0))
+                }
+            }
             serde_json::Value::String(s) => Self::Str(s),
             serde_json::Value::Array(arr) => {
                 Self::Array(arr.into_iter().map(JsonValue::from).collect())
@@ -77,6 +87,8 @@ impl JsonValue {
     pub fn as_flexible_string(&self) -> Option<String> {
         match self {
             Self::Str(s) => Some(s.clone()),
+            Self::Int(i) => Some(i.to_string()),
+            Self::UInt(u) => Some(u.to_string()),
             Self::Number(n) => {
                 if n.fract() == 0.0 && *n >= (i64::MIN as f64) && *n <= (i64::MAX as f64) {
                     Some((*n as i64).to_string())
@@ -91,7 +103,15 @@ impl JsonValue {
 
     pub fn as_flexible_i64(&self) -> Option<i64> {
         match self {
-            Self::Number(n) => Some(*n as i64),
+            Self::Int(i) => Some(*i),
+            Self::UInt(u) => i64::try_from(*u).ok(),
+            Self::Number(n) => {
+                if n.is_finite() && *n >= (i64::MIN as f64) && *n <= (i64::MAX as f64) {
+                    Some(*n as i64)
+                } else {
+                    None
+                }
+            }
             Self::Str(s) => s.trim().parse::<i64>().ok(),
             Self::Bool(b) => Some(if *b { 1 } else { 0 }),
             _ => None,
@@ -101,6 +121,8 @@ impl JsonValue {
     pub fn as_bool(&self) -> Option<bool> {
         match self {
             Self::Bool(b) => Some(*b),
+            Self::Int(i) => Some(*i != 0),
+            Self::UInt(u) => Some(*u != 0),
             Self::Number(n) => Some(*n != 0.0),
             Self::Str(s) => match s.trim().to_ascii_lowercase().as_str() {
                 "true" | "1" | "yes" | "on" => Some(true),
@@ -113,6 +135,8 @@ impl JsonValue {
 
     pub fn as_f64(&self) -> Option<f64> {
         match self {
+            Self::Int(i) => Some(*i as f64),
+            Self::UInt(u) => Some(*u as f64),
             Self::Number(n) => Some(*n),
             Self::Str(s) => s.trim().parse::<f64>().ok(),
             _ => None,
@@ -123,6 +147,8 @@ impl JsonValue {
         match self {
             Self::Null => out.push_str("null"),
             Self::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
+            Self::Int(i) => out.push_str(&i.to_string()),
+            Self::UInt(u) => out.push_str(&u.to_string()),
             Self::Number(n) => {
                 if !n.is_finite() {
                     out.push_str("null");

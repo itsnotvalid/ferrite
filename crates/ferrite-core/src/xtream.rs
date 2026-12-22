@@ -31,7 +31,7 @@ pub fn normalize_xtream_base_url(raw: &str) -> Result<String, String> {
     let with_scheme = if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
         trimmed.to_string()
     } else {
-        format!("http://{}", trimmed)
+        format!("https://{}", trimmed)
     };
     Ok(with_scheme)
 }
@@ -193,8 +193,9 @@ pub fn parse_xtream_live_bundle(
             .filter(|&d| d > 0)
             .map(|d| d as u32);
 
-        let ts_url = format!("{}/live/{}/{}/{}.ts", base, enc_user, enc_pass, stream_id);
-        let hls_url = format!("{}/live/{}/{}/{}.m3u8", base, enc_user, enc_pass, stream_id);
+        let enc_sid = percent_encode_query_component(&stream_id);
+        let ts_url = format!("{}/live/{}/{}/{}.ts", base, enc_user, enc_pass, enc_sid);
+        let hls_url = format!("{}/live/{}/{}/{}.m3u8", base, enc_user, enc_pass, enc_sid);
 
         channels.push(ParsedChannel {
             name: name.clone(),

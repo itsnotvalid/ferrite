@@ -123,6 +123,12 @@ impl UdpEndpoint {
             IpAddr::V6(v6) => SocketAddr::new(IpAddr::V6(v6), self.port),
         };
 
+        if self.ssm_source.is_some() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::Unsupported,
+                "Source-Specific Multicast (SSM) filtering is not supported on this socket backend; refusing silent ASM fallback",
+            ));
+        }
         let sock = UdpSocket::bind(bind_addr)?;
         sock.set_read_timeout(Some(Duration::from_millis(200)))?;
 
