@@ -8,7 +8,7 @@
 
 use std::path::Path;
 
-use crate::http_client::{execute_http_request, HttpRequestSpec};
+use crate::http_client::{execute_http_request_with_options, HttpExecutionOptions, HttpRequestSpec};
 use crate::json::{parse_json, push_json_opt_str, push_json_str};
 use crate::store::CatalogStore;
 
@@ -350,7 +350,7 @@ pub fn trigger_plugin_action(
                     plugin.name
                 ));
             }
-            validate_plugin_webhook_target(&action.action_target)?;
+            let pinned_addrs = resolve_and_validate_plugin_webhook_target(&action.action_target)?;
             let policy = store.get_settings().map_err(|e| e.to_string())?.network_policy();
             let req = HttpRequestSpec {
                 method: "POST".to_string(),
@@ -359,7 +359,11 @@ pub fn trigger_plugin_action(
                 body: payload_json.as_bytes().to_vec(),
                 timeout_ms: 8_000,
             };
-            let resp = execute_http_request(&req, &policy)?;
+            let opts = HttpExecutionOptions {
+                follow_redirects: false,
+                pinned_addrs,
+            };
+            let resp = execute_http_request_with_options(&req, &policy, &opts)?;
             Ok(PluginEffect {
                 plugin_id: plugin.identifier,
                 kind: "webhook-result".to_string(),
@@ -410,9 +414,12 @@ pub fn is_blocked_webhook_ip(ip: std::net::IpAddr) -> bool {
     }
 }
 
-/// Validates a plugin webhook URL against SSRF targets, resolving DNS hostnames before dispatch.
-pub fn validate_plugin_webhook_target(url: &str) -> Result<(), String> {
-    use std::net::ToSocketAddrs;
+/// Resolves and validates a plugin webhook URL against SSRF targets, returning the
+/// pre-validated socket addresses so the HTTP transport can pin connections and prevent DNS rebinding.
+pub fn resolve_and_validate_plugin_webhook_target(
+    url: &str,
+) -> Result<Vec<std::net::SocketAddr>, String> {
+    use std::net::{SocketAddr, ToSocketAddrs};
     let parsed = crate::network::ParsedHttpUrl::parse(url)?;
     let bare_host = parsed.host.trim_matches(['[', ']']).to_ascii_lowercase();
     if bare_host.is_empty()
@@ -427,20 +434,27 @@ pub fn validate_plugin_webhook_target(url: &str) -> Result<(), String> {
         if is_blocked_webhook_ip(ip) {
             return Err("Plugin webhook blocked for private/loopback/link-local IP".to_string());
         }
-        return Ok(());
+        return Ok(vec![SocketAddr::new(ip, parsed.port)]);
     }
     let addrs = (bare_host.as_str(), parsed.port)
         .to_socket_addrs()
         .map_err(|e| format!("Plugin webhook DNS resolution failed: {}", e))?;
-    let mut resolved_any = false;
+    let mut validated = Vec::new();
     for addr in addrs {
-        resolved_any = true;
         if is_blocked_webhook_ip(addr.ip()) {
-            return Err("Plugin webhook blocked: resolved to private/loopback/link-local IP".to_string());
+            return Err(
+                "Plugin webhook blocked: resolved to private/loopback/link-local IP".to_string(),
+            );
         }
+        validated.push(addr);
     }
-    if !resolved_any {
+    if validated.is_empty() {
         return Err("Plugin webhook DNS resolution returned no addresses".to_string());
     }
-    Ok(())
+    Ok(validated)
+}
+
+/// Validates a plugin webhook URL against SSRF targets, resolving DNS hostnames before dispatch.
+pub fn validate_plugin_webhook_target(url: &str) -> Result<(), String> {
+    resolve_and_validate_plugin_webhook_target(url).map(|_| ())
 }

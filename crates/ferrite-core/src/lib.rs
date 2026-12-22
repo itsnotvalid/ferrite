@@ -35,8 +35,8 @@ pub use epg::{
 };
 pub use gzip::{is_gzip_bytes, stream_maybe_gzip};
 pub use http_client::{
-    execute_http_request, set_custom_http_transport, url_encode_component, HttpRequestSpec,
-    HttpResponseData,
+    execute_http_request, execute_http_request_with_options, set_custom_http_transport,
+    url_encode_component, HttpExecutionOptions, HttpRequestSpec, HttpResponseData,
 };
 pub use library::{
     is_rating_allowed, rating_rank, BackupRestoreSummary, CollectionRecord, MediaItemRecord,
@@ -58,7 +58,8 @@ pub use network::{
 pub use playlist::{parse_playlist, ParsedChannel, ParsedPlaylist, StreamRoute};
 pub use plugins::{
     builtin_plugin_manifests, install_plugin_from_dir, parse_plugin_manifest,
-    trigger_plugin_action, PluginEffect, PluginMenuItem, PluginRecord,
+    resolve_and_validate_plugin_webhook_target, trigger_plugin_action, PluginEffect,
+    PluginMenuItem, PluginRecord,
 };
 pub use send_to_tv::{
     discover_ferrite_peers, push_payload_to_tv, SendToTvCommand, SendToTvPeer, SendToTvServer,

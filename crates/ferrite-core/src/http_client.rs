@@ -25,6 +25,23 @@ pub struct HttpRequestSpec {
     pub timeout_ms: u32,
 }
 
+#[derive(Debug, Clone)]
+pub struct HttpExecutionOptions {
+    /// Whether to follow HTTP 3xx redirects automatically (default: `true`).
+    pub follow_redirects: bool,
+    /// Optional pre-validated socket addresses to pin connections to, preventing DNS rebinding.
+    pub pinned_addrs: Vec<std::net::SocketAddr>,
+}
+
+impl Default for HttpExecutionOptions {
+    fn default() -> Self {
+        Self {
+            follow_redirects: true,
+            pinned_addrs: Vec::new(),
+        }
+    }
+}
+
 impl HttpRequestSpec {
     pub fn get(url: impl Into<String>) -> Self {
         Self {
@@ -91,6 +108,14 @@ pub fn execute_http_request(
     req: &HttpRequestSpec,
     policy: &NetworkPolicy,
 ) -> Result<HttpResponseData, String> {
+    execute_http_request_with_options(req, policy, &HttpExecutionOptions::default())
+}
+
+pub fn execute_http_request_with_options(
+    req: &HttpRequestSpec,
+    policy: &NetworkPolicy,
+    opts: &HttpExecutionOptions,
+) -> Result<HttpResponseData, String> {
     if let Some(lock) = CUSTOM_TRANSPORT.get() {
         if let Ok(g) = lock.lock() {
             if let Some(ref f) = *g {
@@ -101,17 +126,49 @@ pub fn execute_http_request(
 
     let lower = req.url.trim().to_ascii_lowercase();
     if lower.starts_with("http://") {
-        return execute_plain_http(req, policy, 0);
+        return execute_plain_http(req, policy, opts, 0);
     }
     if lower.starts_with("https://") {
-        return execute_via_system_curl(req, policy, 0);
+        return execute_via_system_curl(req, policy, opts, 0);
     }
     Err(format!("Unsupported HTTP scheme in URL: {}", req.url))
+}
+
+fn connect_pinned_addrs(
+    addrs: &[std::net::SocketAddr],
+    ip_stack: IpStackMode,
+    timeout: Duration,
+) -> Result<std::net::TcpStream, String> {
+    let mut last_err: Option<std::io::Error> = None;
+    for addr in addrs {
+        match ip_stack {
+            IpStackMode::Ipv4Only if !addr.is_ipv4() => continue,
+            IpStackMode::Ipv6Only if !addr.is_ipv6() => continue,
+            _ => {}
+        }
+        match std::net::TcpStream::connect_timeout(addr, timeout) {
+            Ok(s) => return Ok(s),
+            Err(e) => last_err = Some(e),
+        }
+    }
+    Err(match last_err {
+        Some(e) => format!("HTTP connect failed (pinned): {}", e),
+        None => "HTTP connect failed: no pinned addresses match IP stack policy".to_string(),
+    })
+}
+
+pub(crate) fn format_curl_resolve_arg(host: &str, port: u16, ip: std::net::IpAddr) -> String {
+    let bare_host = host.trim_matches(['[', ']']);
+    match ip {
+        std::net::IpAddr::V4(v4) => format!("{}:{}:{}", bare_host, port, v4),
+        std::net::IpAddr::V6(v6) => format!("{}:{}:[{}]", bare_host, port, v6),
+    }
 }
 
 fn execute_plain_http(
     req: &HttpRequestSpec,
     policy: &NetworkPolicy,
+    opts: &HttpExecutionOptions,
     redirects: u8,
 ) -> Result<HttpResponseData, String> {
     if redirects > 5 {
@@ -119,12 +176,17 @@ fn execute_plain_http(
     }
     let parsed = ParsedHttpUrl::parse(&req.url)?;
     if parsed.is_https {
-        return execute_via_system_curl(req, policy, redirects);
+        return execute_via_system_curl(req, policy, opts, redirects);
     }
 
     let timeout = Duration::from_millis(req.timeout_ms as u64);
-    let (mut stream, _info) = connect_stream_with_policy(&parsed.host, parsed.port, policy, None, timeout)
-        .map_err(|e| format!("HTTP connect failed: {}", e))?;
+    let mut stream = if !opts.pinned_addrs.is_empty() {
+        connect_pinned_addrs(&opts.pinned_addrs, policy.ip_stack, timeout)?
+    } else {
+        connect_stream_with_policy(&parsed.host, parsed.port, policy, None, timeout)
+            .map_err(|e| format!("HTTP connect failed: {}", e))?
+            .0
+    };
     let _ = stream.set_read_timeout(Some(timeout));
     let _ = stream.set_write_timeout(Some(timeout));
 
@@ -180,31 +242,14 @@ fn execute_plain_http(
         .map_err(|e| format!("HTTP read failed: {}", e))?;
 
     let resp = parse_http_response_bytes(&raw)?;
-    if matches!(resp.status, 301 | 302 | 303 | 307 | 308) {
+    if opts.follow_redirects && matches!(resp.status, 301 | 302 | 303 | 307 | 308) {
         if let Some(loc) = resp.header("location") {
-            let next_url = resolve_redirect_url(&req.url, loc);
-            let mut next_req = req.clone();
-            if let Ok(next_parsed) = ParsedHttpUrl::parse(&next_url) {
-                let same_origin = next_parsed.is_https == parsed.is_https
-                    && next_parsed.host.eq_ignore_ascii_case(&parsed.host)
-                    && next_parsed.port == parsed.port;
-                if !same_origin {
-                    next_req.headers.retain(|(k, _)| {
-                        !k.eq_ignore_ascii_case("authorization")
-                            && !k.eq_ignore_ascii_case("cookie")
-                            && !k.eq_ignore_ascii_case("x-emby-token")
-                            && !k.eq_ignore_ascii_case("x-plex-token")
-                            && !k.eq_ignore_ascii_case("api-key")
-                            && !k.eq_ignore_ascii_case("proxy-authorization")
-                    });
-                }
-            }
-            next_req.url = next_url;
-            if resp.status == 303 {
-                next_req.method = "GET".to_string();
-                next_req.body.clear();
-            }
-            return execute_plain_http(&next_req, policy, redirects + 1);
+            let next_req = build_curl_redirect_request(req, &parsed, resp.status, loc)?;
+            let next_opts = HttpExecutionOptions {
+                follow_redirects: opts.follow_redirects,
+                pinned_addrs: Vec::new(),
+            };
+            return execute_plain_http(&next_req, policy, &next_opts, redirects + 1);
         }
     }
     Ok(resp)
@@ -333,6 +378,7 @@ fn write_private_curl_config(
 fn execute_via_system_curl(
     req: &HttpRequestSpec,
     policy: &NetworkPolicy,
+    opts: &HttpExecutionOptions,
     redirects: u8,
 ) -> Result<HttpResponseData, String> {
     if redirects > 5 {
@@ -356,9 +402,15 @@ fn execute_via_system_curl(
 
     let curl_bin = resolve_system_curl_path();
     let secs = ((req.timeout_ms as f64) / 1000.0).ceil().max(2.0) as u32;
-    let proxy_url = policy
-        .effective_proxy_for_url(trimmed_url, None)
-        .map(|p| p.to_url_string());
+    // When addresses are pinned (e.g. SSRF-hardened plugin webhooks), bypass proxies so
+    // curl connects directly to the pre-validated IP via `--resolve` rather than delegating DNS.
+    let proxy_url = if opts.pinned_addrs.is_empty() {
+        policy
+            .effective_proxy_for_url(trimmed_url, None)
+            .map(|p| p.to_url_string())
+    } else {
+        None
+    };
     let cfg_guard = if proxy_url.is_some() || !req.headers.is_empty() {
         Some(write_private_curl_config(proxy_url.as_deref(), &req.headers)?)
     } else {
@@ -390,6 +442,16 @@ fn execute_via_system_curl(
     }
     if let Some(ref cfg) = cfg_guard {
         cmd.arg("-K").arg(&cfg.0);
+    }
+    if !opts.pinned_addrs.is_empty() {
+        cmd.args(["--noproxy", "*"]);
+        for addr in &opts.pinned_addrs {
+            cmd.arg("--resolve").arg(format_curl_resolve_arg(
+                &current_parsed.host,
+                current_parsed.port,
+                addr.ip(),
+            ));
+        }
     }
     if !req.body.is_empty() {
         cmd.args(["--data-binary", "@-"]);
@@ -460,10 +522,14 @@ fn execute_via_system_curl(
     }
 
     let resp = parse_final_http_response(&output.stdout)?;
-    if matches!(resp.status, 301 | 302 | 303 | 307 | 308) {
+    if opts.follow_redirects && matches!(resp.status, 301 | 302 | 303 | 307 | 308) {
         if let Some(loc) = resp.header("location") {
             let next_req = build_curl_redirect_request(req, &current_parsed, resp.status, loc)?;
-            return execute_via_system_curl(&next_req, policy, redirects + 1);
+            let next_opts = HttpExecutionOptions {
+                follow_redirects: opts.follow_redirects,
+                pinned_addrs: Vec::new(),
+            };
+            return execute_via_system_curl(&next_req, policy, &next_opts, redirects + 1);
         }
     }
     Ok(resp)

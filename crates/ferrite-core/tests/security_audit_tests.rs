@@ -5,7 +5,12 @@ use std::net::IpAddr;
 
 use ferrite_core::enrichment::download_opensubtitles_content;
 use ferrite_core::json::{parse_json, JsonValue};
-use ferrite_core::plugins::{is_blocked_webhook_ip, validate_plugin_webhook_target, PluginRecord};
+use ferrite_core::http_client::{execute_http_request_with_options, HttpExecutionOptions, HttpRequestSpec};
+use ferrite_core::network::NetworkPolicy;
+use ferrite_core::plugins::{
+    is_blocked_webhook_ip, resolve_and_validate_plugin_webhook_target,
+    validate_plugin_webhook_target, PluginRecord,
+};
 use ferrite_core::sha256::{constant_time_eq, hash_parental_pin, verify_parental_pin_hash};
 use ferrite_core::store::{AppSettings, CatalogStore};
 use ferrite_core::vfs::validate_cloud_sync_url;
@@ -77,6 +82,56 @@ fn h06_plugin_webhook_ssrf_blocks_private_loopback_metadata_and_mapped_v6() {
     assert!(validate_plugin_webhook_target("http://169.254.169.254/latest/meta-data/").is_err());
     assert!(validate_plugin_webhook_target("http://[::ffff:127.0.0.1]:8080/").is_err());
     assert!(validate_plugin_webhook_target("http://service.internal/hook").is_err());
+    let pinned = resolve_and_validate_plugin_webhook_target("https://93.184.216.34:443/hook").unwrap();
+    assert_eq!(pinned.len(), 1);
+    assert_eq!(pinned[0].ip(), public_v4);
+    assert_eq!(pinned[0].port(), 443);
+}
+
+#[test]
+fn h06_webhook_options_do_not_follow_redirects_to_internal_targets() {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+
+    // Internal target server that must NEVER be contacted via redirect.
+    let internal_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let internal_addr = internal_listener.local_addr().unwrap();
+    let internal_hit = Arc::new(AtomicBool::new(false));
+    let internal_hit_clone = Arc::clone(&internal_hit);
+    let _ = internal_listener.set_nonblocking(true);
+
+    // Public-simulating webhook server replying with 302 -> internal_addr.
+    let redirect_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let redirect_addr = redirect_listener.local_addr().unwrap();
+    let handle = std::thread::spawn(move || {
+        if let Ok((mut stream, _)) = redirect_listener.accept() {
+            let mut buf = [0u8; 1024];
+            let _ = stream.read(&mut buf);
+            let resp = format!(
+                "HTTP/1.1 302 Found\r\nLocation: http://{}/mcp\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                internal_addr
+            );
+            let _ = stream.write_all(resp.as_bytes());
+        }
+        if internal_listener.accept().is_ok() {
+            internal_hit_clone.store(true, Ordering::SeqCst);
+        }
+    });
+
+    let req = HttpRequestSpec::get(format!("http://{}/hook", redirect_addr));
+    let opts = HttpExecutionOptions {
+        follow_redirects: false,
+        pinned_addrs: vec![redirect_addr],
+    };
+    let resp = execute_http_request_with_options(&req, &NetworkPolicy::default(), &opts).unwrap();
+    assert_eq!(resp.status, 302);
+    let _ = handle.join();
+    assert!(
+        !internal_hit.load(Ordering::SeqCst),
+        "redirect target must not be contacted when follow_redirects is false"
+    );
 }
 
 #[test]
