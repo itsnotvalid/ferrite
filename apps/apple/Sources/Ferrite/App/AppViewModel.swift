@@ -80,7 +80,7 @@ public final class AppViewModel {
     public var bannerError: String?
 
     private var clockTimerTask: Task<Void, Never>?
-    private var notificationObservers: [NSObjectProtocol] = []
+    nonisolated(unsafe) private var notificationObservers: [NSObjectProtocol] = []
 
     public init() {
         do {
@@ -432,16 +432,17 @@ public final class AppViewModel {
                     playlistId: 0,
                     name: title,
                     groupName: "Send to TV",
-                    logoUrl: nil,
                     tvgId: nil,
+                    matchedEpgId: nil,
+                    logoUrl: nil,
+                    hasCatchup: false,
+                    catchupDays: 0,
+                    isFavorite: false,
+                    preferredStreamIdx: 0,
                     activeUrl: urlStr,
                     activeUserAgent: nil,
                     activeReferer: nil,
-                    streamCount: 1,
-                    preferredStreamIdx: 0,
-                    isFavorite: false,
-                    hasCatchup: false,
-                    catchupDays: 0
+                    streamCount: 1
                 )
                 player.play(
                     channel: ch,
