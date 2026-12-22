@@ -1161,10 +1161,12 @@ impl CatalogStore {
     }
 
     // ------------------------------------------------------------------------
-    // Parental Controls PIN (Salted SHA-256)
+    // Parental Controls PIN (PBKDF2-HMAC-SHA256 with Lockout & Legacy Rehash)
     // ------------------------------------------------------------------------
     pub fn set_parental_pin(&self, pin: &str) -> Result<()> {
         let trimmed = pin.trim();
+        self.set_setting("parental_pin_failed_attempts", "0")?;
+        self.set_setting("parental_pin_lockout_until", "0")?;
         if trimmed.is_empty() {
             self.set_setting("parental_pin_sha256", "")
         } else {
@@ -1179,6 +1181,20 @@ impl CatalogStore {
             .unwrap_or(false)
     }
 
+    /// Returns remaining seconds before another parental PIN attempt is allowed (0 if not locked out).
+    pub fn parental_pin_lockout_remaining_secs(&self) -> u64 {
+        let until = self
+            .get_setting_raw("parental_pin_lockout_until")
+            .and_then(|v| v.trim().parse::<i64>().ok())
+            .unwrap_or(0);
+        let now = now_secs();
+        if until > now {
+            (until - now) as u64
+        } else {
+            0
+        }
+    }
+
     pub fn verify_parental_pin(&self, pin: &str) -> Result<bool> {
         let Some(stored) = self.get_setting_raw("parental_pin_sha256") else {
             return Ok(true);
@@ -1186,7 +1202,35 @@ impl CatalogStore {
         if stored.trim().is_empty() {
             return Ok(true);
         }
-        Ok(crate::sha256::verify_parental_pin_hash(pin, &stored))
+        if self.parental_pin_lockout_remaining_secs() > 0 {
+            return Ok(false);
+        }
+        if crate::sha256::verify_parental_pin_hash(pin, &stored) {
+            let _ = self.set_setting("parental_pin_failed_attempts", "0");
+            let _ = self.set_setting("parental_pin_lockout_until", "0");
+            if crate::sha256::is_legacy_parental_pin_hash(&stored) {
+                let upgraded = hash_parental_pin(pin.trim());
+                let _ = self.set_setting("parental_pin_sha256", &upgraded);
+            }
+            return Ok(true);
+        }
+
+        const MAX_FREE_ATTEMPTS: u32 = 5;
+        let attempts = self
+            .get_setting_raw("parental_pin_failed_attempts")
+            .and_then(|v| v.trim().parse::<u32>().ok())
+            .unwrap_or(0)
+            .saturating_add(1);
+        let _ = self.set_setting("parental_pin_failed_attempts", &attempts.to_string());
+        if attempts >= MAX_FREE_ATTEMPTS {
+            let exp = (attempts - MAX_FREE_ATTEMPTS).min(5);
+            let cooldown_secs = 30i64.saturating_mul(1i64 << exp);
+            let _ = self.set_setting(
+                "parental_pin_lockout_until",
+                &(now_secs().saturating_add(cooldown_secs)).to_string(),
+            );
+        }
+        Ok(false)
     }
 
     fn get_setting_raw(&self, key: &str) -> Option<String> {
@@ -1308,6 +1352,10 @@ impl CatalogStore {
                             | "parental_controls_enabled"
                             | "parentalMaxRating"
                             | "parental_max_rating"
+                            | "parentalPinSha256"
+                            | "parental_pin_sha256"
+                            | "parental_pin_failed_attempts"
+                            | "parental_pin_lockout_until"
                             | "customUserAgent"
                             | "custom_user_agent"
                             | "tmdbApiKey"

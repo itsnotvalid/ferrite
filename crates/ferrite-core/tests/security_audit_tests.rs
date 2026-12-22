@@ -222,6 +222,64 @@ fn m07_parental_pin_pbkdf2_and_store_verification() {
     assert!(!constant_time_eq(b"abc", b"abd"));
     // Verify store roundtrip when no PIN is set returns Ok(true)
     assert!(store.verify_parental_pin("anything").unwrap());
+
+    // Setting a PIN must not expose its hash in either redacted or non-redacted backups.
+    store.set_parental_pin("4821").unwrap();
+    let full_backup = store.export_backup_json().unwrap();
+    let redacted_backup = store.export_backup_json_redacted().unwrap();
+    assert!(!full_backup.contains("pbkdf2-sha256$"));
+    assert!(!redacted_backup.contains("pbkdf2-sha256$"));
+
+    // 5 consecutive failed attempts must trigger lockout, blocking even the valid PIN.
+    for _ in 0..5 {
+        assert!(!store.verify_parental_pin("0000").unwrap());
+    }
+    assert!(store.parental_pin_lockout_remaining_secs() > 0);
+    assert!(
+        !store.verify_parental_pin("4821").unwrap(),
+        "valid PIN must be rejected during active lockout"
+    );
+}
+
+#[test]
+fn m07_parental_pin_legacy_sha256_rehashes_to_pbkdf2_on_verify() {
+    let tmp = std::env::temp_dir().join(format!(
+        "ferrite-pin-rehash-{}-{}.sqlite",
+        std::process::id(),
+        ferrite_core::store::generate_secure_token()
+    ));
+    let legacy_hash = ferrite_core::sha256::sha256_hex(b"ferrite-parental-v3:2468");
+    {
+        let store = CatalogStore::open(&tmp).unwrap();
+        drop(store);
+        let conn = ferrite_core::sqlite::Connection::open(&tmp).unwrap();
+        let mut st = conn
+            .prepare(
+                "INSERT INTO app_settings (key, value) VALUES ('parental_pin_sha256', ?1)
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value;",
+            )
+            .unwrap();
+        st.bind_text(1, &legacy_hash).unwrap();
+        st.step().unwrap();
+    }
+
+    let store = CatalogStore::open(&tmp).unwrap();
+    assert!(store.verify_parental_pin("2468").unwrap());
+    drop(store);
+
+    let conn = ferrite_core::sqlite::Connection::open(&tmp).unwrap();
+    let mut q = conn
+        .prepare("SELECT value FROM app_settings WHERE key = 'parental_pin_sha256';")
+        .unwrap();
+    assert!(q.step().unwrap());
+    let upgraded = q.column_text(0);
+    assert!(
+        upgraded.starts_with("pbkdf2-sha256$100000$"),
+        "legacy SHA-256 PIN hash must be upgraded to PBKDF2 on successful verification"
+    );
+    drop(q);
+    drop(conn);
+    let _ = std::fs::remove_file(&tmp);
 }
 
 #[test]

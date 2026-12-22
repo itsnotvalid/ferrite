@@ -125,6 +125,13 @@ pub fn hash_parental_pin(pin: &str) -> String {
     )
 }
 
+/// Returns `true` if `stored` is a non-empty legacy single-round SHA-256 PIN hash
+/// that should be transparently upgraded to PBKDF2-HMAC-SHA256 after successful verification.
+pub fn is_legacy_parental_pin_hash(stored: &str) -> bool {
+    let trimmed = stored.trim();
+    !trimmed.is_empty() && !trimmed.starts_with(PBKDF2_PREFIX)
+}
+
 /// Verifies a parental PIN against either the current PBKDF2-HMAC-SHA256 format or
 /// legacy single-round SHA-256 (`ferrite-parental-v3:<pin>`) hashes using constant-time comparison.
 pub fn verify_parental_pin_hash(pin: &str, stored: &str) -> bool {
