@@ -7,8 +7,9 @@
 
 use ferrite_media::{
     describe_stream_and_playback_formats, is_playlist_extension, list_hls_resolutions,
-    parse_hls_manifest, select_best_variant_with_options, AudioCodec, AudioFormat, HdrFormat,
-    HdrPreference, HlsManifest, TsMediaSession, VideoCodec, VideoColorimetry, VideoFormat,
+    parse_hls_manifest, probe_stream, select_best_variant_with_options, AudioCodec, AudioFormat,
+    ContainerFormat, EngineRoute, FallbackReason, HdrFormat, HdrPreference, HlsLiveTracker,
+    HlsManifest, PipelineEvent, TsMediaSession, VideoCodec, VideoColorimetry, VideoFormat,
 };
 
 #[test]
@@ -115,6 +116,100 @@ fn mp4_box(fourcc: &[u8; 4], payload: &[u8]) -> Vec<u8> {
     out.extend_from_slice(fourcc);
     out.extend_from_slice(payload);
     out
+}
+
+#[test]
+fn only_variants_referencing_separate_audio_need_the_master() {
+    let master = r#"#EXTM3U
+#EXT-X-STREAM-INF:BANDWIDTH=900000,AUDIO="main"
+video.m3u8
+#EXT-X-STREAM-INF:BANDWIDTH=400000,AUDIO="inline"
+combined.m3u8
+#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="inline",NAME="English"
+#EXT-X-MEDIA:TYPE=SUBTITLES,GROUP-ID="inline",URI="sub.m3u8"
+#EXT-X-MEDIA:URI="audio.m3u8",NAME="English, stereo",GROUP-ID="main",TYPE=AUDIO
+"#;
+    let HlsManifest::Master(variants) = parse_hls_manifest("https://example.com/", master) else {
+        panic!("expected master playlist");
+    };
+    assert!(variants[0].has_external_audio);
+    assert!(!variants[1].has_external_audio);
+}
+
+#[test]
+fn unsupported_hls_layouts_fall_back_before_advancing_the_live_window() {
+    let base = "https://example.com/live.m3u8";
+    let mut tracker = HlsLiveTracker::new(2);
+    let parse = |text: &str| {
+        let HlsManifest::Media(media) = parse_hls_manifest(base, text) else {
+            panic!("expected media playlist");
+        };
+        media
+    };
+    let map = "#EXT-X-MAP:URI=\"init.mp4\"";
+    let empty = parse(&format!("#EXTM3U\n{map}\n"));
+    assert!(!empty.has_fmp4_init_map && empty.init_map_uri.is_none());
+    let mut live = HlsLiveTracker::new(2);
+    live.ingest_playlist(&empty).unwrap();
+    live.ingest_playlist(&parse("#EXTM3U\n#EXTINF:2,\nfirst.ts"))
+        .unwrap();
+    assert!(live.pop_next_segment().unwrap().uri.ends_with("first.ts"));
+    let segment = "#EXTINF:2,\npart.m4s";
+    for (body, reason) in [
+        (
+            format!("{map},BYTERANGE=\"800@0\"\n{segment}"),
+            FallbackReason::HlsByteRange,
+        ),
+        (
+            "#EXTINF:2,\n#EXT-X-BYTERANGE:500@800\none.ts".into(),
+            FallbackReason::HlsByteRange,
+        ),
+        (
+            format!("#EXT-X-MAP:URI=\"\"\n{segment}"),
+            FallbackReason::FragmentedMp4Hls,
+        ),
+        (
+            format!("#EXT-X-MAP:URI=\"file:///media.mp4\"\n{segment}"),
+            FallbackReason::FragmentedMp4Hls,
+        ),
+        (
+            format!("{segment}\n{map}\n{segment}"),
+            FallbackReason::FragmentedMp4Hls,
+        ),
+        (
+            format!("{map}\n{segment}\n#EXT-X-DISCONTINUITY\n#EXT-X-MAP:URI=\"b.mp4\"\n{segment}"),
+            FallbackReason::FragmentedMp4Hls,
+        ),
+        (
+            format!("#EXT-X-KEY:METHOD=AES-128,URI=\"key\"\n{map}\n{segment}"),
+            FallbackReason::EncryptedHls,
+        ),
+    ] {
+        let text = format!("#EXTM3U\n{body}\n");
+        assert_eq!(
+            probe_stream(base, None, text.as_bytes()),
+            EngineRoute::NativePlayerFallback(reason.clone())
+        );
+        assert_eq!(tracker.ingest_playlist(&parse(&text)), Err(reason));
+        assert_eq!(tracker.queued_count(), 0);
+    }
+    let first = format!("#EXTM3U\n{map}\n{segment}\n");
+    assert_eq!(
+        probe_stream(base, None, first.as_bytes()),
+        EngineRoute::RustPipeline(ContainerFormat::HlsManifest)
+    );
+    tracker.ingest_playlist(&parse(&first)).unwrap();
+    assert_eq!(tracker.pop_next_segment().unwrap().sequence, 0);
+    let next = format!("#EXTM3U\n#EXT-X-MEDIA-SEQUENCE:1\n{map}\n{segment}\n");
+    for changed in [next.replace("init.mp4", "other.mp4"), next.replace(map, "")] {
+        assert_eq!(
+            tracker.ingest_playlist(&parse(&changed)),
+            Err(FallbackReason::FragmentedMp4Hls)
+        );
+        assert_eq!(tracker.queued_count(), 0);
+    }
+    tracker.ingest_playlist(&parse(&next)).unwrap();
+    assert_eq!(tracker.pop_next_segment().unwrap().sequence, 1);
 }
 
 #[test]
@@ -265,7 +360,57 @@ seg_10.m4s
 
     let mut frag = moof;
     frag.extend_from_slice(&mdat);
+    let mut checked = TsMediaSession::new("https://example.com/live.m3u8", 500.0);
+    assert!(matches!(
+        checked.push_chunk(&frag).as_slice(),
+        [PipelineEvent::FallbackToNativePlayer(
+            FallbackReason::FragmentedMp4Hls
+        )]
+    ));
+    for bad in [
+        &[][..],
+        b"not an init segment",
+        &init_seg[..init_seg.len() - 1],
+        &frag,
+    ] {
+        assert!(!checked.set_fmp4_init(bad));
+    }
+    assert!(checked.set_fmp4_init(&init_seg));
+    for tag in [b"avc1", b"mp4a", b"avcC", b"esds"] {
+        let mut bad = init_seg.clone();
+        let pos = bad.windows(4).position(|w| w == tag).unwrap();
+        bad[pos..pos + 4].copy_from_slice(b"free");
+        assert!(!checked.set_fmp4_init(&bad));
+    }
+    let mut truncated = init_seg.clone();
+    let audio = truncated.windows(4).rposition(|w| w == b"trak").unwrap();
+    truncated[audio - 4..audio].copy_from_slice(&(trak_a.len() as u32 + 9).to_be_bytes());
+    assert!(!checked.set_fmp4_init(&truncated));
+
+    let mut excessive = frag.clone();
+    let trun = excessive.windows(4).position(|w| w == b"trun").unwrap();
+    excessive[trun + 8..trun + 12].copy_from_slice(&u32::MAX.to_be_bytes());
+    assert!(matches!(
+        checked.push_chunk(&excessive).as_slice(),
+        [PipelineEvent::FallbackToNativePlayer(
+            FallbackReason::FragmentedMp4Hls
+        )]
+    ));
+    checked.notify_segment_boundary(true);
+    let mut split = TsMediaSession::new("https://example.com/live.m3u8", 500.0);
+    for bytes in init_seg.chunks(4) {
+        assert!(split.push_chunk(bytes).is_empty());
+    }
     let ev2 = sess.push_chunk(&frag);
+    for output in [checked.push_chunk(&frag), split.push_chunk(&frag)] {
+        assert_eq!(output.len(), 2);
+        assert!(output
+            .iter()
+            .any(|e| matches!(e, PipelineEvent::VideoFrame(_))));
+        assert!(output
+            .iter()
+            .any(|e| matches!(e, PipelineEvent::AudioFrame(_))));
+    }
     assert!(
         !ev2.iter().any(|e| matches!(e, ferrite_media::PipelineEvent::FallbackToNativePlayer(_))),
         "CMAF fMP4 must decode natively without fallback"

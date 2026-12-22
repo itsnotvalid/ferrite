@@ -534,11 +534,9 @@ class HybridAndroidPlayer(private val context: Context) : FerriteCodecEngine.Lis
         }
 
         val lower = url.substringBefore('?').lowercase()
-        val isRustNativeStream = probe == NativeBridge.ROUTE_RUST_HLS ||
-            probe == NativeBridge.ROUTE_RUST_MPEG_TS ||
-            probe == NativeBridge.ROUTE_RUST_FLV ||
-            probe == NativeBridge.ROUTE_RUST_UDP_RTP
-        val preferExoForVod = isVodSession && !isRustNativeStream && !exoTransportBlocked && engineMode != EngineMode.FORCE_RUST
+        // Only ExoPlayer applies saved positions and supports seeking in HLS VOD.
+        val preferExoForVod = isVodSession && !isUdpOrFlv && probe != NativeBridge.ROUTE_RUST_MPEG_TS &&
+            !exoTransportBlocked && engineMode != EngineMode.FORCE_RUST
         if (preferExoForVod ||
             (engineMode == EngineMode.AUTO_HYBRID &&
                 !exoTransportBlocked &&

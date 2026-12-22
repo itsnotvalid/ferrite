@@ -253,7 +253,7 @@ mod tests {
             panic!("expected media playlist");
         };
         let mut tracker = HlsLiveTracker::new(2);
-        tracker.ingest_playlist(&pl1);
+        tracker.ingest_playlist(&pl1).unwrap();
         assert_eq!(tracker.pop_next_segment().unwrap().sequence, 102);
         assert_eq!(tracker.pop_next_segment().unwrap().sequence, 103);
     }

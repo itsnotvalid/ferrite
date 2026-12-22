@@ -153,6 +153,12 @@ void ferrite_media_session_notify_segment(
     FerriteMediaSessionHandle *handle,
     bool discontinuity
 );
+// Pass one complete EXT-X-MAP. On failure, stop before submitting its media segments.
+bool ferrite_media_session_set_fmp4_init(
+    FerriteMediaSessionHandle *handle,
+    const uint8_t *data,
+    size_t len
+);
 int32_t ferrite_media_session_push(
     FerriteMediaSessionHandle *handle,
     const uint8_t *chunk_ptr,

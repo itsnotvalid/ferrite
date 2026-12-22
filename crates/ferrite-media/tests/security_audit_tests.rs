@@ -57,8 +57,8 @@ seg1.ts
         assert_eq!(media.segments[0].sequence, u64::MAX);
         assert_eq!(media.segments[1].sequence, u64::MAX);
         let mut tracker = HlsLiveTracker::new(3);
-        tracker.ingest_playlist(&media);
-        tracker.ingest_playlist(&media);
+        tracker.ingest_playlist(&media).unwrap();
+        tracker.ingest_playlist(&media).unwrap();
         assert!(tracker.queued_count() <= 2);
     } else {
         panic!("Expected media playlist");

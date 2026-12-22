@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: LicenseRef-MITNC-1.0
 // Copyright (c) 2026 James Ng
 
-use std::collections::VecDeque;
+use crate::probe::FallbackReason;
+use std::collections::{HashSet, VecDeque};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum HdrPreference {
@@ -38,6 +39,8 @@ pub struct HlsVariant {
     /// Apple HLS `SUPPLEMENTAL-CODECS` (e.g. `"dvh1.08.07/db4h"` for Dolby Vision).
     pub supplemental_codecs: Option<String>,
     pub audio_channels: Option<u8>,
+    /// Selecting the video playlist alone would discard a separate audio rendition.
+    pub has_external_audio: bool,
 }
 
 impl HlsVariant {
@@ -183,7 +186,22 @@ pub struct HlsMediaPlaylist {
     pub is_encrypted: bool,
     pub has_fmp4_init_map: bool,
     pub init_map_uri: Option<String>,
+    pub has_byte_ranges: bool,
     pub segments: Vec<HlsSegment>,
+}
+
+impl HlsMediaPlaylist {
+    pub fn fallback_reason(&self) -> Option<FallbackReason> {
+        if self.is_encrypted {
+            Some(FallbackReason::EncryptedHls)
+        } else if self.has_byte_ranges {
+            Some(FallbackReason::HlsByteRange)
+        } else if self.has_fmp4_init_map && self.init_map_uri.is_none() {
+            Some(FallbackReason::FragmentedMp4Hls)
+        } else {
+            None
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -201,6 +219,27 @@ pub fn parse_hls_manifest(base_url: &str, text: &str) -> HlsManifest {
         .any(|l| l.trim_start().starts_with("#EXT-X-STREAM-INF:"));
 
     if is_master {
+        let mut external_audio = HashSet::new();
+        for attrs in body
+            .lines()
+            .filter_map(|l| l.trim().strip_prefix("#EXT-X-MEDIA:"))
+        {
+            let mut audio = false;
+            let mut group = "";
+            let mut uri = "";
+            for (key, value) in split_hls_attributes(attrs) {
+                let value = value.trim_matches('"');
+                match key {
+                    "TYPE" => audio = value.eq_ignore_ascii_case("AUDIO"),
+                    "GROUP-ID" => group = value,
+                    "URI" => uri = value,
+                    _ => {}
+                }
+            }
+            if audio && !group.is_empty() && !uri.is_empty() {
+                external_audio.insert(group);
+            }
+        }
         let mut variants = Vec::new();
         let mut pending_inf: Option<&str> = None;
 
@@ -225,6 +264,7 @@ pub fn parse_hls_manifest(base_url: &str, text: &str) -> HlsManifest {
                 let mut video_range = None;
                 let mut supplemental_codecs = None;
                 let mut audio_channels = None;
+                let mut has_external_audio = false;
 
                 for (k, v) in split_hls_attributes(attrs) {
                     match k {
@@ -240,6 +280,7 @@ pub fn parse_hls_manifest(base_url: &str, text: &str) -> HlsManifest {
                         }
                         "FRAME-RATE" => frame_rate = v.parse::<f32>().ok(),
                         "CODECS" => codecs = Some(v.trim_matches('"').to_string()),
+                        "AUDIO" => has_external_audio = external_audio.contains(v.trim_matches('"')),
                         "VIDEO-RANGE" => video_range = Some(v.trim_matches('"').to_uppercase()),
                         "SUPPLEMENTAL-CODECS" => {
                             supplemental_codecs = Some(v.trim_matches('"').to_string())
@@ -262,6 +303,7 @@ pub fn parse_hls_manifest(base_url: &str, text: &str) -> HlsManifest {
                     video_range,
                     supplemental_codecs,
                     audio_channels,
+                    has_external_audio,
                 });
             }
         }
@@ -273,6 +315,7 @@ pub fn parse_hls_manifest(base_url: &str, text: &str) -> HlsManifest {
         let mut is_encrypted = false;
         let mut has_fmp4_init_map = false;
         let mut init_map_uri: Option<String> = None;
+        let mut has_byte_ranges = false;
         let mut segments = Vec::new();
 
         let mut next_seq = 0u64;
@@ -321,16 +364,31 @@ pub fn parse_hls_manifest(base_url: &str, text: &str) -> HlsManifest {
                 }
                 continue;
             }
+            if line.starts_with("#EXT-X-BYTERANGE:") {
+                has_byte_ranges = true;
+                continue;
+            }
             if let Some(v) = line.strip_prefix("#EXT-X-MAP:") {
-                has_fmp4_init_map = true;
+                let mut uri = None;
                 for (k, val) in split_hls_attributes(v) {
-                    if k == "URI" {
+                    if k == "BYTERANGE" {
+                        has_byte_ranges = true;
+                    } else if k == "URI" {
                         let raw_uri = val.trim_matches('"').trim();
                         if !raw_uri.is_empty() {
-                            init_map_uri = Some(resolve_relative_url(base_url, raw_uri));
+                            let resolved = resolve_relative_url(base_url, raw_uri);
+                            uri = (!resolved.is_empty()).then_some(resolved);
                         }
                     }
                 }
+                // The clients can load one map before the batch. Never apply a later
+                // map retroactively to segments that precede it.
+                if !has_fmp4_init_map && segments.is_empty() {
+                    init_map_uri = uri;
+                } else if uri != init_map_uri {
+                    init_map_uri = None;
+                }
+                has_fmp4_init_map = true;
                 continue;
             }
             if let Some(v) = line.strip_prefix("#EXTINF:") {
@@ -357,6 +415,11 @@ pub fn parse_hls_manifest(base_url: &str, text: &str) -> HlsManifest {
             next_seq = next_seq.saturating_add(1);
         }
 
+        // An empty live window cannot establish the session's segment format.
+        if segments.is_empty() {
+            has_fmp4_init_map = false;
+            init_map_uri = None;
+        }
         HlsManifest::Media(HlsMediaPlaylist {
             target_duration_secs,
             media_sequence,
@@ -364,6 +427,7 @@ pub fn parse_hls_manifest(base_url: &str, text: &str) -> HlsManifest {
             is_encrypted,
             has_fmp4_init_map,
             init_map_uri,
+            has_byte_ranges,
             segments,
         })
     }
@@ -534,6 +598,7 @@ pub fn select_best_variant_with_options(
 /// starting near the live edge (`live_edge_segments`, default 2) to cut live latency.
 pub struct HlsLiveTracker {
     highest_queued_seq: Option<u64>,
+    init_map_uri: Option<String>,
     live_edge_segments: usize,
     pending: VecDeque<HlsSegment>,
 }
@@ -542,14 +607,23 @@ impl HlsLiveTracker {
     pub fn new(live_edge_segments: usize) -> Self {
         Self {
             highest_queued_seq: None,
+            init_map_uri: None,
             live_edge_segments: live_edge_segments.max(1),
             pending: VecDeque::new(),
         }
     }
 
-    pub fn ingest_playlist(&mut self, media: &HlsMediaPlaylist) {
+    pub fn ingest_playlist(&mut self, media: &HlsMediaPlaylist) -> Result<(), FallbackReason> {
+        if let Some(reason) = media.fallback_reason() {
+            return Err(reason);
+        }
         if media.segments.is_empty() {
-            return;
+            return Ok(());
+        }
+        if self.highest_queued_seq.is_none() {
+            self.init_map_uri.clone_from(&media.init_map_uri);
+        } else if self.init_map_uri != media.init_map_uri {
+            return Err(FallbackReason::FragmentedMp4Hls);
         }
 
         let slice: &[HlsSegment] = match self.highest_queued_seq {
@@ -578,6 +652,7 @@ impl HlsLiveTracker {
             self.highest_queued_seq = Some(seg.sequence);
             self.pending.push_back(seg.clone());
         }
+        Ok(())
     }
 
     pub fn pop_next_segment(&mut self) -> Option<HlsSegment> {

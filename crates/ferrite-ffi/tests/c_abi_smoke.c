@@ -303,6 +303,18 @@ int main(void) {
     char *hls_subs = ferrite_hls_parse_subtitles_json("https://x.test/master.m3u8", master_hls);
     assert(hls_subs != NULL && strstr(hls_subs, "https://x.test/subs_en.m3u8") != NULL);
     ferrite_string_free(hls_subs);
+    const char *media_url = "https://x.test/live/index.m3u8";
+    char *ranged = ferrite_hls_session_ingest_json(
+        hls, media_url, "#EXTM3U\n#EXT-X-MAP:URI=\"one.mp4\",BYTERANGE=\"800@0\"\n#EXTINF:2,\none.mp4\n", 0
+    );
+    assert(ranged && strstr(ranged, "\"reason\":\"hls_byte_range\"") && !strstr(ranged, "segments"));
+    ferrite_string_free(ranged);
+    char *segments = ferrite_hls_session_ingest_json(
+        hls, media_url, "#EXTM3U\n#EXT-X-MAP:URI=\"init.mp4\"\n#EXTINF:2,\npart.m4s\n", 0
+    );
+    assert(segments && strstr(segments, "\"initMapUri\":\"https://x.test/live/init.mp4\""));
+    assert(strstr(segments, "https://x.test/live/part.m4s"));
+    ferrite_string_free(segments);
     ferrite_hls_session_free(hls);
 
     // 3. Phase 3: HTTP-FLV Push Session -> Zero-Copy Audio Callbacks + Format Stats + Subtitles
@@ -313,6 +325,8 @@ int main(void) {
 
     FerriteMediaSessionHandle *ms = ferrite_media_session_new("https://x.test/live.flv", 500.0, cbs);
     assert(ms != NULL);
+    const uint8_t invalid_init[] = {1, 2, 3};
+    assert(!ferrite_media_session_set_fmp4_init(ms, invalid_init, sizeof(invalid_init)));
 
     const uint8_t flv_bytes[] = {
         'F', 'L', 'V', 0x01, 0x04, 0, 0, 0, 9,

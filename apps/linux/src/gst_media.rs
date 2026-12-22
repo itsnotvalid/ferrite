@@ -949,7 +949,9 @@ fn pre_resolve_hls_master_for_native_engine(
                 max_height,
                 HdrPreference::from_code(hdr_pref_code),
             ) {
-                return best.uri.clone();
+                if !best.has_external_audio {
+                    return best.uri.clone();
+                }
             }
         }
     }
@@ -2248,6 +2250,10 @@ fn run_single_route_attempt(
                                     cur_cap,
                                     HdrPreference::from_code(&pref_code),
                                 ) {
+                                    if best.has_external_audio {
+                                        fallback_reason = Some("hls_external_audio".to_string());
+                                        break;
+                                    }
                                     manifest_url = best.uri.clone();
                                     continue;
                                 } else {
@@ -2256,31 +2262,25 @@ fn run_single_route_attempt(
                                 }
                             }
                             HlsManifest::Media(media) => {
-                                if media.is_encrypted {
-                                    fallback_reason = Some("encrypted_hls".to_string());
+                                if let Err(reason) = tracker.ingest_playlist(&media) {
+                                    fallback_reason = Some(reason.as_code_str().to_string());
                                     break;
                                 }
-                                if let Some(ref map_uri) = media.init_map_uri {
-                                    if fetched_init_map.as_deref() != Some(map_uri.as_str()) {
-                                        if let Ok(init_bytes) = http_get_bytes_with_policy(
+                                if let Some(map_uri) = &media.init_map_uri {
+                                    if fetched_init_map.as_ref() != Some(map_uri) {
+                                        let init = http_get_bytes_with_policy(
                                             map_uri,
                                             user_agent,
                                             referer,
                                             12_000,
                                             policy,
                                             Some(router),
-                                        ) {
-                                            if !init_bytes.is_empty() {
-                                                let init_events = session.push_chunk(&init_bytes);
-                                                if let Some(fb) =
-                                                    handle_events(&init_events, &mut session)
-                                                {
-                                                    fallback_reason = Some(fb);
-                                                    break;
-                                                }
-                                                fetched_init_map = Some(map_uri.clone());
-                                            }
+                                        );
+                                        if !init.is_ok_and(|bytes| session.set_fmp4_init(&bytes)) {
+                                            fallback_reason = Some("fmp4_hls".to_string());
+                                            break;
                                         }
+                                        fetched_init_map = Some(map_uri.clone());
                                     }
                                 }
                                 if media.is_endlist {
@@ -2300,7 +2300,6 @@ fn run_single_route_attempt(
                                         break;
                                     }
                                 }
-                                tracker.ingest_playlist(&media);
                                 while let Some(seg) = tracker.pop_next_segment() {
                                     if stop.load(Ordering::Relaxed) {
                                         break;

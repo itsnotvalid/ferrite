@@ -1230,71 +1230,16 @@ pub unsafe extern "C" fn Java_io_ngjames_ferrite_NativeBridge_nativeHlsIngestWit
                 } else {
                     0
                 };
-                if let Some(best) = select_best_variant_with_options(&variants, cap, mh, hdr_pref) {
-                    let mut out = String::from("{\"kind\":\"variant\",\"uri\":");
-                    push_json_str(&mut out, &best.uri);
-                    out.push_str(",\"bandwidth\":");
-                    out.push_str(&best.bandwidth.to_string());
-                    out.push_str(",\"width\":");
-                    match best.width {
-                        Some(w) => out.push_str(&w.to_string()),
-                        None => out.push_str("null"),
-                    }
-                    out.push_str(",\"height\":");
-                    match best.height {
-                        Some(h) => out.push_str(&h.to_string()),
-                        None => out.push_str("null"),
-                    }
-                    out.push_str(",\"codecs\":");
-                    push_json_opt_str(&mut out, best.codecs.as_deref());
-                    out.push_str(",\"resolutionLabel\":");
-                    push_json_str(&mut out, &best.resolution_label());
-                    out.push_str(",\"videoRange\":");
-                    push_json_str(&mut out, best.effective_video_range());
-                    out.push('}');
-                    jni_new_string(env, &out)
-                } else {
-                    jni_new_string(env, "{\"kind\":\"fallback\",\"reason\":\"empty_master\"}")
-                }
+                let best = select_best_variant_with_options(&variants, cap, mh, hdr_pref);
+                jni_new_string(env, &crate::hls_variant_json(best))
             }
             HlsManifest::Media(media) => {
-                if media.is_encrypted {
-                    return jni_new_string(
-                        env,
-                        "{\"kind\":\"fallback\",\"reason\":\"encrypted_hls\"}",
-                    );
-                }
-                if media.has_fmp4_init_map {
-                    return jni_new_string(env, "{\"kind\":\"fallback\",\"reason\":\"fmp4_hls\"}");
-                }
                 let boxed = &*(hls_handle as *const JniHlsBox);
                 let Ok(mut tracker) = boxed.tracker.lock() else {
                     return jni_json_err(env, "hls_poisoned");
                 };
-                tracker.ingest_playlist(&media);
-
-                let mut out = String::from("{\"kind\":\"segments\",\"targetDuration\":");
-                out.push_str(&format!("{:.3}", media.target_duration_secs));
-                out.push_str(",\"isEndlist\":");
-                out.push_str(if media.is_endlist { "true" } else { "false" });
-                out.push_str(",\"segments\":[");
-                let mut first = true;
-                while let Some(seg) = tracker.pop_next_segment() {
-                    if !first {
-                        out.push(',');
-                    }
-                    first = false;
-                    out.push_str("{\"sequence\":");
-                    out.push_str(&seg.sequence.to_string());
-                    out.push_str(",\"uri\":");
-                    push_json_str(&mut out, &seg.uri);
-                    out.push_str(",\"duration\":");
-                    out.push_str(&format!("{:.3}", seg.duration_secs));
-                    out.push_str(",\"discontinuity\":");
-                    out.push_str(if seg.discontinuity { "true" } else { "false" });
-                    out.push('}');
-                }
-                out.push_str("]}");
+                let out = crate::hls_segments_json(&mut tracker, &media);
+                drop(tracker);
                 jni_new_string(env, &out)
             }
         }
@@ -1525,6 +1470,36 @@ pub unsafe extern "C" fn Java_io_ngjames_ferrite_NativeBridge_nativeSessionNotif
             }
         }
     }));
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn Java_io_ngjames_ferrite_NativeBridge_nativeSessionSetFmp4Init(
+    env: JNIEnv,
+    _class: JClass,
+    session_handle: JLong,
+    data: JByteArray,
+) -> JInt {
+    if session_handle == 0 || data.is_null() {
+        return -1;
+    }
+    catch_unwind(AssertUnwindSafe(|| {
+        let boxed = &*(session_handle as *const JniMediaSessionBox);
+        let JniSessionBackend::Push { session } = &boxed.backend else {
+            return -1;
+        };
+        jni_with_byte_array(env, data, |bytes| {
+            let Ok(mut s) = session.lock() else {
+                return -2;
+            };
+            if s.set_fmp4_init(bytes) {
+                0
+            } else {
+                -1
+            }
+        })
+        .unwrap_or(-1)
+    }))
+    .unwrap_or(-2)
 }
 
 #[no_mangle]

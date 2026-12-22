@@ -11,11 +11,14 @@ use std::collections::HashMap;
 
 use crate::audio::{AudioCodec, AudioFormat, NormalizedAudioFrame};
 use crate::pipeline::PipelineEvent;
+use crate::probe::FallbackReason;
 use crate::video::{
     HdrFormat, HdrStaticMetadata, NormalizedVideoFrame, VideoCodec, VideoColorimetry, VideoFormat,
 };
 
 const MAX_FMP4_BUFFER_BYTES: usize = 32 * 1024 * 1024;
+// A trun using track defaults can declare samples without any per-sample bytes.
+const MAX_FRAGMENT_SAMPLES: usize = 65_536;
 
 #[derive(Debug, Clone)]
 struct TrackDefaults {
@@ -49,7 +52,6 @@ enum TrackKind {
 
 #[derive(Debug, Clone)]
 struct TrackInfo {
-    track_id: u32,
     timescale: u32,
     defaults: TrackDefaults,
     kind: TrackKind,
@@ -111,6 +113,26 @@ impl Fmp4Demuxer {
         }
     }
 
+    /// Validate the entire map before replacing any active track configuration.
+    pub(crate) fn from_init(mut bytes: &[u8]) -> Option<Self> {
+        if bytes.len() > MAX_FMP4_BUFFER_BYTES {
+            return None;
+        }
+        let mut demux = Self::new();
+        while !bytes.is_empty() {
+            let (kind, header, size) = parse_box_header(bytes)?;
+            let body = bytes.get(header..size)?;
+            match &kind {
+                b"moov" if demux.tracks.is_empty() => demux.tracks = Self::parse_moov(body)?,
+                b"moov" => return None,
+                b"moof" | b"mdat" => return None,
+                _ => {}
+            }
+            bytes = &bytes[size..];
+        }
+        (!demux.tracks.is_empty()).then_some(demux)
+    }
+
     /// Resets fragment state on HLS discontinuity while preserving `moov` track configs
     /// (unless a new `moov` init segment arrives and replaces them).
     pub fn notify_discontinuity(&mut self) {
@@ -132,6 +154,9 @@ impl Fmp4Demuxer {
         let mut cursor = 0usize;
         while self.buf.len().saturating_sub(cursor) >= 8 {
             let slice = &self.buf[cursor..];
+            if slice.len() < 16 && be_u32(slice) == 1 {
+                break; // Extended box length spans chunks.
+            }
             let Some((box_type, header_len, total_len)) = parse_box_header(slice) else {
                 // Corrupt header: advance 1 byte to resync or drop buffer if unrecoverable
                 cursor += 1;
@@ -149,13 +174,16 @@ impl Fmp4Demuxer {
             let box_bytes = &self.buf[cursor..cursor + total_len];
             let payload = &box_bytes[header_len..];
 
-            match &box_type {
+            let valid = match &box_type {
+                b"moof" | b"mdat" if self.tracks.is_empty() => false,
                 b"moov" => {
-                    Self::parse_moov_into(&mut self.tracks, payload);
+                    self.tracks = Self::parse_moov(payload).unwrap_or_default();
                     self.pending_moof = None;
+                    !self.tracks.is_empty()
                 }
                 b"moof" => {
-                    self.pending_moof = Some(Self::parse_moof_from(&self.tracks, payload, total_len));
+                    self.pending_moof = Self::parse_moof_from(&self.tracks, payload, total_len);
+                    self.pending_moof.is_some()
                 }
                 b"mdat" => {
                     if let Some(frag) = self.pending_moof.take() {
@@ -168,12 +196,17 @@ impl Fmp4Demuxer {
                         );
                         self.fragments_processed = self.fragments_processed.saturating_add(1);
                     }
+                    true
                 }
-                _ => {
-                    // Skip `ftyp`, `styp`, `sidx`, `prft`, `emsg`, `free`, `skip`, `mfra`, etc.
-                }
+                _ => true,
+            };
+            if !valid {
+                events.push(PipelineEvent::FallbackToNativePlayer(
+                    FallbackReason::FragmentedMp4Hls,
+                ));
+                self.buf.clear();
+                return events;
             }
-
             cursor += total_len;
         }
 
@@ -184,13 +217,13 @@ impl Fmp4Demuxer {
         events
     }
 
-    fn parse_moov_into(tracks: &mut HashMap<u32, TrackInfo>, payload: &[u8]) {
+    fn parse_moov(payload: &[u8]) -> Option<HashMap<u32, TrackInfo>> {
         let mut trex_defaults: HashMap<u32, TrackDefaults> = HashMap::new();
         let mut new_tracks: HashMap<u32, TrackInfo> = HashMap::new();
 
-        for (btype, body) in iter_child_boxes(payload) {
+        for (btype, body) in child_boxes(payload)? {
             if &btype == b"mvex" {
-                for (mtype, mbody) in iter_child_boxes(body) {
+                for (mtype, mbody) in child_boxes(body)? {
                     if &mtype == b"trex" && mbody.len() >= 24 {
                         let track_id = be_u32(&mbody[4..8]);
                         let def_dur = be_u32(&mbody[12..16]);
@@ -207,9 +240,7 @@ impl Fmp4Demuxer {
                     }
                 }
             } else if &btype == b"trak" {
-                if let Some(track) = parse_trak(body) {
-                    new_tracks.insert(track.track_id, track);
-                }
+                parse_trak_into(&mut new_tracks, body)?;
             }
         }
 
@@ -219,19 +250,17 @@ impl Fmp4Demuxer {
             }
         }
 
-        if !new_tracks.is_empty() {
-            *tracks = new_tracks;
-        }
+        (!new_tracks.is_empty()).then_some(new_tracks)
     }
 
     fn parse_moof_from(
         tracks: &HashMap<u32, TrackInfo>,
         payload: &[u8],
         moof_size: usize,
-    ) -> PendingFragment {
+    ) -> Option<PendingFragment> {
         let mut samples = Vec::new();
 
-        for (btype, body) in iter_child_boxes(payload) {
+        for (btype, body) in child_boxes(payload)? {
             if &btype != b"traf" {
                 continue;
             }
@@ -243,7 +272,7 @@ impl Fmp4Demuxer {
             let mut base_decode_time: u64 = 0;
             let mut trun_boxes: Vec<&[u8]> = Vec::new();
 
-            for (ttype, tbody) in iter_child_boxes(body) {
+            for (ttype, tbody) in child_boxes(body)? {
                 match &ttype {
                     b"tfhd" if tbody.len() >= 8 => {
                         let flags = be_u24(&tbody[1..4]);
@@ -301,6 +330,9 @@ impl Fmp4Demuxer {
                 let version = tbody[0];
                 let flags = be_u24(&tbody[1..4]);
                 let sample_count = be_u32(&tbody[4..8]) as usize;
+                if sample_count > MAX_FRAGMENT_SAMPLES - samples.len() {
+                    return None;
+                }
                 let mut off = 8usize;
 
                 if (flags & 0x000001) != 0 {
@@ -423,7 +455,7 @@ impl Fmp4Demuxer {
         // Interleave multi-track samples in decode timestamp order
         samples.sort_by_key(|s| (s.dts_90k, s.offset_in_moof_base));
 
-        PendingFragment { moof_size, samples }
+        Some(PendingFragment { moof_size, samples })
     }
 
     fn emit_fragment_samples_into(
@@ -544,28 +576,23 @@ fn parse_box_header(buf: &[u8]) -> Option<([u8; 4], usize, usize)> {
     }
 }
 
-fn iter_child_boxes(mut buf: &[u8]) -> Vec<([u8; 4], &[u8])> {
+fn child_boxes(mut buf: &[u8]) -> Option<Vec<([u8; 4], &[u8])>> {
     let mut out = Vec::new();
-    while buf.len() >= 8 {
-        let Some((btype, hdr, total)) = parse_box_header(buf) else {
-            break;
-        };
-        if total > buf.len() {
-            break;
-        }
-        out.push((btype, &buf[hdr..total]));
+    while !buf.is_empty() {
+        let (btype, hdr, total) = parse_box_header(buf)?;
+        out.push((btype, buf.get(hdr..total)?));
         buf = &buf[total..];
     }
-    out
+    Some(out)
 }
 
-fn parse_trak(trak_body: &[u8]) -> Option<TrackInfo> {
+fn parse_trak_into(tracks: &mut HashMap<u32, TrackInfo>, trak_body: &[u8]) -> Option<()> {
     let mut track_id: u32 = 0;
-    let mut timescale: u32 = 90_000;
+    let mut timescale: u32 = 0;
     let mut handler_type: [u8; 4] = [0; 4];
     let mut stsd_body: Option<&[u8]> = None;
 
-    for (btype, body) in iter_child_boxes(trak_body) {
+    for (btype, body) in child_boxes(trak_body)? {
         if &btype == b"tkhd" && body.len() >= 20 {
             let version = body[0];
             track_id = if version == 1 && body.len() >= 28 {
@@ -574,7 +601,7 @@ fn parse_trak(trak_body: &[u8]) -> Option<TrackInfo> {
                 be_u32(&body[12..16])
             };
         } else if &btype == b"mdia" {
-            for (mtype, mbody) in iter_child_boxes(body) {
+            for (mtype, mbody) in child_boxes(body)? {
                 match &mtype {
                     b"mdhd" if mbody.len() >= 20 => {
                         let version = mbody[0];
@@ -588,9 +615,9 @@ fn parse_trak(trak_body: &[u8]) -> Option<TrackInfo> {
                         handler_type.copy_from_slice(&mbody[8..12]);
                     }
                     b"minf" => {
-                        for (minf_t, minf_b) in iter_child_boxes(mbody) {
+                        for (minf_t, minf_b) in child_boxes(mbody)? {
                             if &minf_t == b"stbl" {
-                                for (st_t, st_b) in iter_child_boxes(minf_b) {
+                                for (st_t, st_b) in child_boxes(minf_b)? {
                                     if &st_t == b"stsd" {
                                         stsd_body = Some(st_b);
                                     }
@@ -604,42 +631,49 @@ fn parse_trak(trak_body: &[u8]) -> Option<TrackInfo> {
         }
     }
 
-    if track_id == 0 {
+    if handler_type == [0; 4] || track_id == 0 || tracks.contains_key(&track_id) {
         return None;
+    }
+    if !matches!(&handler_type, b"vide" | b"soun") {
+        return Some(());
     }
     let stsd = stsd_body?;
-    if stsd.len() < 16 {
+    if timescale == 0 || stsd.len() < 16 || be_u32(&stsd[4..8]) != 1 {
         return None;
     }
-    let entries_buf = &stsd[8..];
-    let (entry_type, entry_body) = iter_child_boxes(entries_buf).into_iter().next()?;
-
-    if &handler_type == b"vide" {
-        let (fmt, nal_len_size) = parse_video_sample_entry(&entry_type, entry_body)?;
-        Some(TrackInfo {
-            track_id,
-            timescale: timescale.max(1),
-            defaults: TrackDefaults::default(),
-            kind: TrackKind::Video {
-                format: fmt,
-                nal_length_size: nal_len_size,
-                emitted_format: false,
-            },
-        })
-    } else if &handler_type == b"soun" {
-        let fmt = parse_audio_sample_entry(&entry_type, entry_body)?;
-        Some(TrackInfo {
-            track_id,
-            timescale: timescale.max(1),
-            defaults: TrackDefaults::default(),
-            kind: TrackKind::Audio {
-                format: fmt,
-                emitted_format: false,
-            },
-        })
+    let entries = child_boxes(&stsd[8..])?;
+    let [(entry_type, entry_body)] = entries.as_slice() else {
+        return None;
+    };
+    let kind = if &handler_type == b"vide" {
+        let (format, nal_length_size) = parse_video_sample_entry(entry_type, entry_body)?;
+        TrackKind::Video {
+            format,
+            nal_length_size,
+            emitted_format: false,
+        }
     } else {
-        None
-    }
+        TrackKind::Audio {
+            format: parse_audio_sample_entry(entry_type, entry_body)?,
+            emitted_format: false,
+        }
+    };
+    tracks.insert(
+        track_id,
+        TrackInfo {
+            timescale,
+            defaults: TrackDefaults::default(),
+            kind,
+        },
+    );
+    Some(())
+}
+
+fn read_nal<'a>(data: &mut &'a [u8]) -> Option<&'a [u8]> {
+    let len = u16::from_be_bytes(data.get(..2)?.try_into().ok()?) as usize;
+    let nal = data.get(2..2 + len)?;
+    *data = &data[2 + len..];
+    (!nal.is_empty()).then_some(nal)
 }
 
 fn parse_video_sample_entry(entry_type: &[u8; 4], body: &[u8]) -> Option<(VideoFormat, usize)> {
@@ -652,7 +686,7 @@ fn parse_video_sample_entry(entry_type: &[u8; 4], body: &[u8]) -> Option<(VideoF
     let height = u16::from_be_bytes([body[26], body[27]]) as u32;
     let children = &body[78..];
 
-    let mut codec = match entry_type {
+    let codec = match entry_type {
         b"avc1" | b"avc3" => VideoCodec::H264,
         b"hvc1" | b"hev1" | b"dvh1" | b"dvhe" => VideoCodec::Hevc,
         b"av01" | b"dav1" => VideoCodec::Av1,
@@ -673,75 +707,55 @@ fn parse_video_sample_entry(entry_type: &[u8; 4], body: &[u8]) -> Option<(VideoF
     let mut hdr_static = HdrStaticMetadata::default();
     let mut dovi_profile: Option<u8> = None;
 
-    for (ctype, cbody) in iter_child_boxes(children) {
+    let mut configured = false;
+    for (ctype, cbody) in child_boxes(children)? {
         match &ctype {
-            b"avcC" if cbody.len() >= 7 => {
-                codec = VideoCodec::H264;
+            b"avcC" if codec == VideoCodec::H264 && cbody.len() >= 7 => {
+                configured = true;
                 profile_idc = cbody[1];
                 level_idc = cbody[3];
                 nal_length_size = ((cbody[4] & 0x03) as usize) + 1;
-                let num_sps = (cbody[5] & 0x1F) as usize;
-                let mut pos = 6usize;
+                let num_sps = cbody[5] & 0x1F;
+                let mut data = &cbody[6..];
                 for _ in 0..num_sps {
-                    if pos + 2 > cbody.len() {
-                        break;
-                    }
-                    let len = u16::from_be_bytes([cbody[pos], cbody[pos + 1]]) as usize;
-                    pos += 2;
-                    if pos + len <= cbody.len() {
-                        parameter_sets.push(cbody[pos..pos + len].to_vec());
-                        pos += len;
-                    }
+                    parameter_sets.push(read_nal(&mut data)?.to_vec());
                 }
-                if pos < cbody.len() {
-                    let num_pps = cbody[pos] as usize;
-                    pos += 1;
-                    for _ in 0..num_pps {
-                        if pos + 2 > cbody.len() {
-                            break;
-                        }
-                        let len = u16::from_be_bytes([cbody[pos], cbody[pos + 1]]) as usize;
-                        pos += 2;
-                        if pos + len <= cbody.len() {
-                            parameter_sets.push(cbody[pos..pos + len].to_vec());
-                            pos += len;
-                        }
-                    }
+                let (&num_pps, rest) = data.split_first()?;
+                data = rest;
+                if entry_type == b"avc1" && (num_sps == 0 || num_pps == 0) {
+                    return None;
+                }
+                for _ in 0..num_pps {
+                    parameter_sets.push(read_nal(&mut data)?.to_vec());
                 }
             }
-            b"hvcC" if cbody.len() >= 23 => {
-                codec = VideoCodec::Hevc;
+            b"hvcC" if codec == VideoCodec::Hevc && cbody.len() >= 23 => {
+                configured = true;
                 profile_idc = cbody[1] & 0x1F;
                 level_idc = cbody[12];
                 bit_depth = (cbody[17] & 0x07).saturating_add(8);
                 nal_length_size = ((cbody[21] & 0x03) as usize) + 1;
-                let num_arrays = cbody[22] as usize;
-                let mut pos = 23usize;
-                for _ in 0..num_arrays {
-                    if pos + 3 > cbody.len() {
-                        break;
-                    }
-                    let nal_type = cbody[pos] & 0x3F;
-                    let num_nalus = u16::from_be_bytes([cbody[pos + 1], cbody[pos + 2]]) as usize;
-                    pos += 3;
-                    for _ in 0..num_nalus {
-                        if pos + 2 > cbody.len() {
-                            break;
-                        }
-                        let len = u16::from_be_bytes([cbody[pos], cbody[pos + 1]]) as usize;
-                        pos += 2;
-                        if pos + len <= cbody.len() {
-                            // Keep VPS (32), SPS (33), PPS (34)
-                            if matches!(nal_type, 32 | 33 | 34) {
-                                parameter_sets.push(cbody[pos..pos + len].to_vec());
-                            }
-                            pos += len;
+                let mut data = &cbody[23..];
+                let mut required = [false; 3];
+                for _ in 0..cbody[22] {
+                    let header = data.get(..3)?;
+                    let nal_type = header[0] & 0x3F;
+                    let count = u16::from_be_bytes([header[1], header[2]]);
+                    data = &data[3..];
+                    for _ in 0..count {
+                        let nal = read_nal(&mut data)?;
+                        if (32..=34).contains(&nal_type) {
+                            required[(nal_type - 32) as usize] = true;
+                            parameter_sets.push(nal.to_vec());
                         }
                     }
                 }
+                if matches!(entry_type, b"hvc1" | b"dvh1") && !required.iter().all(|v| *v) {
+                    return None;
+                }
             }
-            b"av1C" if cbody.len() >= 4 => {
-                codec = VideoCodec::Av1;
+            b"av1C" if codec == VideoCodec::Av1 && cbody.len() >= 4 => {
+                configured = true;
                 profile_idc = (cbody[1] >> 5) & 0x07;
                 level_idc = cbody[1] & 0x1F;
                 let high_bitdepth = (cbody[2] & 0x40) != 0;
@@ -781,6 +795,9 @@ fn parse_video_sample_entry(entry_type: &[u8; 4], body: &[u8]) -> Option<(VideoF
             }
             _ => {}
         }
+    }
+    if !configured {
+        return None;
     }
 
     let hdr_format = if let Some(p) = dovi_profile {
@@ -836,7 +853,7 @@ fn parse_audio_sample_entry(entry_type: &[u8; 4], body: &[u8]) -> Option<AudioFo
     match entry_type {
         b"mp4a" => {
             let mut magic_cookie = Vec::new();
-            for (ctype, cbody) in iter_child_boxes(children) {
+            for (ctype, cbody) in child_boxes(children)? {
                 if &ctype == b"esds" && cbody.len() > 4 {
                     if let Some(asc) = extract_asc_from_esds(&cbody[4..]) {
                         magic_cookie = asc;
@@ -844,34 +861,27 @@ fn parse_audio_sample_entry(entry_type: &[u8; 4], body: &[u8]) -> Option<AudioFo
                 }
             }
             let mut codec = AudioCodec::AacLc;
-            if magic_cookie.len() >= 2 {
-                let aot = (magic_cookie[0] >> 3) & 0x1F;
-                if aot == 5 {
-                    codec = AudioCodec::HeAacV1;
-                } else if aot == 29 {
-                    codec = AudioCodec::HeAacV2;
-                }
-                let sr_idx = (((magic_cookie[0] & 0x07) << 1) | ((magic_cookie[1] >> 7) & 0x01)) as usize;
-                const SR_TABLE: [u32; 13] = [
-                    96000, 88200, 64000, 48000, 44100, 32000, 24000, 22050, 16000, 12000, 11025,
-                    8000, 7350,
-                ];
-                if sr_idx < SR_TABLE.len() {
-                    sample_rate = SR_TABLE[sr_idx];
-                }
-                let ch_cfg = (magic_cookie[1] >> 3) & 0x0F;
-                if ch_cfg > 0 {
-                    channels = if ch_cfg == 7 { 8 } else { ch_cfg };
-                }
-            } else {
-                // Synthesize a standard 2-byte AAC-LC ASC if `esds` was omitted
-                let sr_idx: u8 = match sample_rate {
-                    44100 => 4,
-                    32000 => 5,
-                    _ => 3, // 48000
-                };
-                let ch = channels.clamp(1, 6);
-                magic_cookie = vec![(2 << 3) | (sr_idx >> 1), ((sr_idx & 1) << 7) | (ch << 3)];
+            if magic_cookie.len() < 2 {
+                return None;
+            }
+            let aot = (magic_cookie[0] >> 3) & 0x1F;
+            if aot == 5 {
+                codec = AudioCodec::HeAacV1;
+            } else if aot == 29 {
+                codec = AudioCodec::HeAacV2;
+            }
+            let sr_idx =
+                (((magic_cookie[0] & 0x07) << 1) | ((magic_cookie[1] >> 7) & 0x01)) as usize;
+            const SR_TABLE: [u32; 13] = [
+                96000, 88200, 64000, 48000, 44100, 32000, 24000, 22050, 16000, 12000, 11025, 8000,
+                7350,
+            ];
+            if sr_idx < SR_TABLE.len() {
+                sample_rate = SR_TABLE[sr_idx];
+            }
+            let ch_cfg = (magic_cookie[1] >> 3) & 0x0F;
+            if ch_cfg > 0 {
+                channels = if ch_cfg == 7 { 8 } else { ch_cfg };
             }
             Some(AudioFormat {
                 codec,
@@ -884,10 +894,13 @@ fn parse_audio_sample_entry(entry_type: &[u8; 4], body: &[u8]) -> Option<AudioFo
         }
         b"ac-3" => {
             let mut cookie = Vec::new();
-            for (ctype, cbody) in iter_child_boxes(children) {
+            for (ctype, cbody) in child_boxes(children)? {
                 if &ctype == b"dac3" {
                     cookie = cbody.to_vec();
                 }
+            }
+            if cookie.len() < 3 {
+                return None;
             }
             Some(AudioFormat {
                 codec: AudioCodec::Ac3,
@@ -900,10 +913,13 @@ fn parse_audio_sample_entry(entry_type: &[u8; 4], body: &[u8]) -> Option<AudioFo
         }
         b"ec-3" => {
             let mut cookie = Vec::new();
-            for (ctype, cbody) in iter_child_boxes(children) {
+            for (ctype, cbody) in child_boxes(children)? {
                 if &ctype == b"dec3" {
                     cookie = cbody.to_vec();
                 }
+            }
+            if cookie.len() < 5 {
+                return None;
             }
             Some(AudioFormat {
                 codec: AudioCodec::Eac3,
@@ -916,7 +932,7 @@ fn parse_audio_sample_entry(entry_type: &[u8; 4], body: &[u8]) -> Option<AudioFo
         }
         b"Opus" => {
             let mut cookie = Vec::new();
-            for (ctype, cbody) in iter_child_boxes(children) {
+            for (ctype, cbody) in child_boxes(children)? {
                 if &ctype == b"dOps" && cbody.len() >= 11 {
                     // Convert MP4 `dOps` to standard 19-byte `OpusHead`
                     let mut head = Vec::with_capacity(19);
@@ -929,6 +945,9 @@ fn parse_audio_sample_entry(entry_type: &[u8; 4], body: &[u8]) -> Option<AudioFo
                     head.push(cbody[10]);
                     cookie = head;
                 }
+            }
+            if cookie.len() < 19 {
+                return None;
             }
             Some(AudioFormat {
                 codec: AudioCodec::Opus,

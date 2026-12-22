@@ -741,23 +741,25 @@ class CatalogRepository(context: Context) : Closeable {
                 if (code !in 200..299) {
                     throw IllegalStateException("HTTP $code from $urlStr")
                 }
-                return conn.inputStream.use { inp ->
-                    val maxBytes = 32 * 1024 * 1024
-                    val out = java.io.ByteArrayOutputStream()
-                    val buf = ByteArray(16_384)
-                    var total = 0
-                    while (true) {
-                        val n = inp.read(buf)
-                        if (n <= 0) break
-                        total += n
-                        if (total > maxBytes) throw java.io.IOException("HTTP response exceeded 32 MiB limit")
-                        out.write(buf, 0, n)
-                    }
-                    out.toByteArray()
-                }
+                return conn.inputStream.use { readBoundedResponse(it) }
             } finally {
                 conn.disconnect()
             }
+        }
+
+        internal fun readBoundedResponse(inp: java.io.InputStream): ByteArray {
+            val maxBytes = 32 * 1024 * 1024
+            val out = java.io.ByteArrayOutputStream()
+            val buf = ByteArray(16_384)
+            var total = 0
+            while (true) {
+                val n = inp.read(buf)
+                if (n <= 0) break
+                total += n
+                if (total > maxBytes) throw java.io.IOException("HTTP response exceeded 32 MiB limit")
+                out.write(buf, 0, n)
+            }
+            return out.toByteArray()
         }
 
         fun getEngineCapabilitiesJson(): JSONObject {

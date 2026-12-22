@@ -463,14 +463,20 @@ class FerriteCodecEngine(private val appContext: Context) {
                     "segments" -> {
                         val initMapUri = action.optString("initMapUri", "").takeIf { it.isNotBlank() && it != "null" }
                         if (initMapUri != null && initMapUri != fetchedInitMapUri) {
-                            runCatching {
-                                val initBytes = fetchWithHeaders(initMapUri, userAgent, referer)
-                                val hInit = sessionHandle
-                                if (hInit != 0L && initBytes.isNotEmpty()) {
-                                    NativeBridge.nativeSessionPush(hInit, initBytes, 0, initBytes.size)
-                                    fetchedInitMapUri = initMapUri
-                                }
+                            val hInit = sessionHandle
+                            val initBytes = try {
+                                fetchWithHeaders(initMapUri, userAgent, referer)
+                            } catch (_: Exception) {
+                                null
                             }
+                            if (!running.get() || Thread.currentThread().isInterrupted ||
+                                hInit == 0L || hInit != sessionHandle) return
+                            if (initBytes == null || initBytes.isEmpty() ||
+                                NativeBridge.nativeSessionSetFmp4Init(hInit, initBytes) != 0) {
+                                listener?.onFallbackRequired("fmp4_hls")
+                                return
+                            }
+                            fetchedInitMapUri = initMapUri
                         }
                         val segs = action.optJSONArray("segments")
                         val count = segs?.length() ?: 0
@@ -562,7 +568,7 @@ class FerriteCodecEngine(private val appContext: Context) {
             val code = conn.responseCode
             if (code !in 200..299) throw IllegalStateException("HTTP $code")
             val finalUrl = conn.url?.toString() ?: urlStr
-            return finalUrl to conn.inputStream.use { it.readBytes() }
+            return finalUrl to conn.inputStream.use { CatalogRepository.readBoundedResponse(it) }
         } finally {
             conn.disconnect()
         }

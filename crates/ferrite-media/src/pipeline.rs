@@ -198,6 +198,7 @@ enum ActiveDemuxMode {
 pub struct TsMediaSession {
     url: String,
     mode: ActiveDemuxMode,
+    probe_prefix: Vec<u8>,
     demuxer: MpegTsDemuxer,
     rtp_reorder: RtpReorderBuffer,
     video_norm: Option<VideoBitstreamNormalizer>,
@@ -222,6 +223,7 @@ impl TsMediaSession {
         Self {
             url: url.to_string(),
             mode: ActiveDemuxMode::Undecided,
+            probe_prefix: Vec::new(),
             demuxer: MpegTsDemuxer::new(),
             rtp_reorder: RtpReorderBuffer::new(16),
             video_norm: None,
@@ -381,6 +383,7 @@ impl TsMediaSession {
     pub fn notify_segment_boundary(&mut self, discontinuity: bool) {
         self.demuxer.notify_segment_boundary(discontinuity);
         if discontinuity {
+            self.probe_prefix.clear();
             if let ActiveDemuxMode::Fmp4(ref mut fmp4) = self.mode {
                 fmp4.notify_discontinuity();
             }
@@ -391,6 +394,19 @@ impl TsMediaSession {
         }
     }
 
+    /// Install a complete EXT-X-MAP before feeding any of its media segments.
+    pub fn set_fmp4_init(&mut self, bytes: &[u8]) -> bool {
+        let Some(demux) = Fmp4Demuxer::from_init(bytes) else {
+            return false;
+        };
+        self.mode = ActiveDemuxMode::Fmp4(demux);
+        self.probe_prefix.clear();
+        self.bytes_received += bytes.len() as u64;
+        self.last_video_format = None;
+        self.last_audio_format = None;
+        true
+    }
+
     /// Feeds an ordered TCP/HTTP chunk (MPEG-TS, HTTP-FLV, or CMAF fMP4).
     pub fn push_chunk(&mut self, chunk: &[u8]) -> Vec<PipelineEvent> {
         let mut events = Vec::new();
@@ -399,12 +415,27 @@ impl TsMediaSession {
         }
         self.bytes_received += chunk.len() as u64;
 
+        // A short first read can split the box type or the extended size.
+        let buffered;
+        let chunk = if matches!(self.mode, ActiveDemuxMode::Undecided)
+            && (!self.probe_prefix.is_empty() || chunk.len() < 16)
+        {
+            self.probe_prefix.extend_from_slice(chunk);
+            if self.probe_prefix.len() < 16 {
+                return events;
+            }
+            buffered = std::mem::take(&mut self.probe_prefix);
+            buffered.as_slice()
+        } else {
+            chunk
+        };
+
         if matches!(self.mode, ActiveDemuxMode::Undecided) {
-            if chunk.len() >= 4 && &chunk[..4] == b"FLV\x01" {
+            if chunk.starts_with(b"FLV\x01") {
                 self.mode = ActiveDemuxMode::Flv(FlvDemuxer::new());
             } else if looks_like_fmp4(chunk) {
                 self.mode = ActiveDemuxMode::Fmp4(Fmp4Demuxer::new());
-            } else if chunk.len() >= 16 {
+            } else {
                 match probe_stream(&self.url, None, chunk) {
                     EngineRoute::RustPipeline(ContainerFormat::Flv) => {
                         self.mode = ActiveDemuxMode::Flv(FlvDemuxer::new());

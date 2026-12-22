@@ -15,6 +15,7 @@ pub enum ContainerFormat {
 pub enum FallbackReason {
     EncryptedHls,
     FragmentedMp4Hls,
+    HlsByteRange,
     DirectMp4Vod,
     UnsupportedCodec(String),
     UnknownFormat,
@@ -25,6 +26,7 @@ impl FallbackReason {
         match self {
             Self::EncryptedHls => "encrypted_hls",
             Self::FragmentedMp4Hls => "fmp4_hls",
+            Self::HlsByteRange => "hls_byte_range",
             Self::DirectMp4Vod => "mp4_vod",
             Self::UnsupportedCodec(_) => "unsupported_codec",
             Self::UnknownFormat => "unknown_format",
@@ -63,8 +65,16 @@ pub fn probe_stream(url: &str, content_type: Option<&str>, initial_bytes: &[u8])
             {
                 return EngineRoute::NativePlayerFallback(FallbackReason::EncryptedHls);
             }
-            if contains_subslice_ci(trimmed, b"#EXT-X-MAP:") {
-                return EngineRoute::NativePlayerFallback(FallbackReason::FragmentedMp4Hls);
+            if contains_subslice_ci(trimmed, b"#EXT-X-MAP:")
+                || contains_subslice_ci(trimmed, b"#EXT-X-BYTERANGE:")
+            {
+                if let crate::HlsManifest::Media(media) =
+                    crate::parse_hls_manifest(url, &String::from_utf8_lossy(trimmed))
+                {
+                    if let Some(reason) = media.fallback_reason() {
+                        return EngineRoute::NativePlayerFallback(reason);
+                    }
+                }
             }
             return EngineRoute::RustPipeline(ContainerFormat::HlsManifest);
         }

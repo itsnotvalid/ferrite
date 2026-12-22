@@ -171,6 +171,7 @@ object NativeBridge {
         ipStackMode: String?
     ): Long
     @JvmStatic external fun nativeSessionNotifySegment(sessionHandle: Long, discontinuity: Boolean)
+    @JvmStatic external fun nativeSessionSetFmp4Init(sessionHandle: Long, data: ByteArray): Int
     @JvmStatic external fun nativeSessionPush(sessionHandle: Long, chunk: ByteArray, offset: Int, length: Int): Int
     @JvmStatic external fun nativeSessionFlush(sessionHandle: Long): Int
     @JvmStatic external fun nativeSessionDrainDirect(sessionHandle: Long, directBuf: ByteBuffer): Int

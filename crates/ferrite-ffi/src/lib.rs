@@ -634,6 +634,23 @@ pub unsafe extern "C" fn ferrite_media_session_notify_segment(
 }
 
 #[no_mangle]
+pub unsafe extern "C" fn ferrite_media_session_set_fmp4_init(
+    handle: *mut FerriteMediaSessionHandle,
+    data: *const u8,
+    len: usize,
+) -> bool {
+    if handle.is_null() || data.is_null() || len == 0 {
+        return false;
+    }
+    catch_unwind(AssertUnwindSafe(|| {
+        (*handle)
+            .session
+            .set_fmp4_init(slice::from_raw_parts(data, len))
+    }))
+    .unwrap_or(false)
+}
+
+#[no_mangle]
 pub unsafe extern "C" fn ferrite_media_session_push(
     handle: *mut FerriteMediaSessionHandle,
     chunk_ptr: *const u8,
@@ -1338,78 +1355,83 @@ pub unsafe extern "C" fn ferrite_hls_session_ingest_with_options_json(
             .unwrap_or(HdrPreference::Auto);
 
         match parse_hls_manifest(base_url, body) {
-            HlsManifest::Master(variants) => {
-                if let Some(best) = select_best_variant_with_options(
-                    &variants,
-                    max_bandwidth_bps,
-                    max_height,
-                    hdr_pref,
-                ) {
-                    let mut out = String::from("{\"kind\":\"variant\",\"uri\":");
-                    push_json_str(&mut out, &best.uri);
-                    out.push_str(",\"bandwidth\":");
-                    out.push_str(&best.bandwidth.to_string());
-                    out.push_str(",\"width\":");
-                    match best.width {
-                        Some(w) => out.push_str(&w.to_string()),
-                        None => out.push_str("null"),
-                    }
-                    out.push_str(",\"height\":");
-                    match best.height {
-                        Some(h) => out.push_str(&h.to_string()),
-                        None => out.push_str("null"),
-                    }
-                    out.push_str(",\"codecs\":");
-                    push_json_opt_str(&mut out, best.codecs.as_deref());
-                    out.push_str(",\"resolutionLabel\":");
-                    push_json_str(&mut out, &best.resolution_label());
-                    out.push_str(",\"videoRange\":");
-                    push_json_str(&mut out, best.effective_video_range());
-                    out.push('}');
-                    into_c_string(out)
-                } else {
-                    into_c_string("{\"kind\":\"fallback\",\"reason\":\"empty_master\"}".to_string())
-                }
-            }
+            HlsManifest::Master(variants) => into_c_string(hls_variant_json(
+                select_best_variant_with_options(&variants, max_bandwidth_bps, max_height, hdr_pref),
+            )),
             HlsManifest::Media(media) => {
-                if media.is_encrypted {
-                    return into_c_string(
-                        "{\"kind\":\"fallback\",\"reason\":\"encrypted_hls\"}".to_string(),
-                    );
-                }
-
-                let h = &mut *handle;
-                h.tracker.ingest_playlist(&media);
-
-                let mut out = String::from("{\"kind\":\"segments\",\"targetDuration\":");
-                out.push_str(&format!("{:.3}", media.target_duration_secs));
-                out.push_str(",\"isEndlist\":");
-                out.push_str(if media.is_endlist { "true" } else { "false" });
-                out.push_str(",\"initMapUri\":");
-                push_json_opt_str(&mut out, media.init_map_uri.as_deref());
-                out.push_str(",\"segments\":[");
-                let mut first = true;
-                while let Some(seg) = h.tracker.pop_next_segment() {
-                    if !first {
-                        out.push(',');
-                    }
-                    first = false;
-                    out.push_str("{\"sequence\":");
-                    out.push_str(&seg.sequence.to_string());
-                    out.push_str(",\"uri\":");
-                    push_json_str(&mut out, &seg.uri);
-                    out.push_str(",\"duration\":");
-                    out.push_str(&format!("{:.3}", seg.duration_secs));
-                    out.push_str(",\"discontinuity\":");
-                    out.push_str(if seg.discontinuity { "true" } else { "false" });
-                    out.push('}');
-                }
-                out.push_str("]}");
-                into_c_string(out)
+                into_c_string(hls_segments_json(&mut (*handle).tracker, &media))
             }
         }
     }))
     .unwrap_or_else(|_| json_error("panic_in_hls_ingest"))
+}
+
+fn hls_variant_json(best: Option<&ferrite_media::HlsVariant>) -> String {
+    let Some(best) = best else {
+        return r#"{"kind":"fallback","reason":"empty_master"}"#.to_string();
+    };
+    if best.has_external_audio {
+        return r#"{"kind":"fallback","reason":"hls_external_audio"}"#.to_string();
+    }
+    let mut out = String::from("{\"kind\":\"variant\",\"uri\":");
+    push_json_str(&mut out, &best.uri);
+    out.push_str(",\"bandwidth\":");
+    out.push_str(&best.bandwidth.to_string());
+    out.push_str(",\"width\":");
+    match best.width {
+        Some(w) => out.push_str(&w.to_string()),
+        None => out.push_str("null"),
+    }
+    out.push_str(",\"height\":");
+    match best.height {
+        Some(h) => out.push_str(&h.to_string()),
+        None => out.push_str("null"),
+    }
+    out.push_str(",\"codecs\":");
+    push_json_opt_str(&mut out, best.codecs.as_deref());
+    out.push_str(",\"resolutionLabel\":");
+    push_json_str(&mut out, &best.resolution_label());
+    out.push_str(",\"videoRange\":");
+    push_json_str(&mut out, best.effective_video_range());
+    out.push('}');
+    out
+}
+
+fn hls_segments_json(
+    tracker: &mut HlsLiveTracker,
+    media: &ferrite_media::HlsMediaPlaylist,
+) -> String {
+    if let Err(reason) = tracker.ingest_playlist(media) {
+        return format!(
+            r#"{{"kind":"fallback","reason":"{}"}}"#,
+            reason.as_code_str()
+        );
+    }
+    let mut out = String::from("{\"kind\":\"segments\",\"targetDuration\":");
+    out.push_str(&format!("{:.3}", media.target_duration_secs));
+    out.push_str(",\"isEndlist\":");
+    out.push_str(if media.is_endlist { "true" } else { "false" });
+    out.push_str(",\"initMapUri\":");
+    push_json_opt_str(&mut out, media.init_map_uri.as_deref());
+    out.push_str(",\"segments\":[");
+    let mut first = true;
+    while let Some(seg) = tracker.pop_next_segment() {
+        if !first {
+            out.push(',');
+        }
+        first = false;
+        out.push_str("{\"sequence\":");
+        out.push_str(&seg.sequence.to_string());
+        out.push_str(",\"uri\":");
+        push_json_str(&mut out, &seg.uri);
+        out.push_str(",\"duration\":");
+        out.push_str(&format!("{:.3}", seg.duration_secs));
+        out.push_str(",\"discontinuity\":");
+        out.push_str(if seg.discontinuity { "true" } else { "false" });
+        out.push('}');
+    }
+    out.push_str("]}");
+    out
 }
 
 #[no_mangle]

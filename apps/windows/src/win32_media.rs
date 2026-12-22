@@ -685,7 +685,9 @@ fn pre_resolve_hls_url(
                         max_height,
                         HdrPreference::from_code(hdr_pref_code),
                     ) {
-                        return best.uri.clone();
+                        if !best.has_external_audio {
+                            return best.uri.clone();
+                        }
                     }
                 }
             }
@@ -709,7 +711,9 @@ fn pre_resolve_hls_url(
                         max_height,
                         HdrPreference::from_code(hdr_pref_code),
                     ) {
-                        return best.uri.clone();
+                        if !best.has_external_audio {
+                            return best.uri.clone();
+                        }
                     }
                 }
             }
@@ -1456,6 +1460,10 @@ fn run_windows_single_route(
                                     cur_max_h,
                                     HdrPreference::from_code(&pref_code),
                                 ) {
+                                    if best.has_external_audio {
+                                        fallback_reason = Some("hls_external_audio".to_string());
+                                        break;
+                                    }
                                     manifest_url = best.uri.clone();
                                     continue;
                                 } else {
@@ -1464,34 +1472,29 @@ fn run_windows_single_route(
                                 }
                             }
                             HlsManifest::Media(media) => {
-                                if media.is_encrypted {
-                                    fallback_reason = Some("encrypted_hls".to_string());
+                                if let Err(reason) = tracker.ingest_playlist(&media) {
+                                    fallback_reason = Some(reason.as_code_str().to_string());
                                     break;
                                 }
-                                if let Some(ref map_uri) = media.init_map_uri {
-                                    if fetched_init_map.as_deref() != Some(map_uri.as_str()) {
-                                        if let Ok((_, init_bytes)) = http_get_bytes_with_policy(
+                                if let Some(map_uri) = &media.init_map_uri {
+                                    if fetched_init_map.as_ref() != Some(map_uri) {
+                                        let init = http_get_bytes_with_policy(
                                             map_uri,
                                             user_agent,
                                             referer,
                                             12_000,
                                             policy,
                                             Some(router),
-                                        ) {
-                                            if !init_bytes.is_empty() {
-                                                let init_events = session.push_chunk(&init_bytes);
-                                                if let Some(fb) =
-                                                    process_events(&init_events, &mut session)
-                                                {
-                                                    fallback_reason = Some(fb);
-                                                    break;
-                                                }
-                                                fetched_init_map = Some(map_uri.clone());
-                                            }
+                                        );
+                                        if !init
+                                            .is_ok_and(|(_, bytes)| session.set_fmp4_init(&bytes))
+                                        {
+                                            fallback_reason = Some("fmp4_hls".to_string());
+                                            break;
                                         }
+                                        fetched_init_map = Some(map_uri.clone());
                                     }
                                 }
-                                tracker.ingest_playlist(&media);
                                 while let Some(seg) = tracker.pop_next_segment() {
                                     if stop.load(Ordering::Relaxed) {
                                         break;

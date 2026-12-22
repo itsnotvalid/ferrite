@@ -73,6 +73,7 @@ public final class NativeBridge {
     public static native void nativeHlsDestroy(long hlsHandle);
 
     public static native long nativeSessionCreate(String url, double targetBufferMs);
+    public static native int nativeSessionSetFmp4Init(long sessionHandle, byte[] data);
     public static native long nativeSessionStartUdp(String udpOrRtpUrl, double targetBufferMs);
     public static native long nativeSessionStartUdpWithIpStack(
         String udpOrRtpUrl, double targetBufferMs, String ipStackMode
@@ -230,6 +231,20 @@ public final class NativeBridge {
         assert sdrVar.contains("sdr.m3u8") : "Unexpected HLS SDR variant: " + sdrVar;
         String subRends = nativeHlsParseSubtitlesJson("https://x.test/master.m3u8", masterHls);
         assert subRends.contains("https://x.test/zh.m3u8") : "Unexpected HLS subtitle renditions: " + subRends;
+        String mediaUrl = "https://x.test/live/index.m3u8";
+        String splitAudio = "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=900000,AUDIO=\"a\"\nvideo.m3u8\n"
+            + "#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"a\",NAME=\"English\",URI=\"audio.m3u8\"\n";
+        String split = nativeHlsIngestWithOptionsJson(hls, mediaUrl, splitAudio, 0L, 0, "auto");
+        assert split.contains("\"reason\":\"hls_external_audio\"") && !split.contains("video.m3u8") : split;
+        String empty = nativeHlsIngestWithOptionsJson(hls, mediaUrl, "#EXTM3U\n#EXT-X-MAP:URI=\"init.mp4\"\n", 0L, 0, "auto");
+        assert empty.contains("\"initMapUri\":null") && empty.contains("\"segments\":[]") : empty;
+        String media = "#EXTM3U\n#EXT-X-MAP:URI=\"init.mp4\"\n#EXTINF:2,\npart.m4s\n";
+        String ranged = media.replace("part.m4s", "#EXT-X-BYTERANGE:500@800\npart.m4s");
+        String fallback = nativeHlsIngestWithOptionsJson(hls, mediaUrl, ranged, 0L, 0, "auto");
+        assert fallback.contains("\"reason\":\"hls_byte_range\"") && !fallback.contains("segments") : fallback;
+        String segments = nativeHlsIngestWithOptionsJson(hls, mediaUrl, media, 0L, 0, "auto");
+        assert segments.contains("\"initMapUri\":\"https://x.test/live/init.mp4\"")
+            && segments.contains("https://x.test/live/part.m4s") : segments;
         nativeHlsDestroy(hls);
 
         // 2. SQLite + FTS5 + M3U8 Protocol Filter + Xtream + XMLTV EPG + Catch-up + Library Delete + MCP JNI roundtrip
@@ -394,6 +409,7 @@ public final class NativeBridge {
 
         // 3. HTTP-FLV Push Session + Format Stats + Subtitle DirectByteBuffer Drain Verification
         long session = nativeSessionCreate("https://x.test/live.flv", 500.0);
+        assert nativeSessionSetFmp4Init(session, new byte[] {1, 2, 3}) != 0;
         assert session != 0L;
 
         byte[] flvBytes = new byte[] {

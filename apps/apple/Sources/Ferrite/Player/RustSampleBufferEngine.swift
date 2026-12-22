@@ -560,25 +560,33 @@ public final class RustSampleBufferEngine: NSObject {
                         return
                     }
 
-                    if let mapURI = action.initMapUri,
-                       !mapURI.isEmpty,
-                       mapURI != fetchedInitMapURI,
-                       let mapURL = URL(string: mapURI)
-                    {
+                    if let mapURI = action.initMapUri, mapURI != fetchedInitMapURI {
+                        guard let mapURL = URL(string: mapURI) else {
+                            self.notifyFallback("fmp4_hls")
+                            return
+                        }
                         var mapReq = URLRequest(url: mapURL)
                         Self.applyCustomHeaders(&mapReq, userAgent: userAgent, referer: referer)
                         let (mapBytes, mapResp) = try await fetchSession.data(for: mapReq)
-                        if let http = mapResp as? HTTPURLResponse, (200..<300).contains(http.statusCode), !mapBytes.isEmpty {
-                            fetchedInitMapURI = mapURI
-                            self.mediaQueue.sync {
-                                guard let h = self.sessionHandle else { return }
-                                mapBytes.withUnsafeBytes { rawBuf in
-                                    if let base = rawBuf.bindMemory(to: UInt8.self).baseAddress {
-                                        _ = ferrite_media_session_push(h, base, rawBuf.count)
-                                    }
-                                }
+                        if Task.isCancelled { return }
+                        guard let http = mapResp as? HTTPURLResponse,
+                              (200..<300).contains(http.statusCode), !mapBytes.isEmpty else {
+                            self.notifyFallback("fmp4_hls")
+                            return
+                        }
+                        let ready = self.mediaQueue.sync {
+                            guard !Task.isCancelled, let h = self.sessionHandle else { return false }
+                            return mapBytes.withUnsafeBytes { rawBuf in
+                                ferrite_media_session_set_fmp4_init(
+                                    h, rawBuf.bindMemory(to: UInt8.self).baseAddress, rawBuf.count
+                                )
                             }
                         }
+                        guard ready else {
+                            if !Task.isCancelled { self.notifyFallback("fmp4_hls") }
+                            return
+                        }
+                        fetchedInitMapURI = mapURI
                     }
 
                     let segments = action.segments ?? []
