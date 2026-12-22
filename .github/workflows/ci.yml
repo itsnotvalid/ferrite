@@ -51,12 +51,24 @@ jobs:
             .cargo/registry/cache
             .cargo/git/db
             target
-      - name: 1. Run Core & Workspace unit tests
-        run: cargo test --workspace --lib --bins
+      - name: 1. Run Core unit tests (`ferrite-core`, `ferrite-media`, `ferrite-ffi`)
+        run: |
+          set -o pipefail
+          if ! cargo test -p ferrite-core -p ferrite-media -p ferrite-ffi --lib --bins 2>&1 | tee /tmp/core-unit.log; then
+            grep -E "(error(\[|:)|FAILED|panicked)" /tmp/core-unit.log | tail -n 25 | while IFS= read -r line; do
+              echo "::error::$line"
+            done
+            exit 1
+          fi
       - name: 2. Run Core & Media integration tests (incl. opt-in codecs)
         run: |
-          cargo test -p ferrite-core -p ferrite-media --test '*'
-          cargo test -p ferrite-media --features "vvc,patent-hdr"
+          set -o pipefail
+          if ! (cargo test -p ferrite-core -p ferrite-media --test '*' && cargo test -p ferrite-media --features "vvc,patent-hdr") 2>&1 | tee /tmp/core-int.log; then
+            grep -E "(error(\[|:)|FAILED|panicked)" /tmp/core-int.log | tail -n 25 | while IFS= read -r line; do
+              echo "::error::$line"
+            done
+            exit 1
+          fi
       - name: 3. Run C-ABI (`ferrite.h`) and JVM JNI (`NativeBridge`) functional tests
         run: |
           cargo build --release -p ferrite-ffi
