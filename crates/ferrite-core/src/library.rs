@@ -1377,7 +1377,13 @@ impl CatalogStore {
                         crate::json::JsonValue::Bool(b) => patch.push_str(if *b { "true" } else { "false" }),
                         crate::json::JsonValue::Int(i) => patch.push_str(&i.to_string()),
                         crate::json::JsonValue::UInt(u) => patch.push_str(&u.to_string()),
-                        crate::json::JsonValue::Number(n) => patch.push_str(&n.to_string()),
+                        crate::json::JsonValue::Number(n) => {
+                            if n.is_finite() {
+                                patch.push_str(&n.to_string());
+                            } else {
+                                patch.push_str("null");
+                            }
+                        }
                         crate::json::JsonValue::Str(s) => push_json_str(&mut patch, s),
                         crate::json::JsonValue::Null => patch.push_str("null"),
                         _ => patch.push_str("null"),

@@ -513,6 +513,13 @@ fn execute_via_system_curl(
         None
     };
 
+    let stderr_reader = child.stderr.take().map(|stderr| {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = stderr.take(65_536).read_to_end(&mut buf);
+            buf
+        })
+    });
     let mut stdout_buf = Vec::new();
     let mut exceeded = false;
     if let Some(stdout) = child.stdout.take() {
@@ -525,10 +532,9 @@ fn execute_via_system_curl(
             let _ = child.kill();
         }
     }
-    let mut stderr_buf = Vec::new();
-    if let Some(stderr) = child.stderr.take() {
-        let _ = stderr.take(65_536).read_to_end(&mut stderr_buf);
-    }
+    let stderr_buf = stderr_reader
+        .and_then(|h| h.join().ok())
+        .unwrap_or_default();
     let status = child
         .wait()
         .map_err(|e| format!("curl execution failed: {}", e))?;
