@@ -305,7 +305,25 @@ pub(crate) fn escape_curl_config_value(val: &str) -> Result<String, String> {
     Ok(out)
 }
 
-pub(crate) fn build_curl_redirect_request(
+/// Strict allowlist of non-sensitive request headers safe to forward across origins on redirect.
+pub fn is_safe_cross_origin_redirect_header(name: &str) -> bool {
+    matches!(
+        name.trim().to_ascii_lowercase().as_str(),
+        "accept"
+            | "accept-encoding"
+            | "accept-language"
+            | "user-agent"
+            | "range"
+            | "if-modified-since"
+            | "if-none-match"
+            | "cache-control"
+            | "pragma"
+    )
+}
+
+/// Builds the next HTTP request for a 3xx redirect, refusing HTTPS-to-HTTP downgrades and
+/// stripping all non-allowlisted headers (including custom auth/API-key headers) across origins.
+pub fn build_redirect_request(
     req: &HttpRequestSpec,
     current_parsed: &ParsedHttpUrl,
     status: u16,
@@ -321,14 +339,9 @@ pub(crate) fn build_curl_redirect_request(
         && next_parsed.host.eq_ignore_ascii_case(&current_parsed.host)
         && next_parsed.port == current_parsed.port;
     if !same_origin {
-        next_req.headers.retain(|(k, _)| {
-            !k.eq_ignore_ascii_case("authorization")
-                && !k.eq_ignore_ascii_case("cookie")
-                && !k.eq_ignore_ascii_case("x-emby-token")
-                && !k.eq_ignore_ascii_case("x-plex-token")
-                && !k.eq_ignore_ascii_case("api-key")
-                && !k.eq_ignore_ascii_case("proxy-authorization")
-        });
+        next_req
+            .headers
+            .retain(|(k, _)| is_safe_cross_origin_redirect_header(k));
     }
     next_req.url = next_url;
     if status == 303 {
@@ -336,6 +349,15 @@ pub(crate) fn build_curl_redirect_request(
         next_req.body.clear();
     }
     Ok(next_req)
+}
+
+pub(crate) fn build_curl_redirect_request(
+    req: &HttpRequestSpec,
+    current_parsed: &ParsedHttpUrl,
+    status: u16,
+    location: &str,
+) -> Result<HttpRequestSpec, String> {
+    build_redirect_request(req, current_parsed, status, location)
 }
 
 fn write_private_curl_config(
@@ -699,13 +721,17 @@ mod security_tests {
         let req = HttpRequestSpec::get("https://api.example.com/v1")
             .with_header("Authorization", "Bearer secret-tok")
             .with_header("X-Emby-Token", "emby-secret")
+            .with_header("X-Emby-Authorization", "MediaBrowser Token=abc")
             .with_header("X-Plex-Token", "plex-secret")
+            .with_header("trakt-api-key", "trakt-secret")
             .with_header("Cookie", "sid=123")
+            .with_header("User-Agent", "Ferrite/0.3")
             .with_header("Accept", "application/json");
         let parsed = ParsedHttpUrl::parse(&req.url).unwrap();
         let next = build_curl_redirect_request(&req, &parsed, 302, "https://cdn.other.org/v1").unwrap();
-        assert_eq!(next.headers.len(), 1);
-        assert_eq!(next.headers[0].0, "Accept");
+        assert_eq!(next.headers.len(), 2);
+        assert!(next.headers.iter().any(|(k, _)| k == "Accept"));
+        assert!(next.headers.iter().any(|(k, _)| k == "User-Agent"));
     }
 
     #[test]

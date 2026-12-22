@@ -35,8 +35,9 @@ pub use epg::{
 };
 pub use gzip::{is_gzip_bytes, stream_maybe_gzip};
 pub use http_client::{
-    execute_http_request, execute_http_request_with_options, set_custom_http_transport,
-    url_encode_component, HttpExecutionOptions, HttpRequestSpec, HttpResponseData,
+    build_redirect_request, execute_http_request, execute_http_request_with_options,
+    is_safe_cross_origin_redirect_header, set_custom_http_transport, url_encode_component,
+    HttpExecutionOptions, HttpRequestSpec, HttpResponseData,
 };
 pub use library::{
     is_rating_allowed, rating_rank, BackupRestoreSummary, CollectionRecord, MediaItemRecord,
