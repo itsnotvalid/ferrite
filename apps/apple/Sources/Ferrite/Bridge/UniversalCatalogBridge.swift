@@ -197,6 +197,17 @@ extension RustCatalogBridge {
         }
     }
 
+    @discardableResult
+    public func deleteMediaItem(itemId: Int64) -> Bool {
+        ((try? withHandleInternal { h in ferrite_library_delete_item(h, itemId) }) ?? -1) == 0
+    }
+
+    @discardableResult
+    public func clearMediaItems(shareId: Int64? = nil) -> Int {
+        let rc = (try? withHandleInternal { h in ferrite_library_clear_items(h, shareId ?? 0) }) ?? -1
+        return max(0, Int(rc))
+    }
+
     public func listCollections() throws -> [CollectionRecord] {
         try withHandleInternal { h in
             try decodeJSON(ferrite_collections_list_json(h))
@@ -232,6 +243,19 @@ extension RustCatalogBridge {
         _ = try? withHandleInternal { h in
             itemKind.withCString { ferrite_collections_add_item(h, collectionId, $0, targetId) }
         }
+    }
+
+    @discardableResult
+    public func removeCollectionItem(collectionId: Int64, itemKind: String = "media", targetId: Int64) -> Bool {
+        ((try? withHandleInternal { h in
+            itemKind.withCString { ferrite_collections_remove_item(h, collectionId, $0, targetId) }
+        }) ?? -1) == 0
+    }
+
+    public func listCollectionItemsJSON(collectionId: Int64) -> String {
+        (try? withHandleInternal { h in
+            rawString(ferrite_collections_list_items_json(h, collectionId))
+        }) ?? "[]"
     }
 
     public func enrichMediaItem(id: Int64) throws -> MediaItemRecord {

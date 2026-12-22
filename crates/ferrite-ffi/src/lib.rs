@@ -22,10 +22,11 @@ use ferrite_core::{
     McpServer, SmartRouter,
 };
 use ferrite_media::{
-    parse_hls_manifest, parse_hls_subtitle_renditions, probe_stream, select_best_variant_with_hdr,
-    AudioTrackInfo, ContainerFormat, EngineRoute, HdrPreference, HlsLiveTracker, HlsManifest,
-    IpFamilyPreference, LiveRateController, PipelineEvent, SubtitleCue, SubtitleFormat,
-    SubtitleTrackInfo, TsMediaSession, UdpEndpoint, VideoFormat,
+    list_hls_resolutions_from_manifest, parse_hls_manifest, parse_hls_subtitle_renditions,
+    probe_stream, select_best_variant_with_options, AudioTrackInfo, ContainerFormat, EngineRoute,
+    HdrPreference, HlsLiveTracker, HlsManifest, IpFamilyPreference, LiveRateController,
+    PipelineEvent, StreamFormatStats, SubtitleCue, SubtitleFormat, SubtitleTrackInfo,
+    TsMediaSession, UdpEndpoint, VideoFormat,
 };
 
 pub const FERRITE_VIDEO_CODEC_H264: u32 = 1;
@@ -89,6 +90,7 @@ pub struct FerriteUdpSessionHandle {
     shared_sub_tracks: Arc<Mutex<(Option<usize>, Vec<SubtitleTrackInfo>)>>,
     pending_sub_select: Arc<Mutex<Option<Option<usize>>>>,
     shared_sub_cues: Arc<Mutex<Vec<SubtitleCue>>>,
+    shared_format_stats: Arc<Mutex<StreamFormatStats>>,
     rate_ctrl: Mutex<LiveRateController>,
     worker: Option<JoinHandle<()>>,
 }
@@ -322,6 +324,59 @@ pub(crate) fn serialize_subtitle_cues_json(cues: &[SubtitleCue]) -> String {
         push_json_str(&mut out, &c.text);
         out.push_str(",\"format\":");
         push_json_str(&mut out, c.format.display_name());
+        out.push('}');
+    }
+    out.push(']');
+    out
+}
+
+pub(crate) fn serialize_format_stats_json(t: &StreamFormatStats) -> String {
+    let mut out = String::from("{\"incomingVideoCodec\":");
+    push_json_str(&mut out, &t.incoming_video_codec);
+    out.push_str(",\"incomingAudioCodec\":");
+    push_json_str(&mut out, &t.incoming_audio_codec);
+    out.push_str(",\"incomingCodec\":");
+    push_json_str(&mut out, &t.incoming_codec);
+    out.push_str(",\"playbackVideoFormat\":");
+    push_json_str(&mut out, &t.playback_video_format);
+    out.push_str(",\"playbackAudioFormat\":");
+    push_json_str(&mut out, &t.playback_audio_format);
+    out.push_str(",\"playbackFormat\":");
+    push_json_str(&mut out, &t.playback_format);
+    out.push('}');
+    out
+}
+
+pub(crate) fn serialize_hls_variants_json(base_url: &str, body: &str) -> String {
+    let opts = list_hls_resolutions_from_manifest(base_url, body);
+    if opts.is_empty() {
+        return "[]".to_string();
+    }
+    let mut out = String::from("[");
+    for (i, o) in opts.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        out.push_str("{\"height\":");
+        out.push_str(&o.height.to_string());
+        out.push_str(",\"width\":");
+        match o.width {
+            Some(w) => out.push_str(&w.to_string()),
+            None => out.push_str("null"),
+        }
+        out.push_str(",\"maxBandwidth\":");
+        out.push_str(&o.max_bandwidth.to_string());
+        out.push_str(",\"frameRate\":");
+        match o.frame_rate {
+            Some(fps) => out.push_str(&format!("{:.2}", fps)),
+            None => out.push_str("null"),
+        }
+        out.push_str(",\"videoRange\":");
+        push_json_str(&mut out, &o.video_range);
+        out.push_str(",\"codecs\":");
+        push_json_opt_str(&mut out, o.codecs.as_deref());
+        out.push_str(",\"label\":");
+        push_json_str(&mut out, &o.label);
         out.push('}');
     }
     out.push(']');
@@ -798,6 +853,22 @@ pub unsafe extern "C" fn ferrite_media_session_poll_subtitles_json(
 }
 
 #[no_mangle]
+pub unsafe extern "C" fn ferrite_media_session_format_stats_json(
+    handle: *const FerriteMediaSessionHandle,
+    audio_output_mode: *const c_char,
+) -> *mut c_char {
+    if handle.is_null() {
+        return into_c_string(serialize_format_stats_json(&StreamFormatStats::default()));
+    }
+    catch_unwind(AssertUnwindSafe(|| {
+        let mode = opt_cstr(audio_output_mode).unwrap_or("auto");
+        let t = (*handle).session.format_stats(mode);
+        into_c_string(serialize_format_stats_json(&t))
+    }))
+    .unwrap_or_else(|_| json_error("panic_in_format_stats"))
+}
+
+#[no_mangle]
 pub unsafe extern "C" fn ferrite_media_session_free(handle: *mut FerriteMediaSessionHandle) {
     if !handle.is_null() {
         let _ = catch_unwind(AssertUnwindSafe(|| {
@@ -852,6 +923,7 @@ pub unsafe extern "C" fn ferrite_udp_session_start_with_ip_stack(
             Arc::new(Mutex::new((Some(0usize), Vec::<SubtitleTrackInfo>::new())));
         let pending_sub_select = Arc::new(Mutex::new(None::<Option<usize>>));
         let shared_sub_cues = Arc::new(Mutex::new(Vec::<SubtitleCue>::new()));
+        let shared_format_stats = Arc::new(Mutex::new(StreamFormatStats::default()));
 
         let worker_stop = Arc::clone(&stop_flag);
         let worker_stats = Arc::clone(&shared_stats);
@@ -860,6 +932,7 @@ pub unsafe extern "C" fn ferrite_udp_session_start_with_ip_stack(
         let worker_sub_tracks = Arc::clone(&shared_sub_tracks);
         let worker_sub_select = Arc::clone(&pending_sub_select);
         let worker_sub_cues = Arc::clone(&shared_sub_cues);
+        let worker_format_stats = Arc::clone(&shared_format_stats);
         let cbs = callbacks;
 
         let worker = thread::Builder::new()
@@ -887,6 +960,17 @@ pub unsafe extern "C" fn ferrite_udp_session_start_with_ip_stack(
                             }
                             if let Ok(mut st) = worker_stats.lock() {
                                 *st = snapshot_session_stats(&session);
+                            }
+                            if events.iter().any(|ev| matches!(
+                                ev,
+                                PipelineEvent::VideoFrame(vf) if vf.new_format.is_some()
+                            ) || matches!(
+                                ev,
+                                PipelineEvent::AudioFrame(af) if af.new_format.is_some()
+                            )) {
+                                if let Ok(mut tel) = worker_format_stats.lock() {
+                                    *tel = session.format_stats("auto");
+                                }
                             }
                             if let Ok(mut tr) = worker_tracks.lock() {
                                 tr.0 = session.selected_audio_track();
@@ -934,6 +1018,7 @@ pub unsafe extern "C" fn ferrite_udp_session_start_with_ip_stack(
             shared_sub_tracks,
             pending_sub_select,
             shared_sub_cues,
+            shared_format_stats,
             rate_ctrl: Mutex::new(LiveRateController::new(target_buffer_ms)),
             worker: Some(worker),
         })))
@@ -1078,6 +1163,24 @@ pub unsafe extern "C" fn ferrite_udp_session_poll_subtitles_json(
 }
 
 #[no_mangle]
+pub unsafe extern "C" fn ferrite_udp_session_format_stats_json(
+    handle: *const FerriteUdpSessionHandle,
+    _audio_output_mode: *const c_char,
+) -> *mut c_char {
+    if handle.is_null() {
+        return into_c_string(serialize_format_stats_json(&StreamFormatStats::default()));
+    }
+    catch_unwind(AssertUnwindSafe(|| {
+        if let Ok(g) = (*handle).shared_format_stats.lock() {
+            into_c_string(serialize_format_stats_json(&g))
+        } else {
+            into_c_string(serialize_format_stats_json(&StreamFormatStats::default()))
+        }
+    }))
+    .unwrap_or_else(|_| json_error("panic_in_udp_format_stats"))
+}
+
+#[no_mangle]
 pub unsafe extern "C" fn ferrite_udp_session_stop(handle: *mut FerriteUdpSessionHandle) {
     if !handle.is_null() {
         let _ = catch_unwind(AssertUnwindSafe(|| {
@@ -1201,6 +1304,25 @@ pub unsafe extern "C" fn ferrite_hls_session_ingest_with_hdr_json(
     max_bandwidth_bps: u64,
     hdr_preference: *const c_char,
 ) -> *mut c_char {
+    ferrite_hls_session_ingest_with_options_json(
+        handle,
+        manifest_url,
+        manifest_text,
+        max_bandwidth_bps,
+        0,
+        hdr_preference,
+    )
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn ferrite_hls_session_ingest_with_options_json(
+    handle: *mut FerriteHlsSessionHandle,
+    manifest_url: *const c_char,
+    manifest_text: *const c_char,
+    max_bandwidth_bps: u64,
+    max_height: u32,
+    hdr_preference: *const c_char,
+) -> *mut c_char {
     if handle.is_null() {
         return json_error("null_hls_handle");
     }
@@ -1217,13 +1339,30 @@ pub unsafe extern "C" fn ferrite_hls_session_ingest_with_hdr_json(
 
         match parse_hls_manifest(base_url, body) {
             HlsManifest::Master(variants) => {
-                if let Some(best) =
-                    select_best_variant_with_hdr(&variants, max_bandwidth_bps, hdr_pref)
-                {
+                if let Some(best) = select_best_variant_with_options(
+                    &variants,
+                    max_bandwidth_bps,
+                    max_height,
+                    hdr_pref,
+                ) {
                     let mut out = String::from("{\"kind\":\"variant\",\"uri\":");
                     push_json_str(&mut out, &best.uri);
                     out.push_str(",\"bandwidth\":");
                     out.push_str(&best.bandwidth.to_string());
+                    out.push_str(",\"width\":");
+                    match best.width {
+                        Some(w) => out.push_str(&w.to_string()),
+                        None => out.push_str("null"),
+                    }
+                    out.push_str(",\"height\":");
+                    match best.height {
+                        Some(h) => out.push_str(&h.to_string()),
+                        None => out.push_str("null"),
+                    }
+                    out.push_str(",\"codecs\":");
+                    push_json_opt_str(&mut out, best.codecs.as_deref());
+                    out.push_str(",\"resolutionLabel\":");
+                    push_json_str(&mut out, &best.resolution_label());
                     out.push_str(",\"videoRange\":");
                     push_json_str(&mut out, best.effective_video_range());
                     out.push('}');
@@ -1274,6 +1413,21 @@ pub unsafe extern "C" fn ferrite_hls_session_ingest_with_hdr_json(
         }
     }))
     .unwrap_or_else(|_| json_error("panic_in_hls_ingest"))
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn ferrite_hls_parse_variants_json(
+    manifest_url: *const c_char,
+    manifest_text: *const c_char,
+) -> *mut c_char {
+    catch_unwind(|| {
+        let base_url = opt_cstr(manifest_url).unwrap_or("");
+        let Some(body) = opt_cstr(manifest_text) else {
+            return into_c_string("[]".to_string());
+        };
+        into_c_string(serialize_hls_variants_json(base_url, body))
+    })
+    .unwrap_or_else(|_| into_c_string("[]".to_string()))
 }
 
 #[no_mangle]
@@ -1589,6 +1743,49 @@ pub unsafe extern "C" fn ferrite_store_list_channels_json(
         }
     }))
     .unwrap_or_else(|_| json_error("panic_in_list_channels"))
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn ferrite_store_list_channels_filtered_json(
+    store: *mut FerriteStoreHandle,
+    playlist_id: i64,
+    group_name: *const c_char,
+    favorites_only: bool,
+    stream_filter: *const c_char,
+    search_query: *const c_char,
+) -> *mut c_char {
+    if store.is_null() {
+        return json_error("null_store");
+    }
+    catch_unwind(AssertUnwindSafe(|| {
+        let pid = if playlist_id > 0 {
+            Some(playlist_id)
+        } else {
+            None
+        };
+        let grp = opt_cstr(group_name).filter(|s| !s.is_empty());
+        let sfilt = opt_cstr(stream_filter).filter(|s| !s.is_empty());
+        let sq = opt_cstr(search_query).filter(|s| !s.is_empty());
+        let Ok(guard) = (*store).store.lock() else {
+            return json_error("store_poisoned");
+        };
+        match guard.list_channels_filtered(pid, grp, favorites_only, sfilt, sq, false) {
+            Ok(channels) => {
+                let mut out = String::with_capacity(channels.len() * 192 + 2);
+                out.push('[');
+                for (i, ch) in channels.iter().enumerate() {
+                    if i > 0 {
+                        out.push(',');
+                    }
+                    ch.to_json(&mut out);
+                }
+                out.push(']');
+                into_c_string(out)
+            }
+            Err(e) => json_error(&e.to_string()),
+        }
+    }))
+    .unwrap_or_else(|_| json_error("panic_in_list_channels_filtered"))
 }
 
 #[no_mangle]

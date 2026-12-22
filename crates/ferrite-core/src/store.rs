@@ -4,7 +4,7 @@
 use crate::catchup::build_catchup_url;
 use crate::epg::{canonicalize_channel_keys, parse_xmltv_streaming};
 use crate::json::{parse_json, push_json_opt_str, push_json_str};
-use crate::playlist::{parse_playlist, ParsedPlaylist, StreamRoute};
+use crate::playlist::{matches_stream_protocol_filter, parse_playlist, ParsedPlaylist, StreamRoute};
 use crate::sqlite::{Connection, Result, SqliteError};
 use crate::xtream::parse_xtream_live_bundle;
 use std::collections::HashMap;
@@ -70,6 +70,8 @@ pub struct AppSettings {
     pub parental_max_rating: String,
     pub send_to_tv_enabled: bool,
     pub send_to_tv_port: u16,
+    pub hls_max_height: u32,
+    pub sidebar_width: u32,
 }
 
 impl Default for AppSettings {
@@ -129,6 +131,8 @@ impl Default for AppSettings {
             parental_max_rating: "unrestricted".to_string(),
             send_to_tv_enabled: false,
             send_to_tv_port: 8765,
+            hls_max_height: 0,
+            sidebar_width: 240,
         }
     }
 }
@@ -253,6 +257,10 @@ impl AppSettings {
         out.push_str(if self.send_to_tv_enabled { "true" } else { "false" });
         out.push_str(",\"sendToTvPort\":");
         out.push_str(&self.send_to_tv_port.to_string());
+        out.push_str(",\"hlsMaxHeight\":");
+        out.push_str(&self.hls_max_height.to_string());
+        out.push_str(",\"sidebarWidth\":");
+        out.push_str(&self.sidebar_width.to_string());
         out.push('}');
     }
 
@@ -1803,6 +1811,16 @@ impl CatalogStore {
                         }
                     }
                 }
+                "hls_max_height" => {
+                    if let Ok(h) = v.parse::<u32>() {
+                        out.hls_max_height = if h == 0 { 0 } else { h.clamp(144, 8640) };
+                    }
+                }
+                "sidebar_width" => {
+                    if let Ok(w) = v.parse::<u32>() {
+                        out.sidebar_width = w.clamp(160, 520);
+                    }
+                }
                 _ => {}
             }
         }
@@ -2199,6 +2217,29 @@ impl CatalogStore {
                         }
                     }
                 }
+                "hlsMaxHeight" | "hls_max_height" => {
+                    let parsed_h = if let Some(h) = val.as_flexible_i64() {
+                        Some(if h <= 0 { 0u32 } else { (h as u32).clamp(144, 8640) })
+                    } else if let Some(s) = val.as_str() {
+                        let clean = s.trim().trim_end_matches(['p', 'P']);
+                        if clean.is_empty() || clean.eq_ignore_ascii_case("auto") {
+                            Some(0u32)
+                        } else {
+                            clean.parse::<u32>().ok().map(|h| if h == 0 { 0 } else { h.clamp(144, 8640) })
+                        }
+                    } else {
+                        None
+                    };
+                    if let Some(h) = parsed_h {
+                        self.set_setting("hls_max_height", &h.to_string())?;
+                    }
+                }
+                "sidebarWidth" | "sidebar_width" => {
+                    if let Some(w) = val.as_flexible_i64() {
+                        let clamped = w.clamp(160, 520);
+                        self.set_setting("sidebar_width", &clamped.to_string())?;
+                    }
+                }
                 _ => {}
             }
         }
@@ -2338,6 +2379,126 @@ impl CatalogStore {
         stmt.bind_int64(3, if favorites_only { 1 } else { 0 })?;
         stmt.bind_int64(4, if include_hidden { 1 } else { 0 })?;
         Self::collect_channel_rows(&mut stmt)
+    }
+
+    /// Lists or searches channels while enforcing `playlist_id`, `group_name`, `favorites_only`,
+    /// and transport/protocol filters (`"all"`, `"m3u8"`, `"ts"`, `"udp_rtp"`, `"flv"`, `"catchup"`, `"multi_route"`, `"favorites"`).
+    pub fn list_channels_filtered(
+        &self,
+        playlist_id: Option<i64>,
+        group_name: Option<&str>,
+        favorites_only: bool,
+        stream_filter: Option<&str>,
+        search_query: Option<&str>,
+        include_hidden: bool,
+    ) -> Result<Vec<ChannelRecord>> {
+        let filter_norm = stream_filter
+            .map(|s| s.trim().to_ascii_lowercase())
+            .unwrap_or_default();
+        let eff_fav = favorites_only || filter_norm == "favorites";
+        let grp = group_name.map(str::trim).filter(|s| !s.is_empty());
+        let query_trimmed = search_query.map(str::trim).filter(|s| !s.is_empty());
+
+        let base_rows = if let Some(q) = query_trimmed {
+            if let Some(fts_expr) = build_fts5_prefix_query(q) {
+                let mut stmt = self.conn.prepare(
+                    "SELECT c.id, c.playlist_id, c.name, c.group_name, c.tvg_id, c.matched_epg_id, c.logo_url,
+                            c.catchup_mode, c.catchup_source, COALESCE(c.catchup_days, 0),
+                            c.is_favorite, c.preferred_stream_idx,
+                            COALESCE(s.url, ''), s.user_agent, s.referer,
+                            (SELECT COUNT(*) FROM channel_streams cs WHERE cs.channel_id = c.id)
+                     FROM channels_fts f
+                     JOIN channels c ON c.id = f.rowid
+                     LEFT JOIN channel_streams s
+                       ON s.channel_id = c.id AND s.stream_idx = c.preferred_stream_idx
+                     WHERE channels_fts MATCH ?1
+                       AND (?2 = 1 OR c.is_hidden = 0)
+                       AND (?3 IS NULL OR c.playlist_id = ?3)
+                       AND (?4 IS NULL OR c.group_name = ?4)
+                       AND (?5 = 0 OR c.is_favorite = 1)
+                     ORDER BY rank, c.sort_order ASC;",
+                )?;
+                stmt.bind_text(1, &fts_expr)?;
+                stmt.bind_int64(2, if include_hidden { 1 } else { 0 })?;
+                if let Some(pid) = playlist_id.filter(|&id| id > 0) {
+                    stmt.bind_int64(3, pid)?;
+                }
+                stmt.bind_opt_text(4, grp)?;
+                stmt.bind_int64(5, if eff_fav { 1 } else { 0 })?;
+                let hits = Self::collect_channel_rows(&mut stmt)?;
+                if !hits.is_empty() {
+                    hits
+                } else {
+                    let ql = q.to_lowercase();
+                    self.list_channels_with_visibility(
+                        playlist_id.filter(|&id| id > 0),
+                        grp,
+                        eff_fav,
+                        include_hidden,
+                    )?
+                    .into_iter()
+                    .filter(|c| {
+                        c.name.to_lowercase().contains(&ql)
+                            || c.group_name.to_lowercase().contains(&ql)
+                    })
+                    .collect()
+                }
+            } else {
+                let ql = q.to_lowercase();
+                self.list_channels_with_visibility(
+                    playlist_id.filter(|&id| id > 0),
+                    grp,
+                    eff_fav,
+                    include_hidden,
+                )?
+                .into_iter()
+                .filter(|c| {
+                    c.name.to_lowercase().contains(&ql)
+                        || c.group_name.to_lowercase().contains(&ql)
+                })
+                .collect()
+            }
+        } else {
+            self.list_channels_with_visibility(
+                playlist_id.filter(|&id| id > 0),
+                grp,
+                eff_fav,
+                include_hidden,
+            )?
+        };
+
+        if filter_norm.is_empty() || filter_norm == "all" || filter_norm == "favorites" {
+            return Ok(base_rows);
+        }
+
+        let mut filtered = Vec::with_capacity(base_rows.len());
+        for ch in base_rows {
+            if matches_stream_protocol_filter(
+                &ch.active_url,
+                &[],
+                ch.has_catchup,
+                ch.stream_count,
+                &filter_norm,
+            ) {
+                filtered.push(ch);
+                continue;
+            }
+            if ch.stream_count > 1 {
+                if let Ok(routes) = self.get_channel_streams(ch.id) {
+                    let refs: Vec<&str> = routes.iter().map(|r| r.url.as_str()).collect();
+                    if matches_stream_protocol_filter(
+                        &ch.active_url,
+                        &refs,
+                        ch.has_catchup,
+                        ch.stream_count,
+                        &filter_norm,
+                    ) {
+                        filtered.push(ch);
+                    }
+                }
+            }
+        }
+        Ok(filtered)
     }
 
     pub fn add_channel(

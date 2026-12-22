@@ -92,6 +92,14 @@ object NativeBridge {
         groupName: String?,
         favoritesOnly: Boolean
     ): String
+    @JvmStatic external fun nativeStoreListChannelsFilteredJson(
+        storeHandle: Long,
+        playlistId: Long,
+        groupName: String?,
+        favoritesOnly: Boolean,
+        streamFilter: String?,
+        searchQuery: String?
+    ): String
 
     @JvmStatic external fun nativeStoreSearchChannelsJson(storeHandle: Long, query: String, limit: Int): String
     @JvmStatic external fun nativeStoreGetStreamsJson(storeHandle: Long, channelId: Long): String
@@ -137,6 +145,18 @@ object NativeBridge {
         maxBandwidthBps: Long,
         hdrPreference: String?
     ): String
+    @JvmStatic external fun nativeHlsIngestWithOptionsJson(
+        hlsHandle: Long,
+        manifestUrl: String,
+        manifestText: String,
+        maxBandwidthBps: Long,
+        maxHeight: Int,
+        hdrPreference: String?
+    ): String
+    @JvmStatic external fun nativeHlsParseVariantsJson(
+        manifestUrl: String,
+        manifestText: String
+    ): String
     @JvmStatic external fun nativeHlsParseSubtitlesJson(
         manifestUrl: String,
         manifestText: String
@@ -160,6 +180,10 @@ object NativeBridge {
         dtSecs: Double
     ): Float
     @JvmStatic external fun nativeSessionStatsJson(sessionHandle: Long): String
+    @JvmStatic external fun nativeSessionFormatStatsJson(
+        sessionHandle: Long,
+        audioOutputMode: String?
+    ): String
     @JvmStatic external fun nativeSessionGetAudioTracksJson(sessionHandle: Long): String
     @JvmStatic external fun nativeSessionSelectAudioTrack(sessionHandle: Long, trackIndex: Int): Int
     @JvmStatic external fun nativeSessionGetSubtitleTracksJson(sessionHandle: Long): String
@@ -241,6 +265,18 @@ object NativeBridge {
     @JvmStatic external fun nativeLibraryListItemsJson(
         storeHandle: Long, mediaKind: String?, shareId: Long, continueWatching: Boolean, favoritesOnly: Boolean, limit: Int
     ): String
+    @JvmStatic external fun nativeLibrarySearchItemsJson(
+        storeHandle: Long, query: String, limit: Int
+    ): String
+    @JvmStatic external fun nativeLibrarySetFavorite(
+        storeHandle: Long, itemId: Long, isFavorite: Boolean
+    ): Int
+    @JvmStatic external fun nativeLibraryDeleteItem(
+        storeHandle: Long, itemId: Long
+    ): Int
+    @JvmStatic external fun nativeLibraryClearItems(
+        storeHandle: Long, shareId: Long
+    ): Int
     @JvmStatic external fun nativeLibraryUpdateProgress(
         storeHandle: Long, itemId: Long, positionMs: Long, durationMs: Long, markWatched: Int
     ): Int
@@ -255,6 +291,18 @@ object NativeBridge {
     ): String
     @JvmStatic external fun nativeCollectionsListJson(storeHandle: Long): String
     @JvmStatic external fun nativeCollectionsUpsertJson(storeHandle: Long, collectionJson: String): String
+    @JvmStatic external fun nativeCollectionsAddItem(
+        storeHandle: Long, collectionId: Long, itemKind: String, targetId: Long
+    ): Int
+    @JvmStatic external fun nativeCollectionsRemoveItem(
+        storeHandle: Long, collectionId: Long, itemKind: String, targetId: Long
+    ): Int
+    @JvmStatic external fun nativeCollectionsListItemsJson(
+        storeHandle: Long, collectionId: Long
+    ): String
+    @JvmStatic external fun nativeCollectionsDelete(
+        storeHandle: Long, collectionId: Long
+    ): Int
     @JvmStatic external fun nativeParentalSetPin(storeHandle: Long, pin: String): Int
     @JvmStatic external fun nativeParentalVerifyPin(storeHandle: Long, pin: String): Boolean
     @JvmStatic external fun nativeSendToTvDiscoverPeersJson(timeoutMs: Int): String

@@ -1,9 +1,11 @@
 // SPDX-License-Identifier: LicenseRef-MITNC-1.0
 // Copyright (c) 2026 James Ng
 //
-// End-to-end Phase 1–3 C-ABI verification test compiling against
+// End-to-end Phase 1–3 + v0.3 UI Revamp C-ABI verification test compiling against
 // apps/apple/Sources/CFerrite/include/CFerrite.h to validate C/Swift umbrella header ABI,
-// SQLite FTS5 catalog, Xtream Codes, XMLTV EPG, Catch-up URLs, HTTP-FLV, and RTP/UDP callbacks.
+// SQLite FTS5 catalog, M3U8 protocol filters, M3U8 resolution cap & variant discovery,
+// Library single/bulk delete & collection removal, Incoming Codec & Playback Format stats,
+// Xtream Codes, XMLTV EPG, Catch-up URLs, HTTP-FLV, and RTP/UDP callbacks.
 
 #include "CFerrite.h"
 #include <assert.h>
@@ -48,6 +50,13 @@ int main(void) {
     // 1. Phase 1 & 2: CatalogStore M3U + Xtream + XMLTV EPG + Catch-up C-ABI
     FerriteStoreHandle *store = ferrite_store_open_in_memory();
     assert(store != NULL);
+
+    // Verify default hlsMaxHeight=0 (Auto) and sidebarWidth=240
+    char *def_settings = ferrite_store_get_settings_json(store);
+    assert(def_settings != NULL);
+    assert(strstr(def_settings, "\"hlsMaxHeight\":0") != NULL);
+    assert(strstr(def_settings, "\"sidebarWidth\":240") != NULL);
+    ferrite_string_free(def_settings);
 
     char *xt_urls = ferrite_xtream_api_urls_json("panel.hk:8080/", "bob", "s3cr3t");
     assert(xt_urls != NULL && strstr(xt_urls, "get_live_streams") != NULL);
@@ -95,12 +104,13 @@ int main(void) {
     assert(cu_url != NULL && strstr(cu_url, "/timeshift/bob/s3cr3t/60/") != NULL);
     ferrite_string_free(cu_url);
 
-    // 1b. Settings CRUD (HDR, decodeMode, backgroundPlayOffscreen, subtitles, IPv4/IPv6, Smart Routing, Proxy) + Cast + Smart Route + Live MCP Server
+    // 1b. Settings CRUD (including hlsMaxHeight & sidebarWidth) + Cast + Smart Route + Live MCP Server
     char *upd_settings = ferrite_store_update_settings_json(
         store,
         "{\"mcpEnabled\":true,\"mcpPort\":9876,\"defaultVolume\":0.8,"
         "\"hdrPreference\":\"dolby_vision\",\"preferredAudioLanguage\":\"yue\","
-        "\"decodeMode\":\"hardware\",\"backgroundPlayOffscreen\":true,"
+        "\"decodeMode\":\"hardware\",\"hlsMaxHeight\":1080,\"sidebarWidth\":300,"
+        "\"backgroundPlayOffscreen\":true,"
         "\"subtitlesEnabled\":true,\"preferredSubtitleLanguage\":\"eng\",\"subtitleDelayMs\":-150,"
         "\"ipStackMode\":\"prefer_ipv6\",\"smartRoutingEnabled\":true,"
         "\"proxyMode\":\"smart\",\"proxyUrl\":\"socks5h://127.0.0.1:1080\"}"
@@ -108,6 +118,8 @@ int main(void) {
     assert(upd_settings != NULL && strstr(upd_settings, "\"mcpEnabled\":true") != NULL);
     assert(strstr(upd_settings, "\"hdrPreference\":\"dolby_vision\"") != NULL);
     assert(strstr(upd_settings, "\"decodeMode\":\"hardware\"") != NULL);
+    assert(strstr(upd_settings, "\"hlsMaxHeight\":1080") != NULL);
+    assert(strstr(upd_settings, "\"sidebarWidth\":300") != NULL);
     assert(strstr(upd_settings, "\"backgroundPlayOffscreen\":true") != NULL);
     assert(strstr(upd_settings, "\"ipStackMode\":\"prefer_ipv6\"") != NULL);
     assert(strstr(upd_settings, "\"proxyMode\":\"smart\"") != NULL);
@@ -141,6 +153,14 @@ int main(void) {
     assert(patched_ch != NULL && strstr(patched_ch, "RTHK 32 UHD") != NULL);
     ferrite_string_free(patched_ch);
 
+    // Verify M3U8 filtered channel query via C-ABI
+    char *m3u8_filtered = ferrite_store_list_channels_filtered_json(
+        store, 0, NULL, false, "m3u8", "RTHK"
+    );
+    assert(m3u8_filtered != NULL && strstr(m3u8_filtered, "RTHK 32 UHD") != NULL);
+    assert(strstr(m3u8_filtered, "Now Sports 1 UHD") == NULL);
+    ferrite_string_free(m3u8_filtered);
+
     FerriteMcpServerHandle *mcp = ferrite_mcp_server_start(store, 0, false);
     assert(mcp != NULL);
     uint16_t mcp_port = ferrite_mcp_server_port(mcp);
@@ -148,7 +168,11 @@ int main(void) {
     char *mcp_url = ferrite_mcp_server_endpoint_url(mcp);
     assert(mcp_url != NULL && strstr(mcp_url, "/mcp") != NULL);
     ferrite_string_free(mcp_url);
-    ferrite_mcp_server_update_status_json(mcp, "{\"isPlaying\":true,\"volume\":0.8,\"hdrFormat\":\"Dolby Vision P8\",\"audioCodec\":\"Dolby Atmos (E-AC-3 JOC)\"}");
+    ferrite_mcp_server_update_status_json(
+        mcp,
+        "{\"isPlaying\":true,\"activeTab\":\"video\",\"volume\":0.8,"
+        "\"incomingCodec\":\"HEVC + E-AC-3\",\"playbackFormat\":\"VideoToolbox P010 · CoreAudio PCM\"}"
+    );
     char *mcp_cmds = ferrite_mcp_server_poll_commands_json(mcp);
     assert(mcp_cmds != NULL && strcmp(mcp_cmds, "[]") == 0);
     ferrite_string_free(mcp_cmds);
@@ -156,7 +180,7 @@ int main(void) {
 
     assert(ferrite_store_delete_channel(store, 2) == 0);
 
-    // v0.3 Universal Media Player C-ABI smoke checks
+    // v0.3 Universal Media Player & Library Delete C-ABI checks
     char *grid = ferrite_store_tv_guide_grid_json(store, 0, NULL, 0, 2000000000, 1797755400, 20);
     assert(grid != NULL && strstr(grid, "\"programmes\":") != NULL);
     ferrite_string_free(grid);
@@ -168,17 +192,27 @@ int main(void) {
     assert(share != NULL && strstr(share, "\"protocol\":\"webdav\"") != NULL);
     ferrite_string_free(share);
 
-    char *mitem = ferrite_library_import_local_path_json(
+    char *mitem1 = ferrite_library_import_local_path_json(
         store,
         "/nas/Dune.Part.Two.2024.2160p.DV.Atmos.mkv",
         NULL
     );
-    assert(mitem != NULL && strstr(mitem, "Dune Part Two") != NULL);
-    ferrite_string_free(mitem);
+    assert(mitem1 != NULL && strstr(mitem1, "Dune Part Two") != NULL);
+    ferrite_string_free(mitem1);
 
-    char *mlist = ferrite_library_list_items_json(store, NULL, 0, false, false, 50);
-    assert(mlist != NULL && strstr(mlist, "Dolby Vision") != NULL);
-    ferrite_string_free(mlist);
+    char *mitem2 = ferrite_library_import_local_path_json(
+        store,
+        "https://cdn.example.com/Concert.2026.1080p.m3u8",
+        "Live Concert HLS"
+    );
+    assert(mitem2 != NULL && strstr(mitem2, "Live Concert HLS") != NULL);
+    ferrite_string_free(mitem2);
+
+    char *msearch = ferrite_library_search_items_json(store, "Dune", 20);
+    assert(msearch != NULL && strstr(msearch, "Dune Part Two") != NULL);
+    ferrite_string_free(msearch);
+
+    assert(ferrite_library_set_favorite(store, 1, true) == 0);
 
     char *col = ferrite_collections_upsert_json(
         store,
@@ -186,6 +220,21 @@ int main(void) {
     );
     assert(col != NULL && strstr(col, "\"shuffleEnabled\":true") != NULL);
     ferrite_string_free(col);
+    assert(ferrite_collections_add_item(store, 1, "media", 1) == 0);
+    assert(ferrite_collections_remove_item(store, 1, "media", 1) == 0);
+
+    // Delete item 1, verify FTS5 cleanup, then clear remaining items
+    assert(ferrite_library_delete_item(store, 1) == 0);
+    char *msearch_after = ferrite_library_search_items_json(store, "Dune", 20);
+    assert(msearch_after != NULL && strcmp(msearch_after, "[]") == 0);
+    ferrite_string_free(msearch_after);
+
+    assert(ferrite_library_clear_items(store, 0) == 1);
+    char *mlist_empty = ferrite_library_list_items_json(store, NULL, 0, false, false, 50);
+    assert(mlist_empty != NULL && strcmp(mlist_empty, "[]") == 0);
+    ferrite_string_free(mlist_empty);
+
+    assert(ferrite_collections_delete(store, 1) == 0);
 
     assert(ferrite_parental_set_pin(store, "1234") == 0);
     assert(ferrite_parental_verify_pin(store, "1234") == true);
@@ -206,7 +255,7 @@ int main(void) {
 
     ferrite_store_free(store);
 
-    // 2. Phase 3: Probe Routing (MPEG-TS, HLS, HTTP-FLV, UDP/RTP) + HLS HDR Variant & Subtitle Rendition Selection
+    // 2. Phase 3: Probe Routing + HLS Variant Discovery & Resolution Cap (Auto=0 vs 1080p vs 720p)
     assert(ferrite_probe_stream("http://x.test/live.ts", NULL, NULL, 0) == FERRITE_ROUTE_RUST_MPEG_TS);
     assert(ferrite_probe_stream("https://x.test/live.m3u8", NULL, NULL, 0) == FERRITE_ROUTE_RUST_HLS);
     assert(ferrite_probe_stream("https://x.test/live.flv", NULL, NULL, 0) == FERRITE_ROUTE_RUST_FLV);
@@ -217,20 +266,46 @@ int main(void) {
     const char *master_hls =
         "#EXTM3U\n"
         "#EXT-X-MEDIA:TYPE=SUBTITLES,GROUP-ID=\"subs\",NAME=\"English\",LANGUAGE=\"en\",DEFAULT=YES,URI=\"subs_en.m3u8\"\n"
+        "#EXT-X-STREAM-INF:BANDWIDTH=2800000,RESOLUTION=1280x720,VIDEO-RANGE=SDR,CODECS=\"avc1.64001f,mp4a.40.2\",SUBTITLES=\"subs\"\n"
+        "720p.m3u8\n"
+        "#EXT-X-STREAM-INF:BANDWIDTH=5500000,RESOLUTION=1920x1080,VIDEO-RANGE=SDR,CODECS=\"avc1.640028,mp4a.40.2\",SUBTITLES=\"subs\"\n"
+        "1080p.m3u8\n"
         "#EXT-X-STREAM-INF:BANDWIDTH=8000000,RESOLUTION=3840x2160,VIDEO-RANGE=HLG,CODECS=\"hvc1.2.4.L150.B0,ec-3\",SUBTITLES=\"subs\"\n"
         "hlg.m3u8\n"
         "#EXT-X-STREAM-INF:BANDWIDTH=12000000,RESOLUTION=3840x2160,VIDEO-RANGE=PQ,CODECS=\"hvc1.2.4.L153.B0,ec-3\",SUPPLEMENTAL-CODECS=\"dvh1.08.07/db4h\",SUBTITLES=\"subs\"\n"
         "dovi.m3u8\n";
-    char *hlg_sel = ferrite_hls_session_ingest_with_hdr_json(hls, "https://x.test/master.m3u8", master_hls, 0, "hlg");
-    assert(hlg_sel != NULL && strstr(hlg_sel, "hlg.m3u8") != NULL && strstr(hlg_sel, "\"videoRange\":\"HLG\"") != NULL);
-    ferrite_string_free(hlg_sel);
+
+    char *variants_json = ferrite_hls_parse_variants_json("https://x.test/master.m3u8", master_hls);
+    assert(variants_json != NULL);
+    assert(strstr(variants_json, "\"height\":2160") != NULL);
+    assert(strstr(variants_json, "\"height\":1080") != NULL);
+    assert(strstr(variants_json, "\"height\":720") != NULL);
+    ferrite_string_free(variants_json);
+
+    char *auto_sel = ferrite_hls_session_ingest_with_options_json(
+        hls, "https://x.test/master.m3u8", master_hls, 0, 0, "hlg"
+    );
+    assert(auto_sel != NULL && strstr(auto_sel, "hlg.m3u8") != NULL && strstr(auto_sel, "\"height\":2160") != NULL);
+    ferrite_string_free(auto_sel);
+
+    char *cap_1080 = ferrite_hls_session_ingest_with_options_json(
+        hls, "https://x.test/master.m3u8", master_hls, 0, 1080, "auto"
+    );
+    assert(cap_1080 != NULL && strstr(cap_1080, "1080p.m3u8") != NULL && strstr(cap_1080, "\"height\":1080") != NULL);
+    ferrite_string_free(cap_1080);
+
+    char *cap_720 = ferrite_hls_session_ingest_with_options_json(
+        hls, "https://x.test/master.m3u8", master_hls, 0, 720, "auto"
+    );
+    assert(cap_720 != NULL && strstr(cap_720, "720p.m3u8") != NULL && strstr(cap_720, "\"height\":720") != NULL);
+    ferrite_string_free(cap_720);
 
     char *hls_subs = ferrite_hls_parse_subtitles_json("https://x.test/master.m3u8", master_hls);
     assert(hls_subs != NULL && strstr(hls_subs, "https://x.test/subs_en.m3u8") != NULL);
     ferrite_string_free(hls_subs);
     ferrite_hls_session_free(hls);
 
-    // 3. Phase 3: HTTP-FLV Push Session -> Zero-Copy Audio Format + Sample Callbacks + Subtitles
+    // 3. Phase 3: HTTP-FLV Push Session -> Zero-Copy Audio Callbacks + Format Stats + Subtitles
     FerriteMediaCallbacks cbs;
     memset(&cbs, 0, sizeof(cbs));
     cbs.on_audio_format = on_afmt;
@@ -252,6 +327,12 @@ int main(void) {
 
     assert(ferrite_media_session_push(ms, flv_bytes, sizeof(flv_bytes)) == 0);
     assert(g_audio_formats == 1 && g_audio_samples == 1);
+
+    char *fmt_stats = ferrite_media_session_format_stats_json(ms, "auto");
+    assert(fmt_stats != NULL);
+    assert(strstr(fmt_stats, "\"incomingAudioCodec\":\"AAC-LC\"") != NULL);
+    assert(strstr(fmt_stats, "\"playbackFormat\":") != NULL);
+    ferrite_string_free(fmt_stats);
 
     char *tracks_json = ferrite_media_session_audio_tracks_json(ms);
     assert(tracks_json != NULL && strstr(tracks_json, "\"selectedIndex\":0") != NULL);
@@ -275,6 +356,6 @@ int main(void) {
     assert(strstr(caps, "\"dolbyVisionPolicy\"") != NULL);
     ferrite_string_free(caps);
 
-    printf("All Ferrite C-ABI verifications (Catalog, MCP, HDR, Audio, Subtitles, Smart Routing, Cast, Capabilities) passed!\n");
+    printf("All Ferrite C-ABI verifications (Catalog, M3U8 Filters, M3U8 Resolution Cap, Library Delete, Format Stats, MCP, HDR, Audio, Subtitles, Smart Routing, Cast, Capabilities) passed!\n");
     return 0;
 }

@@ -22,21 +22,27 @@ pub use containers::{
     classify_media_path_or_magic, detect_disc_encryption, extract_extension,
     inspect_container_bytes, inspect_container_with_symphonia, inspect_ebml_mkv,
     inspect_isobmff_mp4, is_audio_extension, is_iso_or_udf_magic, is_media_extension,
-    is_mpeg_ps_vob_css_scrambled, is_subtitle_extension, is_video_extension, parse_strm_pointer,
-    resolve_disc_folder, resolve_unencrypted_disc_title, ChapterMarker, ContainerMetadata,
-    ContainerTrack, DiscEncryptionStatus, MediaFileInspection, MediaStreamKind, StrmPointer,
-    AUDIO_EXTENSIONS, SUBTITLE_EXTENSIONS, VIDEO_EXTENSIONS, VVC_ENABLED,
+    is_mpeg_ps_vob_css_scrambled, is_playlist_extension, is_subtitle_extension,
+    is_video_extension, parse_strm_pointer, resolve_disc_folder, resolve_unencrypted_disc_title,
+    ChapterMarker, ContainerMetadata, ContainerTrack, DiscEncryptionStatus, MediaFileInspection,
+    MediaStreamKind, StrmPointer, AUDIO_EXTENSIONS, PLAYLIST_EXTENSIONS, SUBTITLE_EXTENSIONS,
+    VIDEO_EXTENSIONS, VVC_ENABLED,
 };
 pub use flv::FlvDemuxer;
 pub use hls::{
-    parse_hls_manifest, parse_hls_subtitle_renditions, resolve_relative_url, select_best_variant,
-    select_best_variant_with_hdr, HdrPreference, HlsLiveTracker, HlsManifest, HlsMediaPlaylist,
-    HlsSegment, HlsSubtitleRendition, HlsVariant,
+    list_hls_resolutions, list_hls_resolutions_from_manifest, parse_hls_manifest,
+    parse_hls_subtitle_renditions, resolve_relative_url, select_best_variant,
+    select_best_variant_with_hdr, select_best_variant_with_options, HdrPreference, HlsLiveTracker,
+    HlsManifest, HlsMediaPlaylist, HlsResolutionOption, HlsSegment, HlsSubtitleRendition,
+    HlsVariant,
 };
 pub use mpv_backend::{
     requires_ffmpeg_fallback_for_path, MpvConfig, MpvRuntimeEngine, MpvTelemetrySnapshot,
 };
-pub use pipeline::{LiveRateController, PipelineEvent, TsMediaSession};
+pub use pipeline::{
+    describe_stream_and_playback_formats, LiveRateController, PipelineEvent,
+    StreamFormatStats, TsMediaSession,
+};
 pub use probe::{detect_mpeg_ts_sync, probe_stream, ContainerFormat, EngineRoute, FallbackReason};
 pub use rtp_udp::{
     unpack_rtp_payload, IpFamilyPreference, RtpReorderBuffer, RtpReorderStats, UdpEndpoint,

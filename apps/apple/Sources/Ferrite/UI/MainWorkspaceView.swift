@@ -4,6 +4,12 @@
 import CoreMedia
 import SwiftUI
 
+/// Primary Apple Liquid Glass Workspace (`macOS 14+`, `iOS 17+`, `iPadOS 17+`):
+/// - Floating Liquid Glass navigation capsule bar with dedicated **Video** tab separate from **Live TV**
+/// - User-resizable sidebar & channel list columns with `LiquidGlassVerticalSplitter`
+/// - M3U8 / HLS / MPEG-TS / UDP / Catch-up / Multi-Line filter chips
+/// - M3U8 variant resolution menu (`Auto` default)
+/// - Explicit **Full Screen** and **Exit Full Screen** player buttons (never hijacks OS window maximize)
 public struct MainWorkspaceView: View {
     @Bindable public var viewModel: AppViewModel
     @Environment(\.scenePhase) private var scenePhase
@@ -12,6 +18,7 @@ public struct MainWorkspaceView: View {
     #endif
     @State private var mobileActivePane: MobilePane = .channels
     @State private var showMobileControlsOverlay: Bool = true
+    @State private var isSidebarCollapsed: Bool = false
 
     private enum MobilePane: String, CaseIterable, Identifiable {
         case channels = "Channels"
@@ -35,41 +42,26 @@ public struct MainWorkspaceView: View {
     public var body: some View {
         VStack(spacing: 0) {
             if viewModel.isVideoFullscreen {
-                playerStageColumn
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-                    .ignoresSafeArea()
+                Group {
+                    if viewModel.universal.activeTab == .video || viewModel.primaryPlayer.isVodPlayback {
+                        VideoPlayerTabView(viewModel: viewModel)
+                    } else {
+                        playerStageColumn
+                    }
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .ignoresSafeArea()
             } else {
                 if !isCompactPhoneLayout {
-                    HStack(spacing: 6) {
-                        ForEach(WorkspaceTab.allCases) { tab in
-                            Button {
-                                viewModel.universal.activeTab = tab
-                            } label: {
-                                Label(tab.rawValue, systemImage: tab.systemImage)
-                                    .font(.subheadline.weight(viewModel.universal.activeTab == tab ? .semibold : .regular))
-                                    .padding(.horizontal, 12)
-                                    .padding(.vertical, 6)
-                                    .background(
-                                        viewModel.universal.activeTab == tab
-                                            ? viewModel.universal.accentPalette.color.opacity(0.22)
-                                            : Color.clear,
-                                        in: RoundedRectangle(cornerRadius: 8)
-                                    )
-                            }
-                            .buttonStyle(.plain)
-                        }
-                        Spacer()
-                    }
-                    .padding(.horizontal, 12)
-                    .padding(.vertical, 6)
-                    .ferriteBarBackground()
-                    Divider()
+                    liquidGlassTopTabHeader
                 }
 
                 Group {
                     switch viewModel.universal.activeTab {
                     case .library:
                         MediaLibraryView(viewModel: viewModel)
+                    case .video:
+                        VideoPlayerTabView(viewModel: viewModel)
                     case .tvGuide:
                         TVGuideGridView(viewModel: viewModel)
                     case .shares:
@@ -82,31 +74,14 @@ public struct MainWorkspaceView: View {
                         if isCompactPhoneLayout {
                             compactPhoneWorkspace
                         } else {
-                            splitDesktopAndTabletWorkspace
+                            resizableDesktopAndTabletWorkspace
                         }
                     }
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
 
                 if isCompactPhoneLayout {
-                    Divider()
-                    HStack(spacing: 0) {
-                        ForEach(WorkspaceTab.allCases) { tab in
-                            Button {
-                                viewModel.universal.activeTab = tab
-                            } label: {
-                                VStack(spacing: 2) {
-                                    Image(systemName: tab.systemImage).font(.callout)
-                                    Text(tab.rawValue).font(.system(size: 9)).lineLimit(1)
-                                }
-                                .frame(maxWidth: .infinity)
-                                .padding(.vertical, 6)
-                                .foregroundStyle(viewModel.universal.activeTab == tab ? viewModel.universal.accentPalette.color : .secondary)
-                            }
-                            .buttonStyle(.plain)
-                        }
-                    }
-                    .ferriteBarBackground()
+                    liquidGlassCompactBottomBar
                 }
             }
         }
@@ -138,31 +113,182 @@ public struct MainWorkspaceView: View {
         }
     }
 
-    // MARK: - Desktop (macOS) & Tablet (iPadOS) 3-Column Workspace
+    // MARK: - Liquid Glass Floating Navigation Bars
+
+    private var liquidGlassTopTabHeader: some View {
+        HStack(spacing: 10) {
+            if viewModel.universal.activeTab == .liveTV {
+                Button {
+                    withAnimation(.spring(response: 0.25, dampingFraction: 0.84)) {
+                        isSidebarCollapsed.toggle()
+                    }
+                } label: {
+                    Image(systemName: "sidebar.left")
+                        .font(.callout.weight(.semibold))
+                        .padding(7)
+                }
+                .buttonStyle(.plain)
+                .liquidGlassCapsule()
+                .help(isSidebarCollapsed ? "Show Resizable Sidebar" : "Hide Resizable Sidebar")
+            }
+
+            HStack(spacing: 4) {
+                ForEach(WorkspaceTab.allCases) { tab in
+                    let isSelected = viewModel.universal.activeTab == tab
+                    Button {
+                        withAnimation(.spring(response: 0.24, dampingFraction: 0.86)) {
+                            viewModel.universal.activeTab = tab
+                        }
+                    } label: {
+                        HStack(spacing: 6) {
+                            Image(systemName: tab.systemImage)
+                                .font(.caption.weight(.semibold))
+                            Text(tab.rawValue)
+                                .font(.subheadline.weight(isSelected ? .semibold : .medium))
+                            if tab == .video && viewModel.primaryPlayer.isVodPlayback && viewModel.primaryPlayer.isPlaying {
+                                Circle()
+                                    .fill(viewModel.universal.accentPalette.color)
+                                    .frame(width: 6, height: 6)
+                            }
+                        }
+                        .padding(.horizontal, 13)
+                        .padding(.vertical, 6)
+                        .foregroundStyle(isSelected ? viewModel.universal.accentPalette.color : .primary.opacity(0.84))
+                        .background {
+                            if isSelected {
+                                Capsule(style: .continuous)
+                                    .fill(viewModel.universal.accentPalette.color.opacity(0.20))
+                                    .overlay(
+                                        Capsule(style: .continuous)
+                                            .strokeBorder(viewModel.universal.accentPalette.color.opacity(0.45), lineWidth: 0.8)
+                                    )
+                            }
+                        }
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+            .padding(4)
+            .liquidGlassCapsule(interactive: false)
+
+            Spacer()
+
+            if viewModel.universal.activeTab == .liveTV {
+                HStack(spacing: 8) {
+                    Button {
+                        viewModel.isShowingImportSheet = true
+                    } label: {
+                        Label("Add Source", systemImage: "plus")
+                            .font(.caption.weight(.semibold))
+                            .padding(.horizontal, 10)
+                            .padding(.vertical, 6)
+                    }
+                    .buttonStyle(.plain)
+                    .liquidGlassCapsule()
+
+                    Button {
+                        viewModel.toggleMultiView()
+                    } label: {
+                        Image(systemName: viewModel.isMultiViewEnabled ? "square.grid.2x2.fill" : "square.grid.2x2")
+                            .font(.callout)
+                            .padding(7)
+                    }
+                    .buttonStyle(.plain)
+                    .liquidGlassCapsule(tint: viewModel.isMultiViewEnabled ? viewModel.universal.accentPalette.color : nil)
+                    .help("Toggle 4-Stream Multi-View Grid")
+
+                    Button {
+                        viewModel.isShowingEPGInspector.toggle()
+                    } label: {
+                        Image(systemName: "sidebar.right")
+                            .font(.callout)
+                            .padding(7)
+                    }
+                    .buttonStyle(.plain)
+                    .liquidGlassCapsule(tint: viewModel.isShowingEPGInspector ? viewModel.universal.accentPalette.color : nil)
+                    .help("Toggle Programme Guide & Catch-up Inspector")
+                }
+            }
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 8)
+        .ferriteBarBackground()
+    }
+
+    private var liquidGlassCompactBottomBar: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 6) {
+                ForEach(WorkspaceTab.allCases) { tab in
+                    let isSelected = viewModel.universal.activeTab == tab
+                    Button {
+                        viewModel.universal.activeTab = tab
+                    } label: {
+                        VStack(spacing: 2) {
+                            Image(systemName: tab.systemImage).font(.callout)
+                            Text(tab.rawValue).font(.system(size: 9.5, weight: isSelected ? .semibold : .regular)).lineLimit(1)
+                        }
+                        .padding(.horizontal, 11)
+                        .padding(.vertical, 6)
+                        .foregroundStyle(isSelected ? viewModel.universal.accentPalette.color : .secondary)
+                        .background(
+                            isSelected ? viewModel.universal.accentPalette.color.opacity(0.18) : Color.clear,
+                            in: Capsule(style: .continuous)
+                        )
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 6)
+        }
+        .ferriteBarBackground()
+    }
+
+    // MARK: - Resizable Desktop (macOS) & Tablet (iPadOS) 3-Column Live TV Workspace
 
     @ViewBuilder
-    private var splitDesktopAndTabletWorkspace: some View {
-        let split = NavigationSplitView {
-            sidebarColumn
-                .navigationSplitViewColumnWidth(min: 190, ideal: 220, max: 280)
-        } content: {
+    private var resizableDesktopAndTabletWorkspace: some View {
+        let workspace = HStack(spacing: 0) {
+            #if !os(tvOS)
+            if !isSidebarCollapsed {
+                sidebarColumn
+                    .frame(width: viewModel.sidebarWidth)
+                LiquidGlassVerticalSplitter(
+                    width: $viewModel.sidebarWidth,
+                    minWidth: 180,
+                    maxWidth: 420,
+                    defaultWidth: 240
+                ) { committed in
+                    viewModel.persistSidebarWidth(committed)
+                }
+            }
+
             channelListColumn
-                .navigationSplitViewColumnWidth(min: 270, ideal: 330, max: 440)
-        } detail: {
+                .frame(width: viewModel.channelListWidth)
+
+            LiquidGlassVerticalSplitter(
+                width: $viewModel.channelListWidth,
+                minWidth: 260,
+                maxWidth: 480,
+                defaultWidth: 330
+            )
+            #endif
+
             playerStageColumn
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
 
         #if !os(tvOS)
-        split.inspector(isPresented: $viewModel.isShowingEPGInspector) {
+        workspace.inspector(isPresented: $viewModel.isShowingEPGInspector) {
             EPGInspectorView(viewModel: viewModel)
                 .inspectorColumnWidth(min: 290, ideal: 340, max: 460)
         }
         #else
-        split
+        workspace
         #endif
     }
 
-    // MARK: - Compact iPhone Layout (16:9 Docked Stage + Swipe-to-Zap + Tabbed Browser)
+    // MARK: - Compact iPhone Layout
 
     private var compactPhoneWorkspace: some View {
         VStack(spacing: 0) {
@@ -234,7 +360,6 @@ public struct MainWorkspaceView: View {
                 DragGesture(minimumDistance: 36)
                     .onEnded { value in
                         if abs(value.translation.height) > abs(value.translation.width) {
-                            // Vertical swipe on video stage zaps channels quickly on iPhone
                             viewModel.zapRelative(delta: value.translation.height < 0 ? 1 : -1)
                         }
                     }
@@ -261,13 +386,7 @@ public struct MainWorkspaceView: View {
 
             switch mobileActivePane {
             case .channels:
-                NavigationStack {
-                    channelListColumn
-                        .navigationTitle("Channels")
-                        #if os(iOS)
-                        .navigationBarTitleDisplayMode(.inline)
-                        #endif
-                }
+                channelListColumn
             case .groups:
                 sidebarColumn
             case .guide:
@@ -298,6 +417,8 @@ public struct MainWorkspaceView: View {
                 .foregroundStyle(.red)
             }
 
+            liveHlsResolutionCompactMenu
+
             Button {
                 viewModel.player.setSubtitlesEnabled(!viewModel.player.subtitlesEnabled, persistIn: viewModel.catalog)
             } label: {
@@ -311,30 +432,17 @@ public struct MainWorkspaceView: View {
             }
 
             Button {
-                viewModel.toggleMultiView()
-            } label: {
-                Image(systemName: viewModel.isMultiViewEnabled ? "square.grid.2x2.fill" : "square.grid.2x2")
-            }
-
-            if viewModel.player.diagnostics.activeEngine == .rustSampleBuffer
-                && !viewModel.player.diagnostics.usingMetalDeinterlacer
-                && !viewModel.isMultiViewEnabled
-            {
-                Button {
-                    viewModel.player.togglePiP()
-                } label: {
-                    Image(systemName: "pip.enter")
-                }
-            }
-
-            Button {
                 viewModel.player.showDiagnosticsHUD.toggle()
             } label: {
                 Image(systemName: "waveform.path.ecg.rectangle")
             }
 
             Button {
-                viewModel.toggleVideoFullscreen()
+                if viewModel.isVideoFullscreen {
+                    viewModel.exitVideoFullscreen()
+                } else {
+                    viewModel.enterVideoFullscreen()
+                }
             } label: {
                 Image(systemName: viewModel.isVideoFullscreen
                     ? "arrow.down.right.and.arrow.up.left"
@@ -344,10 +452,10 @@ public struct MainWorkspaceView: View {
         .foregroundStyle(.white)
         .padding(.horizontal, 12)
         .padding(.vertical, 8)
-        .background(.ultraThinMaterial, in: Capsule())
+        .liquidGlassCapsule()
     }
 
-    // MARK: - Column 1: Groups & Playlists Sidebar
+    // MARK: - Column 1: Resizable Groups & Playlists Sidebar
 
     private var sidebarColumn: some View {
         List(selection: Binding(
@@ -362,7 +470,7 @@ public struct MainWorkspaceView: View {
                 }
             }
         )) {
-            Section("Library") {
+            Section("Live Catalog") {
                 Label("All Channels", systemImage: "tv")
                     .tag(SidebarFilter.allChannels)
                 Label("Favorites", systemImage: "star.fill")
@@ -429,65 +537,94 @@ public struct MainWorkspaceView: View {
                 }
             }
         }
-        .toolbar {
-            ToolbarItemGroup(placement: .primaryAction) {
-                Button {
-                    viewModel.isShowingImportSheet = true
-                } label: {
-                    Label("Add Source", systemImage: "plus")
-                }
-                .help("Add M3U Playlist or Xtream Codes Account")
-
-                Button {
-                    viewModel.toggleMultiView()
-                } label: {
-                    Label("Multi-View", systemImage: viewModel.isMultiViewEnabled ? "square.grid.2x2.fill" : "square.grid.2x2")
-                }
-                .help("Toggle 4-Stream Multi-View Grid")
-
-                Button {
-                    viewModel.isShowingEPGInspector.toggle()
-                } label: {
-                    Label("Guide", systemImage: "sidebar.right")
-                }
-                .help("Toggle Programme Guide & Catch-up Inspector")
-            }
-        }
+        .listStyle(.sidebar)
     }
 
-    // MARK: - Column 2: FTS5 Channel List with Hardware CGImage Snapshots & Now Playing
+    // MARK: - Column 2: Searchable & M3U8-Filterable Channel List
 
     private var channelListColumn: some View {
-        List(viewModel.channels) { channel in
-            channelRow(channel)
-        }
-        .searchable(
-            text: Binding(
-                get: { viewModel.searchQuery },
-                set: { q in
-                    viewModel.searchQuery = q
-                    viewModel.reloadChannels()
+        VStack(spacing: 0) {
+            // Search box + M3U8 / Protocol Filter Chips
+            VStack(spacing: 8) {
+                HStack(spacing: 8) {
+                    Image(systemName: "magnifyingglass")
+                        .foregroundStyle(.secondary)
+                        .font(.caption)
+                    TextField(
+                        "Search channels & groups…",
+                        text: Binding(
+                            get: { viewModel.searchQuery },
+                            set: { q in
+                                viewModel.searchQuery = q
+                                viewModel.reloadChannels()
+                            }
+                        )
+                    )
+                    .textFieldStyle(.plain)
+                    if !viewModel.searchQuery.isEmpty {
+                        Button {
+                            viewModel.searchQuery = ""
+                            viewModel.reloadChannels()
+                        } label: {
+                            Image(systemName: "xmark.circle.fill")
+                                .foregroundStyle(.secondary)
+                        }
+                        .buttonStyle(.plain)
+                    }
                 }
-            ),
-            prompt: "Search channels & groups (FTS5)…"
-        )
-        .overlay {
-            if viewModel.channels.isEmpty {
-                ContentUnavailableView {
-                    Label(
-                        viewModel.playlists.isEmpty ? "No IPTV Sources Loaded" : "No Matching Channels",
-                        systemImage: "tv.slash"
-                    )
-                } description: {
-                    Text(
-                        viewModel.playlists.isEmpty
-                            ? "Add an M3U playlist or Xtream Codes account to start watching."
-                            : "Try another group or clear your search filter."
-                    )
-                } actions: {
-                    if viewModel.playlists.isEmpty {
-                        Button("Add IPTV Source…") {
-                            viewModel.isShowingImportSheet = true
+                .padding(.horizontal, 10)
+                .padding(.vertical, 6)
+                .liquidGlassCapsule(interactive: false)
+
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 6) {
+                        ForEach(StreamProtocolFilter.allCases) { filt in
+                            LiquidGlassChip(
+                                title: filt.rawValue,
+                                systemImage: filt.systemImage,
+                                isSelected: viewModel.streamFilter == filt,
+                                accent: viewModel.universal.accentPalette.color
+                            ) {
+                                viewModel.streamFilter = filt
+                                viewModel.reloadChannels()
+                            }
+                        }
+                    }
+                }
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 8)
+
+            Divider().opacity(0.25)
+
+            List(viewModel.channels) { channel in
+                channelRow(channel)
+            }
+            .listStyle(.plain)
+            .overlay {
+                if viewModel.channels.isEmpty {
+                    ContentUnavailableView {
+                        Label(
+                            viewModel.playlists.isEmpty ? "No IPTV Sources Loaded" : "No Matching Channels",
+                            systemImage: "tv.slash"
+                        )
+                    } description: {
+                        Text(
+                            viewModel.playlists.isEmpty
+                                ? "Add an M3U / M3U8 playlist or Xtream Codes account to start watching."
+                                : "Try another group, switch M3U8 filter to All, or clear your search."
+                        )
+                    } actions: {
+                        if viewModel.playlists.isEmpty {
+                            Button("Add IPTV / M3U8 Source…") {
+                                viewModel.isShowingImportSheet = true
+                            }
+                        } else if viewModel.streamFilter != .all || !viewModel.searchQuery.isEmpty {
+                            Button("Reset Filters") {
+                                viewModel.streamFilter = .all
+                                viewModel.searchQuery = ""
+                                viewModel.reloadChannels()
+                            }
                         }
                     }
                 }
@@ -497,9 +634,10 @@ public struct MainWorkspaceView: View {
 
     @ViewBuilder
     private func channelRow(_ channel: ChannelRecord) -> some View {
-        let isCurrent = viewModel.player.currentChannel?.id == channel.id
+        let isCurrent = !viewModel.primaryPlayer.isVodPlayback && viewModel.player.currentChannel?.id == channel.id
         let nowItem = viewModel.nowPlayingByChannel[channel.id]
         let snapshotCG = viewModel.snapshots.thumbnails[channel.id]
+        let isM3u8 = channel.activeUrl.lowercased().contains(".m3u8") || channel.activeUrl.lowercased().contains("output=hls")
 
         let button = Button {
             viewModel.selectChannel(channel)
@@ -510,9 +648,9 @@ public struct MainWorkspaceView: View {
                         .resizable()
                         .aspectRatio(16.0 / 9.0, contentMode: .fill)
                         .frame(width: 56, height: 32)
-                        .clipShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
+                        .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
                         .overlay(
-                            RoundedRectangle(cornerRadius: 5, style: .continuous)
+                            RoundedRectangle(cornerRadius: 6, style: .continuous)
                                 .strokeBorder(isCurrent ? Color.accentColor : .white.opacity(0.15), lineWidth: 1)
                         )
                 } else {
@@ -526,6 +664,15 @@ public struct MainWorkspaceView: View {
                         Text(channel.name)
                             .font(.body.weight(isCurrent ? .semibold : .regular))
                             .lineLimit(1)
+
+                        if isM3u8 {
+                            Text("HLS")
+                                .font(.system(size: 8.5, weight: .bold, design: .monospaced))
+                                .padding(.horizontal, 4)
+                                .padding(.vertical, 1)
+                                .background(Color.teal.opacity(0.22), in: Capsule())
+                                .foregroundStyle(.teal)
+                        }
 
                         if channel.hasCatchup {
                             Image(systemName: "clock.arrow.circlepath")
@@ -596,7 +743,7 @@ public struct MainWorkspaceView: View {
         #endif
     }
 
-    // MARK: - Column 3: Hybrid Hardware Video Stage & OSD
+    // MARK: - Column 3: Live TV Hybrid Video Stage & Liquid Glass OSD
 
     private var playerStageColumn: some View {
         ZStack {
@@ -631,19 +778,34 @@ public struct MainWorkspaceView: View {
                     }
                 }
                 .padding(20)
-                .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 14))
+                .frame(maxWidth: 420)
+                .liquidGlassCard(cornerRadius: 18)
             }
 
-            if viewModel.player.showDiagnosticsHUD && viewModel.player.diagnostics.activeEngine != .idle {
-                VStack {
-                    HStack {
-                        Spacer()
-                        DiagnosticsHUDView(diagnostics: viewModel.player.diagnostics)
+            // Top Overlay: Explicit Exit Full Screen Pill (left) + Compact Wrapping Statistics HUD (right)
+            VStack {
+                HStack(alignment: .top) {
+                    if viewModel.isVideoFullscreen {
+                        Button {
+                            viewModel.exitVideoFullscreen()
+                        } label: {
+                            Label("Exit Full Screen", systemImage: "arrow.down.right.and.arrow.up.left")
+                                .font(.callout.weight(.semibold))
+                                .padding(.horizontal, 14)
+                                .padding(.vertical, 8)
+                        }
+                        .buttonStyle(.plain)
+                        .foregroundStyle(.white)
+                        .liquidGlassCapsule(tint: viewModel.universal.accentPalette.color)
                     }
                     Spacer()
+                    if viewModel.player.showDiagnosticsHUD && viewModel.player.diagnostics.activeEngine != .idle {
+                        DiagnosticsHUDView(diagnostics: viewModel.player.diagnostics)
+                    }
                 }
-                .padding(16)
+                Spacer()
             }
+            .padding(16)
 
             if viewModel.player.subtitlesEnabled && !viewModel.player.activeSubtitleText.isEmpty && !viewModel.isMultiViewEnabled {
                 VStack {
@@ -667,52 +829,7 @@ public struct MainWorkspaceView: View {
                 }
             }
 
-            if let seg = viewModel.universal.activeSkipSegments,
-               let endMs = seg.introEndMs,
-               viewModel.universal.skipIntroMode != .off,
-               !viewModel.isMultiViewEnabled
-            {
-                VStack {
-                    Spacer()
-                    HStack {
-                        Spacer()
-                        Button {
-                            let target = CMTime(value: endMs, timescale: 1000)
-                            viewModel.primaryPlayer.avEngine.player.seek(to: target)
-                            viewModel.universal.activeSkipSegments = nil
-                        } label: {
-                            Label("Skip Intro", systemImage: "forward.end.fill")
-                                .font(.subheadline.bold())
-                                .padding(.horizontal, 14)
-                                .padding(.vertical, 8)
-                        }
-                        .buttonStyle(.borderedProminent)
-                        .padding(.trailing, 20)
-                        .padding(.bottom, 82)
-                    }
-                }
-            }
-
-            if viewModel.isVideoFullscreen {
-                VStack {
-                    HStack {
-                        Button {
-                            viewModel.exitVideoFullscreen()
-                        } label: {
-                            Label("Exit Full Screen", systemImage: "arrow.down.right.and.arrow.up.left")
-                                .font(.callout.weight(.semibold))
-                                .padding(.horizontal, 12)
-                                .padding(.vertical, 6)
-                        }
-                        .buttonStyle(.borderedProminent)
-                        Spacer()
-                    }
-                    Spacer()
-                }
-                .padding(18)
-            }
-
-            if let current = viewModel.player.currentChannel {
+            if let current = viewModel.player.currentChannel, !viewModel.primaryPlayer.isVodPlayback {
                 VStack {
                     Spacer()
                     controlBar(for: current)
@@ -725,37 +842,106 @@ public struct MainWorkspaceView: View {
 
     @ViewBuilder
     private var singleVideoStage: some View {
-        switch viewModel.primaryPlayer.diagnostics.activeEngine {
-        case .rustSampleBuffer:
-            if viewModel.primaryPlayer.diagnostics.usingMetalDeinterlacer {
-                MetalVideoLayerView(metalLayer: viewModel.primaryPlayer.rustEngine.metalDeinterlacer.metalLayer)
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-                    .ignoresSafeArea()
-            } else {
-                RustSampleBufferLayerView(displayLayer: viewModel.primaryPlayer.rustEngine.displayLayer)
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-                    .ignoresSafeArea()
-            }
-        case .avPlayer:
-            AVPlayerContainerView(player: viewModel.primaryPlayer.avEngine.player)
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .ignoresSafeArea()
-        case .idle:
-            VStack(spacing: 12) {
-                Image(systemName: "play.tv")
-                    .font(.system(size: 48))
-                    .foregroundStyle(.white.opacity(0.35))
-                Text("Select a channel to start playback")
+        if viewModel.primaryPlayer.isVodPlayback {
+            VStack(spacing: 14) {
+                Image(systemName: "play.rectangle.fill")
+                    .font(.system(size: 46))
+                    .foregroundStyle(viewModel.universal.accentPalette.color)
+                Text("Video is playing in the dedicated Video tab")
                     .font(.headline)
-                    .foregroundStyle(.white.opacity(0.6))
-                Text("HTTP-TS · HLS · HTTP-FLV · IPv4/IPv6 UDP/RTP → HW/SW CoreMedia EDR / Metal 1080i → AirPlay / DLNA / Cast")
-                    .font(.caption)
-                    .foregroundStyle(.white.opacity(0.38))
-                    .multilineTextAlignment(.center)
-                    .padding(.horizontal, 16)
+                    .foregroundStyle(.white.opacity(0.88))
+                HStack(spacing: 12) {
+                    Button("Switch to Video Tab") {
+                        viewModel.universal.activeTab = .video
+                    }
+                    .buttonStyle(.borderedProminent)
+                    if let firstCh = viewModel.channels.first {
+                        Button("Play Live TV Here") {
+                            viewModel.selectChannel(firstCh)
+                        }
+                        .buttonStyle(.bordered)
+                    }
+                }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
+        } else {
+            switch viewModel.primaryPlayer.diagnostics.activeEngine {
+            case .rustSampleBuffer:
+                if viewModel.primaryPlayer.diagnostics.usingMetalDeinterlacer {
+                    MetalVideoLayerView(metalLayer: viewModel.primaryPlayer.rustEngine.metalDeinterlacer.metalLayer)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        .ignoresSafeArea()
+                } else {
+                    RustSampleBufferLayerView(displayLayer: viewModel.primaryPlayer.rustEngine.displayLayer)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        .ignoresSafeArea()
+                }
+            case .avPlayer:
+                AVPlayerContainerView(player: viewModel.primaryPlayer.avEngine.player)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .ignoresSafeArea()
+            case .idle:
+                VStack(spacing: 12) {
+                    Image(systemName: "play.tv")
+                        .font(.system(size: 48))
+                        .foregroundStyle(.white.opacity(0.35))
+                    Text("Select a Live TV channel to start broadcast playback")
+                        .font(.headline)
+                        .foregroundStyle(.white.opacity(0.62))
+                    Text("M3U8 HLS · MPEG-TS · HTTP-FLV · IPv4/IPv6 UDP/RTP → Liquid Glass CoreMedia EDR / Metal 1080i")
+                        .font(.caption)
+                        .foregroundStyle(.white.opacity(0.38))
+                        .multilineTextAlignment(.center)
+                        .padding(.horizontal, 16)
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            }
         }
+    }
+
+    private var liveHlsResolutionCompactMenu: some View {
+        let p = viewModel.player
+        let label = p.hlsMaxHeight <= 0 ? "Auto" : "\(p.hlsMaxHeight)p"
+        return Menu {
+            Button {
+                p.setHlsMaxHeight(0, persistIn: viewModel.catalog)
+            } label: {
+                HStack {
+                    Text("Auto (Default)")
+                    if p.hlsMaxHeight <= 0 { Image(systemName: "checkmark") }
+                }
+            }
+            Divider()
+            if !p.availableHlsVariants.isEmpty {
+                ForEach(p.availableHlsVariants) { opt in
+                    Button {
+                        p.setHlsMaxHeight(opt.height, persistIn: viewModel.catalog)
+                    } label: {
+                        HStack {
+                            Text(opt.displayTitle)
+                            if p.hlsMaxHeight == opt.height { Image(systemName: "checkmark") }
+                        }
+                    }
+                }
+            } else {
+                ForEach([2160, 1440, 1080, 720, 480, 360], id: \.self) { h in
+                    Button {
+                        p.setHlsMaxHeight(h, persistIn: viewModel.catalog)
+                    } label: {
+                        HStack {
+                            Text("\(h)p")
+                            if p.hlsMaxHeight == h { Image(systemName: "checkmark") }
+                        }
+                    }
+                }
+            }
+        } label: {
+            Label(label, systemImage: "sparkles.tv")
+                .font(.caption.weight(.semibold))
+        }
+        .ferriteCompactMenu()
+        .fixedSize()
+        .help("M3U8 Resolution (Default: Auto)")
     }
 
     private func controlBar(for channel: ChannelRecord) -> some View {
@@ -840,6 +1026,8 @@ public struct MainWorkspaceView: View {
 
             Spacer()
 
+            liveHlsResolutionCompactMenu
+
             if viewModel.player.availableRoutes.count > 1 {
                 let activeRouteTitle = viewModel.player.availableRoutes.indices.contains(viewModel.player.activeRouteIndex)
                     ? viewModel.player.availableRoutes[viewModel.player.activeRouteIndex].displayTitle
@@ -858,11 +1046,8 @@ public struct MainWorkspaceView: View {
                         }
                     }
                 } label: {
-                    Label(
-                        activeRouteTitle,
-                        systemImage: "arrow.triangle.branch"
-                    )
-                    .font(.caption)
+                    Label(activeRouteTitle, systemImage: "arrow.triangle.branch")
+                        .font(.caption)
                 }
                 .ferriteCompactMenu()
                 .fixedSize()
@@ -893,7 +1078,6 @@ public struct MainWorkspaceView: View {
                 .fixedSize()
             }
 
-            // Subtitles & Closed Captions Menu (Tracks, Delay, Quick Style & Preferences)
             Menu {
                 Button {
                     viewModel.player.selectSubtitleTrack(-1, persistIn: viewModel.catalog)
@@ -943,32 +1127,7 @@ public struct MainWorkspaceView: View {
                     viewModel.player.adjustSubtitleDelay(deltaMs: 0, reset: true, persistIn: viewModel.catalog)
                 }
                 Divider()
-                Menu("Color") {
-                    ForEach(SubtitleColorPreset.allCases) { preset in
-                        Button {
-                            viewModel.player.setSubtitleColor(preset.rawValue, persistIn: viewModel.catalog)
-                        } label: {
-                            Text(viewModel.player.subtitleColor == preset.rawValue ? "✓ \(preset.displayName)" : preset.displayName)
-                        }
-                    }
-                }
-                Menu("Style") {
-                    ForEach(SubtitleStylePreset.allCases) { style in
-                        Button {
-                            viewModel.player.setSubtitleStyle(style.rawValue, persistIn: viewModel.catalog)
-                        } label: {
-                            Text(viewModel.player.subtitleStyle == style.rawValue ? "✓ \(style.displayName)" : style.displayName)
-                        }
-                    }
-                }
-                Menu("Font Size") {
-                    Button("Small (0.85×)") { viewModel.player.setSubtitleScale(0.85, persistIn: viewModel.catalog) }
-                    Button("Standard (1.0×)") { viewModel.player.setSubtitleScale(1.0, persistIn: viewModel.catalog) }
-                    Button("Large (1.3×)") { viewModel.player.setSubtitleScale(1.3, persistIn: viewModel.catalog) }
-                    Button("Extra Large (1.6×)") { viewModel.player.setSubtitleScale(1.6, persistIn: viewModel.catalog) }
-                }
-                Divider()
-                Button("Customize Subtitles in Preferences…") {
+                Button("Customize Subtitles in Settings…") {
                     viewModel.exitVideoFullscreen()
                     viewModel.universal.activeTab = .settings
                 }
@@ -987,11 +1146,11 @@ public struct MainWorkspaceView: View {
                 ),
                 in: 0...1
             )
-            .frame(width: 72)
+            .frame(width: 70)
             #endif
 
             AirPlayRoutePickerButton()
-                .frame(width: 24, height: 24)
+                .frame(width: 22, height: 22)
                 .help("AirPlay 2 Route Picker")
 
             Button {
@@ -1004,62 +1163,38 @@ public struct MainWorkspaceView: View {
             .help("Cast via DLNA / AirPlay / Google Cast")
 
             Button {
-                viewModel.toggleMultiView()
-            } label: {
-                Image(systemName: viewModel.isMultiViewEnabled ? "square.grid.2x2.fill" : "square.grid.2x2")
-                    .foregroundStyle(viewModel.isMultiViewEnabled ? Color.accentColor : .primary)
-            }
-            .buttonStyle(.plain)
-            .help("Toggle Multi-View Grid")
-
-            Button {
-                viewModel.isShowingEPGInspector.toggle()
-            } label: {
-                Image(systemName: "list.bullet.rectangle")
-                    .foregroundStyle(viewModel.isShowingEPGInspector ? Color.accentColor : .primary)
-            }
-            .buttonStyle(.plain)
-            .help("Toggle Programme Guide & Catch-up")
-
-            if viewModel.player.diagnostics.activeEngine == .rustSampleBuffer
-                && !viewModel.player.diagnostics.usingMetalDeinterlacer
-                && !viewModel.isMultiViewEnabled
-            {
-                Button {
-                    viewModel.player.togglePiP()
-                } label: {
-                    Image(systemName: "pip.enter")
-                }
-                .buttonStyle(.plain)
-                .help("Picture in Picture")
-            }
-
-            Button {
                 viewModel.player.showDiagnosticsHUD.toggle()
             } label: {
                 Image(systemName: "waveform.path.ecg.rectangle")
                     .foregroundStyle(viewModel.player.showDiagnosticsHUD ? Color.accentColor : .primary)
             }
             .buttonStyle(.plain)
-            .help("Toggle Diagnostics HUD")
+            .help("Toggle Statistics Pane")
 
+            // Explicit Full Screen / Exit Full Screen Button
             Button {
-                viewModel.toggleVideoFullscreen()
+                if viewModel.isVideoFullscreen {
+                    viewModel.exitVideoFullscreen()
+                } else {
+                    viewModel.enterVideoFullscreen()
+                }
             } label: {
-                Image(systemName: viewModel.isVideoFullscreen
-                    ? "arrow.down.right.and.arrow.up.left"
-                    : "arrow.up.left.and.arrow.down.right")
-                    .foregroundStyle(viewModel.isVideoFullscreen ? Color.accentColor : .primary)
+                Label(
+                    viewModel.isVideoFullscreen ? "Exit Full Screen" : "Full Screen",
+                    systemImage: viewModel.isVideoFullscreen
+                        ? "arrow.down.right.and.arrow.up.left"
+                        : "arrow.up.left.and.arrow.down.right"
+                )
+                .font(.caption.weight(.semibold))
+                .padding(.horizontal, 10)
+                .padding(.vertical, 5)
+                .background(Color.primary.opacity(0.10), in: Capsule())
             }
             .buttonStyle(.plain)
-            .help(viewModel.isVideoFullscreen ? "Exit Full Screen (Esc)" : "Enter Full Screen (⌃⌘F)")
+            .help(viewModel.isVideoFullscreen ? "Exit Full Screen (Esc)" : "Enter Full Screen")
         }
         .padding(.horizontal, 16)
         .padding(.vertical, 10)
-        .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: 12, style: .continuous)
-                .strokeBorder(.white.opacity(0.14), lineWidth: 1)
-        )
+        .liquidGlassCard(cornerRadius: 18)
     }
 }

@@ -6,6 +6,7 @@ import SwiftUI
 
 public enum WorkspaceTab: String, CaseIterable, Identifiable, Sendable {
     case library = "Library"
+    case video = "Video"
     case liveTV = "Live TV"
     case tvGuide = "TV Guide"
     case shares = "Files & Shares"
@@ -14,9 +15,22 @@ public enum WorkspaceTab: String, CaseIterable, Identifiable, Sendable {
 
     public var id: String { rawValue }
 
+    public var code: String {
+        switch self {
+        case .library: return "library"
+        case .video: return "video"
+        case .liveTV: return "live_tv"
+        case .tvGuide: return "tv_guide"
+        case .shares: return "shares"
+        case .plugins: return "plugins"
+        case .settings: return "settings"
+        }
+    }
+
     public var systemImage: String {
         switch self {
         case .library: return "film.stack"
+        case .video: return "play.rectangle.fill"
         case .liveTV: return "tv"
         case .tvGuide: return "calendar.day.timeline.left"
         case .shares: return "externaldrive.connected.to.line.below"

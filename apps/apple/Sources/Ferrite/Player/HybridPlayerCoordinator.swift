@@ -106,6 +106,18 @@ public final class HybridPlayerCoordinator: Identifiable {
     public var selectedAudioTrackIndex: Int = 0
     public var activeCatchup: CatchupPlaybackContext?
 
+    // Dedicated VOD & M3U8 Resolution State
+    public var isVodPlayback: Bool = false
+    public var activeMediaItemId: Int64?
+    public var playbackPositionSec: Double = 0
+    public var playbackDurationSec: Double = 0
+    public var playbackSpeed: Float = 1.0
+    public var hlsMaxHeight: Int = 0
+    public var availableHlsVariants: [HlsVariantOption] = []
+    public var audioOutputModeCode: String = "auto"
+    private var pendingVodSeekMs: Int64 = 0
+    private var lastProgressPersistedAt: CFAbsoluteTime = 0
+
     public var isPlaying: Bool = false
     public var isLoading: Bool = false
     public var isMuted: Bool = false {
@@ -156,6 +168,12 @@ public final class HybridPlayerCoordinator: Identifiable {
         routeIndex: Int? = nil
     ) {
         smartRouteTask?.cancel()
+        isVodPlayback = false
+        activeMediaItemId = nil
+        pendingVodSeekMs = 0
+        playbackPositionSec = 0
+        playbackDurationSec = 0
+        availableHlsVariants = []
         currentChannel = channel
         availableRoutes = routes
         activeCatchup = nil
@@ -237,6 +255,84 @@ public final class HybridPlayerCoordinator: Identifiable {
             : channel.activeReferer
 
         startRoute(urlStr: context.catchupUrl, userAgent: ua, referer: ref)
+    }
+
+    /// Plays a VOD movie, TV episode, local file, trailer, or `.m3u8` VOD stream in the dedicated Video tab
+    /// without routing into Live TV, supporting automatic resume seeking and periodic SQLite progress sync.
+    public func playVod(
+        url: String,
+        title: String,
+        mediaItemId: Int64? = nil,
+        resumePositionMs: Int64 = 0
+    ) {
+        smartRouteTask?.cancel()
+        isVodPlayback = true
+        activeMediaItemId = mediaItemId
+        pendingVodSeekMs = max(0, resumePositionMs)
+        playbackPositionSec = Double(max(0, resumePositionMs)) / 1000.0
+        playbackDurationSec = 0
+        availableHlsVariants = []
+        activeCatchup = nil
+        attemptedRouteIndices = [0]
+
+        let vodRecord = ChannelRecord(
+            id: -(mediaItemId ?? 1),
+            playlistId: 0,
+            name: title,
+            groupName: "Video",
+            tvgId: nil,
+            matchedEpgId: nil,
+            logoUrl: nil,
+            hasCatchup: false,
+            catchupDays: 0,
+            isFavorite: false,
+            preferredStreamIdx: 0,
+            activeUrl: url,
+            activeUserAgent: nil,
+            activeReferer: nil,
+            streamCount: 1
+        )
+        let route = StreamRoute(index: 0, url: url, label: "Direct", userAgent: nil, referer: nil)
+        currentChannel = vodRecord
+        availableRoutes = [route]
+        activeRouteIndex = 0
+        startRoute(urlStr: url, userAgent: nil, referer: nil)
+    }
+
+    public func seek(toSeconds seconds: Double) {
+        let clamped = max(0.0, seconds)
+        playbackPositionSec = clamped
+        if diagnostics.activeEngine == .avPlayer {
+            avEngine.seek(toSeconds: clamped)
+        }
+    }
+
+    public func skip(bySeconds delta: Double) {
+        if diagnostics.activeEngine == .avPlayer {
+            avEngine.skip(bySeconds: delta)
+            playbackPositionSec = avEngine.currentTimeSeconds()
+        }
+    }
+
+    public func setPlaybackSpeed(_ speed: Float) {
+        playbackSpeed = max(0.25, min(4.0, speed))
+        if diagnostics.activeEngine == .avPlayer {
+            avEngine.setPlaybackSpeed(playbackSpeed)
+        } else if diagnostics.activeEngine == .rustSampleBuffer && isPlaying {
+            rustEngine.synchronizer.rate = playbackSpeed
+        }
+    }
+
+    public func setHlsMaxHeight(_ maxHeight: Int, persistIn catalog: RustCatalogBridge? = nil) {
+        let normalized = maxHeight <= 0 ? 0 : max(144, min(8640, maxHeight))
+        guard hlsMaxHeight != normalized else { return }
+        hlsMaxHeight = normalized
+        persistSettingsPatch(["hlsMaxHeight": normalized], catalog: catalog)
+        if diagnostics.activeEngine == .avPlayer {
+            avEngine.setMaxResolutionHeight(normalized)
+        } else if diagnostics.activeEngine == .rustSampleBuffer {
+            restartActiveStreamIfPlaying()
+        }
     }
 
     public func returnToLive() {
@@ -530,7 +626,10 @@ public final class HybridPlayerCoordinator: Identifiable {
 
     private func restartActiveStreamIfPlaying() {
         guard let ch = currentChannel else { return }
-        if let catchup = activeCatchup {
+        if isVodPlayback {
+            let resumeMs = Int64(playbackPositionSec * 1000.0)
+            playVod(url: ch.activeUrl, title: ch.name, mediaItemId: activeMediaItemId, resumePositionMs: resumeMs)
+        } else if let catchup = activeCatchup {
             playCatchup(channel: ch, routes: availableRoutes, context: catchup)
         } else {
             play(channel: ch, routes: availableRoutes, routeIndex: activeRouteIndex)
@@ -574,6 +673,10 @@ public final class HybridPlayerCoordinator: Identifiable {
         availableSubtitleTracks = []
         selectedSubtitleTrackIndex = -1
         activeSubtitleText = ""
+        availableHlsVariants = []
+        playbackPositionSec = 0
+        playbackDurationSec = 0
+        pendingVodSeekMs = 0
         isPlaying = false
         isLoading = false
         diagnostics = PlaybackDiagnostics()
@@ -640,7 +743,7 @@ public final class HybridPlayerCoordinator: Identifiable {
         let avTransportBlocked = !url.isFileURL
             && (activeViaProxy || ipStackPreference == .ipv4Only || ipStackPreference == .ipv6Only)
 
-        if (url.isFileURL || enginePreference == .forceAVPlayer || enginePreference == .mpv)
+        if (isVodPlayback || url.isFileURL || enginePreference == .forceAVPlayer || enginePreference == .mpv)
             && probeCode != FERRITE_ROUTE_RUST_UDP_RTP
             && probeCode != FERRITE_ROUTE_RUST_FLV
         {
@@ -720,7 +823,9 @@ public final class HybridPlayerCoordinator: Identifiable {
             proxyMode: effectiveProxyMode,
             proxyURL: effectiveProxyURL,
             subtitlesEnabled: subtitlesEnabled,
-            subtitleDelayMs: subtitleDelayMs
+            subtitleDelayMs: subtitleDelayMs,
+            hlsMaxHeight: UInt32(max(0, hlsMaxHeight)),
+            audioOutputMode: audioOutputModeCode
         )
 
         let avTransportBlocked = !url.isFileURL
@@ -762,8 +867,12 @@ public final class HybridPlayerCoordinator: Identifiable {
             subtitleFontFamily: subtitleFontFamily,
             subtitleBold: subtitleBold,
             subtitleScale: subtitleScale,
-            subtitleBgOpacity: subtitleBgOpacity
+            subtitleBgOpacity: subtitleBgOpacity,
+            initialSeekMs: pendingVodSeekMs,
+            playbackSpeed: playbackSpeed,
+            maxResolutionHeight: hlsMaxHeight
         )
+        pendingVodSeekMs = 0
     }
 
     fileprivate func fallbackFromRustToAVPlayer(reason: String) {
@@ -862,6 +971,8 @@ extension HybridPlayerCoordinator: RustSampleBufferEngineDelegate {
         subtitleTracks: [SubtitleTrackItem],
         selectedSubtitleTrackIndex: Int,
         activeSubtitleText: String,
+        incomingCodec: String,
+        playbackFormat: String,
         rate: Float,
         bufferedMs: Double,
         bitrateMbps: Double,
@@ -870,6 +981,8 @@ extension HybridPlayerCoordinator: RustSampleBufferEngineDelegate {
         Task { @MainActor in
             guard self.diagnostics.activeEngine == .rustSampleBuffer else { return }
             self.diagnostics.videoCodec = videoCodec
+            self.diagnostics.incomingCodec = incomingCodec
+            self.diagnostics.playbackFormat = playbackFormat
             self.diagnostics.decodeBackendBadge = decodeBackendBadge
             self.diagnostics.decoderName = usingMetalDeinterlacer
                 ? "VideoToolbox + Metal Deinterlace"
@@ -899,6 +1012,14 @@ extension HybridPlayerCoordinator: RustSampleBufferEngineDelegate {
             self.diagnostics.bitrateMbps = bitrateMbps
             self.diagnostics.tsPackets = stats.ts_packets
             self.diagnostics.ccDiscontinuities = stats.cc_discontinuities
+        }
+    }
+
+    nonisolated public func rustEngineDidDiscoverHlsVariants(_ variants: [HlsVariantOption]) {
+        Task { @MainActor in
+            if self.availableHlsVariants != variants {
+                self.availableHlsVariants = variants
+            }
         }
     }
 
@@ -952,7 +1073,23 @@ extension HybridPlayerCoordinator: AVPlayerFallbackEngineDelegate {
         Task { @MainActor in
             guard self.diagnostics.activeEngine == .avPlayer else { return }
             self.diagnostics.videoCodec = snapshot.videoCodec
+            self.diagnostics.incomingCodec = snapshot.incomingCodec
+            self.diagnostics.playbackFormat = snapshot.playbackFormat
             self.diagnostics.decoderName = snapshot.decoderName
+            self.playbackPositionSec = snapshot.currentPositionSec
+            self.playbackDurationSec = snapshot.durationSec
+            if self.isVodPlayback,
+               let mid = self.activeMediaItemId,
+               snapshot.currentPositionSec > 1.0,
+               CFAbsoluteTimeGetCurrent() - self.lastProgressPersistedAt >= 5.0
+            {
+                self.lastProgressPersistedAt = CFAbsoluteTimeGetCurrent()
+                self.catalogRef?.updateMediaProgress(
+                    itemId: mid,
+                    positionMs: Int64(snapshot.currentPositionSec * 1000.0),
+                    durationMs: Int64(max(0.0, snapshot.durationSec) * 1000.0)
+                )
+            }
             if snapshot.width > 0 { self.diagnostics.width = snapshot.width }
             if snapshot.height > 0 { self.diagnostics.height = snapshot.height }
             self.diagnostics.fps = snapshot.fps
@@ -992,8 +1129,27 @@ extension HybridPlayerCoordinator: AVPlayerFallbackEngineDelegate {
         }
     }
 
+    nonisolated public func avPlayerDidDiscoverHlsVariants(_ variants: [HlsVariantOption]) {
+        Task { @MainActor in
+            if self.availableHlsVariants != variants {
+                self.availableHlsVariants = variants
+            }
+        }
+    }
+
     nonisolated public func avPlayerDidFinishPlaying() {
         Task { @MainActor in
+            if self.isVodPlayback, let mid = self.activeMediaItemId {
+                let durMs = Int64(max(0.0, self.playbackDurationSec) * 1000.0)
+                self.catalogRef?.updateMediaProgress(
+                    itemId: mid,
+                    positionMs: durMs,
+                    durationMs: durMs,
+                    markWatched: true
+                )
+                self.isPlaying = false
+                return
+            }
             guard let ch = self.currentChannel, let ctx = self.activeCatchup else { return }
             self.onCatchupFinished?(ch, ctx)
         }

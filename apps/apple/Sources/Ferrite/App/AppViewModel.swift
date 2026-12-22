@@ -50,8 +50,13 @@ public final class AppViewModel {
     public var selectedPlaylistId: Int64?
     public var groups: [GroupSummary] = []
     public var sidebarFilter: SidebarFilter = .allChannels
+    public var streamFilter: StreamProtocolFilter = .all
     public var searchQuery: String = ""
     public var channels: [ChannelRecord] = []
+
+    // User-resizable sidebar & channel column widths
+    public var sidebarWidth: CGFloat = 240
+    public var channelListWidth: CGFloat = 330
 
     // Phase 2: EPG, What's On & Catch-up state
     public var nowTimestamp: Int64 = Int64(Date().timeIntervalSince1970)
@@ -74,6 +79,7 @@ public final class AppViewModel {
     public var isShowingCastSheet: Bool = false
     public var isShowingNetworkSheet: Bool = false
     public var isVideoFullscreen: Bool = false
+    private var playerTriggeredNativeFullscreen: Bool = false
     public var isDiscoveringCast: Bool = false
     public var castDevices: [CastDeviceItem] = []
     public var castSession = CastSessionRecord()
@@ -100,22 +106,24 @@ public final class AppViewModel {
         universal.loadFromCatalog(self.catalog)
         startLiveGuideClock()
 
+        // NOTE: Do NOT observe `NSWindow.didEnterFullScreenNotification` to auto-enable `isVideoFullscreen`!
+        // Clicking the macOS green window traffic-light button must keep normal app tabs & resizable sidebar intact.
+        // Only Ferrite's explicit Full Screen / Exit Full Screen buttons control chromeless `isVideoFullscreen`.
         #if os(macOS)
-        let enterObs = NotificationCenter.default.addObserver(
-            forName: NSWindow.didEnterFullScreenNotification,
-            object: nil,
-            queue: .main
-        ) { [weak self] _ in
-            Task { @MainActor in self?.isVideoFullscreen = true }
-        }
         let exitObs = NotificationCenter.default.addObserver(
             forName: NSWindow.didExitFullScreenNotification,
             object: nil,
             queue: .main
         ) { [weak self] _ in
-            Task { @MainActor in self?.isVideoFullscreen = false }
+            Task { @MainActor in
+                guard let self else { return }
+                if self.playerTriggeredNativeFullscreen {
+                    self.playerTriggeredNativeFullscreen = false
+                    self.isVideoFullscreen = false
+                }
+            }
         }
-        notificationObservers = [enterObs, exitObs]
+        notificationObservers = [exitObs]
         #endif
     }
 
@@ -125,36 +133,123 @@ public final class AppViewModel {
         }
     }
 
-    public func toggleVideoFullscreen() {
+    public func enterVideoFullscreen() {
+        guard !isVideoFullscreen else { return }
+        isVideoFullscreen = true
         #if os(macOS)
-        if let win = NSApp.keyWindow ?? NSApp.mainWindow ?? NSApp.windows.first {
-            let currentlyNativeFS = win.styleMask.contains(.fullScreen)
-            if isVideoFullscreen != currentlyNativeFS {
-                isVideoFullscreen = !isVideoFullscreen
-            } else {
-                isVideoFullscreen.toggle()
-                win.toggleFullScreen(nil)
-            }
+        if let win = NSApp.keyWindow ?? NSApp.mainWindow ?? NSApp.windows.first,
+           !win.styleMask.contains(.fullScreen)
+        {
+            playerTriggeredNativeFullscreen = true
+            win.toggleFullScreen(nil)
         } else {
-            isVideoFullscreen.toggle()
+            playerTriggeredNativeFullscreen = false
         }
-        #else
-        isVideoFullscreen.toggle()
         #endif
+    }
+
+    public func toggleVideoFullscreen() {
+        if isVideoFullscreen {
+            exitVideoFullscreen()
+        } else {
+            enterVideoFullscreen()
+        }
     }
 
     public func exitVideoFullscreen() {
         guard isVideoFullscreen else { return }
-        #if os(macOS)
         isVideoFullscreen = false
-        if let win = NSApp.keyWindow ?? NSApp.mainWindow ?? NSApp.windows.first,
+        #if os(macOS)
+        if playerTriggeredNativeFullscreen,
+           let win = NSApp.keyWindow ?? NSApp.mainWindow ?? NSApp.windows.first,
            win.styleMask.contains(.fullScreen)
         {
+            playerTriggeredNativeFullscreen = false
             win.toggleFullScreen(nil)
+        } else {
+            playerTriggeredNativeFullscreen = false
         }
-        #else
-        isVideoFullscreen = false
         #endif
+    }
+
+    public func persistSidebarWidth(_ width: CGFloat) {
+        let clamped = Int(min(520, max(160, width.rounded())))
+        sidebarWidth = CGFloat(clamped)
+        universal.persistPatch(["sidebarWidth": clamped], catalog: catalog)
+    }
+
+    // MARK: - Dedicated Video Tab Playback & Library Deletion Helpers
+
+    public func playLibraryItem(_ item: MediaItemRecord, resume: Bool = true) {
+        persistActiveVodProgress()
+        if isMultiViewEnabled {
+            toggleMultiView()
+        }
+        universal.activeMediaItem = item
+        universal.activeTab = .video
+        let resumeMs: Int64 = (resume && item.positionMs > 1000 && !item.isWatched) ? item.positionMs : 0
+        primaryPlayer.playVod(
+            url: item.streamUrl,
+            title: item.cleanTitle,
+            mediaItemId: item.id,
+            resumePositionMs: resumeMs
+        )
+        let cat = catalog
+        let itemId = item.id
+        let pct = Float(item.progressFraction * 100.0)
+        Task.detached { [weak self] in
+            if let segs = try? cat?.resolveSkipSegments(itemId: itemId) {
+                await MainActor.run { self?.universal.activeSkipSegments = segs }
+            }
+            _ = cat?.traktScrobble(itemId: itemId, action: "start", progressPct: pct)
+        }
+    }
+
+    public func playDirectVideoStream(url: String, title: String) {
+        persistActiveVodProgress()
+        if isMultiViewEnabled {
+            toggleMultiView()
+        }
+        universal.activeMediaItem = nil
+        universal.activeSkipSegments = nil
+        universal.activeTab = .video
+        primaryPlayer.playVod(url: url, title: title, mediaItemId: nil, resumePositionMs: 0)
+    }
+
+    public func persistActiveVodProgress() {
+        guard primaryPlayer.isVodPlayback,
+              let mid = primaryPlayer.activeMediaItemId,
+              primaryPlayer.playbackPositionSec > 1.0
+        else { return }
+        catalog?.updateMediaProgress(
+            itemId: mid,
+            positionMs: Int64(primaryPlayer.playbackPositionSec * 1000.0),
+            durationMs: Int64(max(0.0, primaryPlayer.playbackDurationSec) * 1000.0)
+        )
+        universal.reloadAll(catalog: catalog)
+    }
+
+    public func deleteLibraryItem(_ item: MediaItemRecord) {
+        if universal.activeMediaItem?.id == item.id {
+            primaryPlayer.stop()
+            universal.activeMediaItem = nil
+            universal.activeSkipSegments = nil
+        }
+        _ = catalog?.deleteMediaItem(itemId: item.id)
+        universal.reloadAll(catalog: catalog)
+    }
+
+    public func clearLibraryItems(shareId: Int64? = nil) {
+        if let active = universal.activeMediaItem,
+           shareId == nil || active.shareId == shareId
+        {
+            primaryPlayer.stop()
+            universal.activeMediaItem = nil
+            universal.activeSkipSegments = nil
+        }
+        let removed = catalog?.clearMediaItems(shareId: shareId) ?? 0
+        universal.statusToast = "Removed \(removed) item(s) from Library"
+        universal.reloadAll(catalog: catalog)
     }
 
     // MARK: - Phase 3 Multi-View Management
@@ -214,6 +309,8 @@ public final class AppViewModel {
         s.subtitleFontFamily = primaryPlayer.subtitleFontFamily
         s.subtitleBold = primaryPlayer.subtitleBold
         s.subtitlePosition = primaryPlayer.subtitlePosition
+        s.hlsMaxHeight = primaryPlayer.hlsMaxHeight
+        s.audioOutputModeCode = primaryPlayer.audioOutputModeCode
         return s
     }
 
@@ -252,31 +349,26 @@ public final class AppViewModel {
         guard let catalog else { return }
         do {
             let trimmed = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !trimmed.isEmpty {
-                channels = try catalog.searchChannels(query: trimmed, limit: 300)
-                return
-            }
-
+            let grp: String?
+            let favOnly: Bool
             switch sidebarFilter {
             case .allChannels:
-                channels = try catalog.listChannels(
-                    playlistId: selectedPlaylistId,
-                    groupName: nil,
-                    favoritesOnly: false
-                )
+                grp = nil
+                favOnly = false
             case .favorites:
-                channels = try catalog.listChannels(
-                    playlistId: selectedPlaylistId,
-                    groupName: nil,
-                    favoritesOnly: true
-                )
-            case .group(let grp):
-                channels = try catalog.listChannels(
-                    playlistId: selectedPlaylistId,
-                    groupName: grp,
-                    favoritesOnly: false
-                )
+                grp = nil
+                favOnly = true
+            case .group(let g):
+                grp = g
+                favOnly = false
             }
+            channels = try catalog.listChannelsFiltered(
+                playlistId: selectedPlaylistId,
+                groupName: grp,
+                favoritesOnly: favOnly,
+                streamFilter: streamFilter.code,
+                searchQuery: trimmed.isEmpty ? nil : trimmed
+            )
         } catch {
             bannerError = error.localizedDescription
         }
@@ -427,28 +519,13 @@ public final class AppViewModel {
         case "play_url":
             if let urlStr = cmd.url, !urlStr.isEmpty, let parsedUrl = URL(string: urlStr), Self.isSafeHttpURL(parsedUrl) {
                 let title = cmd.title ?? "Send to TV"
-                let nonNegHash = Int64(bitPattern: UInt64(bitPattern: Int64(urlStr.hashValue)) & 0x7fff_ffff_ffff_ffff)
-                let ch = ChannelRecord(
-                    id: -max(1, nonNegHash),
-                    playlistId: 0,
-                    name: title,
-                    groupName: "Send to TV",
-                    tvgId: nil,
-                    matchedEpgId: nil,
-                    logoUrl: nil,
-                    hasCatchup: false,
-                    catchupDays: 0,
-                    isFavorite: false,
-                    preferredStreamIdx: 0,
-                    activeUrl: urlStr,
-                    activeUserAgent: nil,
-                    activeReferer: nil,
-                    streamCount: 1
-                )
-                player.play(
-                    channel: ch,
-                    routes: [StreamRoute(index: 0, url: urlStr, label: title, userAgent: nil, referer: nil)],
-                    routeIndex: 0
+                universal.activeMediaItem = nil
+                universal.activeTab = .video
+                primaryPlayer.playVod(
+                    url: urlStr,
+                    title: title,
+                    mediaItemId: nil,
+                    resumePositionMs: max(0, cmd.positionMs)
                 )
             }
         case "reload_catalog", "reload_library", "restore_backup":
@@ -679,6 +756,13 @@ public final class AppViewModel {
         if let np = settings.noProxy, !np.isEmpty {
             noProxy = np
         }
+        if let maxH = settings.hlsMaxHeight {
+            primaryPlayer.hlsMaxHeight = max(0, maxH)
+        }
+        if let sbw = settings.sidebarWidth, sbw >= 160 {
+            sidebarWidth = CGFloat(min(520, sbw))
+        }
+        primaryPlayer.audioOutputModeCode = universal.audioOutputMode.rawValue
 
         let mappedPref = mapEnginePreference(settings.enginePreference)
         if primaryPlayer.enginePreference != mappedPref {
@@ -987,7 +1071,16 @@ public final class AppViewModel {
             resolution: resSummary == "—" ? nil : resSummary,
             hdrFormat: hdrBadge.isEmpty ? nil : hdrBadge,
             audioCodec: audioSummary == "—" ? nil : audioSummary,
-            audioTrackIndex: p.selectedAudioTrackIndex
+            audioTrackIndex: p.selectedAudioTrackIndex,
+            activeTab: universal.activeTab.code,
+            isFullscreen: isVideoFullscreen,
+            playbackSpeed: p.playbackSpeed,
+            positionMs: Int64(max(0.0, p.playbackPositionSec) * 1000.0),
+            durationMs: Int64(max(0.0, p.playbackDurationSec) * 1000.0),
+            hlsMaxHeight: p.hlsMaxHeight,
+            incomingCodec: p.diagnostics.effectiveIncomingCodec == "—" ? nil : p.diagnostics.effectiveIncomingCodec,
+            playbackFormat: p.diagnostics.effectivePlaybackFormat == "—" ? nil : p.diagnostics.effectivePlaybackFormat,
+            currentMediaItemId: universal.activeMediaItem?.id
         )
         mcpServer.updatePlayerStatus(payload)
     }
@@ -1025,6 +1118,26 @@ public final class AppViewModel {
                 player.returnToLive()
             case "toggle_pip":
                 player.togglePiP()
+            case "enter_fullscreen":
+                enterVideoFullscreen()
+            case "exit_fullscreen":
+                exitVideoFullscreen()
+            case "toggle_fullscreen":
+                toggleVideoFullscreen()
+            case "seek":
+                if let pos = cmd.positionMs {
+                    player.seek(toSeconds: Double(max(0, pos)) / 1000.0)
+                }
+            case "skip_forward":
+                let delta = Double(cmd.deltaMs ?? 10_000) / 1000.0
+                player.skip(bySeconds: delta)
+            case "skip_backward":
+                let delta = Double(cmd.deltaMs ?? 10_000) / 1000.0
+                player.skip(bySeconds: -delta)
+            case "set_speed":
+                if let sp = cmd.speed {
+                    player.setPlaybackSpeed(Float(sp))
+                }
             default:
                 break
             }
@@ -1076,6 +1189,12 @@ public final class AppViewModel {
             }
             if let epg = cmd.showEpg {
                 isShowingEPGInspector = epg
+            }
+            if let mh = cmd.hlsMaxHeight {
+                player.setHlsMaxHeight(mh, persistIn: catalog)
+            }
+            if let sp = cmd.playbackSpeed {
+                player.setPlaybackSpeed(Float(sp))
             }
 
         case "play_catchup":
@@ -1134,6 +1253,7 @@ public final class AppViewModel {
 
         case "reload_catalog":
             reloadAll()
+            universal.reloadAll(catalog: catalog)
 
         case "apply_settings":
             if let st = cmd.settings {

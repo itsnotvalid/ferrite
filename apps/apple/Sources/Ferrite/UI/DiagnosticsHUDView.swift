@@ -3,6 +3,9 @@
 
 import SwiftUI
 
+/// Compact, content-hugging Liquid Glass playback statistics overlay.
+/// Displays incoming video/audio stream codecs (`INCOMING`) and decoded surface/PCM output (`FORMAT`),
+/// wrapping long values cleanly instead of stretching across the entire playback stage.
 public struct DiagnosticsHUDView: View {
     public let diagnostics: PlaybackDiagnostics
 
@@ -11,61 +14,45 @@ public struct DiagnosticsHUDView: View {
     }
 
     public var body: some View {
-        VStack(alignment: .leading, spacing: 6) {
-            HStack(spacing: 8) {
-                Text(diagnostics.activeEngine.rawValue)
-                    .font(.system(size: 11, weight: .bold, design: .monospaced))
-                    .padding(.horizontal, 7)
-                    .padding(.vertical, 2)
-                    .background(badgeColor.opacity(0.25))
-                    .foregroundStyle(badgeColor)
-                    .clipShape(Capsule())
-
-                Text(diagnostics.decodeBackendBadge)
-                    .font(.system(size: 10, weight: .bold, design: .monospaced))
-                    .padding(.horizontal, 6)
-                    .padding(.vertical, 2)
-                    .background(Color.purple.opacity(0.24))
-                    .foregroundStyle(.purple)
-                    .clipShape(Capsule())
-
-                Text("SIMD")
-                    .font(.system(size: 10, weight: .bold, design: .monospaced))
-                    .padding(.horizontal, 6)
-                    .padding(.vertical, 2)
-                    .background(Color.blue.opacity(0.22))
-                    .foregroundStyle(.blue)
-                    .clipShape(Capsule())
+        VStack(alignment: .leading, spacing: 7) {
+            LiquidGlassFlowLayout(horizontalSpacing: 6, verticalSpacing: 5) {
+                hudPill(diagnostics.activeEngine.rawValue, color: badgeColor)
+                hudPill(diagnostics.decodeBackendBadge, color: .purple)
+                hudPill("SIMD", color: .blue)
 
                 if !diagnostics.hdrBadge.isEmpty {
-                    Text(diagnostics.hdrBadge)
-                        .font(.system(size: 10, weight: .bold, design: .monospaced))
-                        .padding(.horizontal, 7)
-                        .padding(.vertical, 2)
-                        .background(Color.cyan.opacity(0.22))
-                        .foregroundStyle(.cyan)
-                        .clipShape(Capsule())
+                    hudPill(diagnostics.hdrBadge, color: .cyan)
                 }
 
                 if let startup = diagnostics.startupLatencyMs {
                     Text(String(format: "Zap %.0f ms", startup))
-                        .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                        .font(.system(size: 10, weight: .semibold, design: .monospaced))
                         .foregroundStyle(.secondary)
+                        .padding(.vertical, 2)
                 }
 
-                if let reason = diagnostics.fallbackReason {
+                if let reason = diagnostics.fallbackReason, !reason.isEmpty {
                     Text("(\(reason))")
-                        .font(.system(size: 10, design: .monospaced))
+                        .font(.system(size: 9.5, design: .monospaced))
                         .foregroundStyle(.orange)
+                        .lineLimit(1)
                 }
             }
 
-            Divider().opacity(0.35)
+            Divider().opacity(0.28)
 
-            Grid(alignment: .leading, horizontalSpacing: 12, verticalSpacing: 4) {
+            Grid(alignment: .topLeading, horizontalSpacing: 10, verticalSpacing: 4) {
+                GridRow {
+                    hudLabel("INCOMING")
+                    hudValue(diagnostics.effectiveIncomingCodec)
+                }
+                GridRow {
+                    hudLabel("FORMAT")
+                    hudValue(diagnostics.effectivePlaybackFormat)
+                }
                 GridRow {
                     hudLabel("VIDEO")
-                    hudValue("\(diagnostics.videoCodec) · \(diagnostics.resolutionSummary)")
+                    hudValue(diagnostics.resolutionSummary)
                 }
                 GridRow {
                     hudLabel("AUDIO")
@@ -116,13 +103,11 @@ public struct DiagnosticsHUDView: View {
                 }
             }
         }
-        .padding(12)
-        .frame(minWidth: 310, alignment: .leading)
-        .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: 12, style: .continuous)
-                .strokeBorder(.white.opacity(0.14), lineWidth: 1)
-        )
+        .padding(.horizontal, 12)
+        .padding(.vertical, 10)
+        .frame(maxWidth: 345, alignment: .leading)
+        .fixedSize(horizontal: false, vertical: true)
+        .liquidGlassCard(cornerRadius: 15)
     }
 
     private var badgeColor: Color {
@@ -136,15 +121,28 @@ public struct DiagnosticsHUDView: View {
         }
     }
 
+    private func hudPill(_ text: String, color: Color) -> some View {
+        Text(text)
+            .font(.system(size: 9.5, weight: .bold, design: .monospaced))
+            .padding(.horizontal, 6)
+            .padding(.vertical, 2)
+            .background(color.opacity(0.24), in: Capsule())
+            .foregroundStyle(color)
+    }
+
     private func hudLabel(_ text: String) -> some View {
         Text(text)
-            .font(.system(size: 10, weight: .semibold, design: .monospaced))
+            .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
             .foregroundStyle(.secondary)
+            .frame(width: 58, alignment: .leading)
     }
 
     private func hudValue(_ text: String) -> some View {
         Text(text)
-            .font(.system(size: 11, weight: .medium, design: .monospaced))
+            .font(.system(size: 10.5, weight: .medium, design: .monospaced))
             .foregroundStyle(.primary)
+            .multilineTextAlignment(.leading)
+            .lineLimit(3)
+            .fixedSize(horizontal: false, vertical: true)
     }
 }

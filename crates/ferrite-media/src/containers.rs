@@ -165,13 +165,20 @@ pub fn is_audio_extension(ext: &str) -> bool {
     AUDIO_EXTENSIONS.contains(&e.as_str())
 }
 
+pub const PLAYLIST_EXTENSIONS: &[&str] = &["m3u", "m3u8"];
+
+pub fn is_playlist_extension(ext: &str) -> bool {
+    let e = ext.trim_start_matches('.').to_ascii_lowercase();
+    PLAYLIST_EXTENSIONS.contains(&e.as_str())
+}
+
 pub fn is_subtitle_extension(ext: &str) -> bool {
     let e = ext.trim_start_matches('.').to_ascii_lowercase();
     SUBTITLE_EXTENSIONS.contains(&e.as_str())
 }
 
 pub fn is_media_extension(ext: &str) -> bool {
-    is_video_extension(ext) || is_audio_extension(ext)
+    is_video_extension(ext) || is_audio_extension(ext) || is_playlist_extension(ext)
 }
 
 pub fn extract_extension(path_or_url: &str) -> String {

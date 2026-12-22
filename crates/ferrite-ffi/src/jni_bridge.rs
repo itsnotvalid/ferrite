@@ -22,17 +22,18 @@ use ferrite_core::{
     build_xtream_api_urls, CastManager, CastProtocol, CatalogStore, McpServer, SmartRouter,
 };
 use ferrite_media::{
-    parse_hls_manifest, probe_stream, select_best_variant_with_hdr, AudioTrackInfo,
+    parse_hls_manifest, probe_stream, select_best_variant_with_options, AudioTrackInfo,
     ContainerFormat, EngineRoute, HdrPreference, HlsLiveTracker, HlsManifest, IpFamilyPreference,
-    LiveRateController, PipelineEvent, SubtitleCue, SubtitleTrackInfo, TsMediaSession, UdpEndpoint,
-    VideoCodec,
+    LiveRateController, PipelineEvent, StreamFormatStats, SubtitleCue, SubtitleTrackInfo,
+    TsMediaSession, UdpEndpoint, VideoCodec,
 };
 
 use crate::{
     cast_discover_json_str, parse_subtitle_format_code, serialize_audio_tracks_json,
-    serialize_hls_subtitles_json, serialize_subtitle_tracks_json, smart_route_failover_json_str,
-    smart_route_select_json_str, FERRITE_ROUTE_NATIVE_FALLBACK, FERRITE_ROUTE_RUST_FLV,
-    FERRITE_ROUTE_RUST_HLS, FERRITE_ROUTE_RUST_MPEG_TS, FERRITE_ROUTE_RUST_UDP_RTP,
+    serialize_format_stats_json, serialize_hls_subtitles_json, serialize_hls_variants_json,
+    serialize_subtitle_tracks_json, smart_route_failover_json_str, smart_route_select_json_str,
+    FERRITE_ROUTE_NATIVE_FALLBACK, FERRITE_ROUTE_RUST_FLV, FERRITE_ROUTE_RUST_HLS,
+    FERRITE_ROUTE_RUST_MPEG_TS, FERRITE_ROUTE_RUST_UDP_RTP,
 };
 
 // Standard JNI primitive & reference types
@@ -231,6 +232,7 @@ enum JniSessionBackend {
         pending_track_select: Arc<Mutex<Option<usize>>>,
         sub_tracks: Arc<Mutex<(Option<usize>, Vec<SubtitleTrackInfo>)>>,
         pending_sub_select: Arc<Mutex<Option<Option<usize>>>>,
+        format_stats: Arc<Mutex<StreamFormatStats>>,
         rate_ctrl: Mutex<LiveRateController>,
         worker: Mutex<Option<JoinHandle<()>>>,
     },
@@ -801,6 +803,54 @@ pub unsafe extern "C" fn Java_io_ngjames_ferrite_NativeBridge_nativeStoreListCha
 }
 
 #[no_mangle]
+pub unsafe extern "C" fn Java_io_ngjames_ferrite_NativeBridge_nativeStoreListChannelsFilteredJson(
+    env: JNIEnv,
+    _class: JClass,
+    store_handle: JLong,
+    playlist_id: JLong,
+    group_name: JString,
+    favorites_only: JBoolean,
+    stream_filter: JString,
+    search_query: JString,
+) -> JString {
+    if store_handle == 0 {
+        return jni_json_err(env, "null_store");
+    }
+    catch_unwind(AssertUnwindSafe(|| {
+        let boxed = &*(store_handle as *const JniStoreBox);
+        let Ok(store) = boxed.store.lock() else {
+            return jni_json_err(env, "store_poisoned");
+        };
+        let pid = if playlist_id > 0 { Some(playlist_id) } else { None };
+        let grp = jni_get_string(env, group_name).filter(|s| !s.is_empty());
+        let sfilt = jni_get_string(env, stream_filter).filter(|s| !s.is_empty());
+        let sq = jni_get_string(env, search_query).filter(|s| !s.is_empty());
+        match store.list_channels_filtered(
+            pid,
+            grp.as_deref(),
+            favorites_only != 0,
+            sfilt.as_deref(),
+            sq.as_deref(),
+            false,
+        ) {
+            Ok(list) => {
+                let mut out = String::from("[");
+                for (i, ch) in list.iter().enumerate() {
+                    if i > 0 {
+                        out.push(',');
+                    }
+                    ch.to_json(&mut out);
+                }
+                out.push(']');
+                jni_new_string(env, &out)
+            }
+            Err(e) => jni_json_err(env, &e.to_string()),
+        }
+    }))
+    .unwrap_or_else(|_| jni_json_err(env, "panic_in_list_channels_filtered"))
+}
+
+#[no_mangle]
 pub unsafe extern "C" fn Java_io_ngjames_ferrite_NativeBridge_nativeStoreSearchChannelsJson(
     env: JNIEnv,
     _class: JClass,
@@ -1128,11 +1178,34 @@ pub unsafe extern "C" fn Java_io_ngjames_ferrite_NativeBridge_nativeHlsIngestJso
 #[no_mangle]
 pub unsafe extern "C" fn Java_io_ngjames_ferrite_NativeBridge_nativeHlsIngestWithHdrJson(
     env: JNIEnv,
+    class: JClass,
+    hls_handle: JLong,
+    manifest_url: JString,
+    manifest_text: JString,
+    max_bandwidth_bps: JLong,
+    hdr_preference: JString,
+) -> JString {
+    Java_io_ngjames_ferrite_NativeBridge_nativeHlsIngestWithOptionsJson(
+        env,
+        class,
+        hls_handle,
+        manifest_url,
+        manifest_text,
+        max_bandwidth_bps,
+        0,
+        hdr_preference,
+    )
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn Java_io_ngjames_ferrite_NativeBridge_nativeHlsIngestWithOptionsJson(
+    env: JNIEnv,
     _class: JClass,
     hls_handle: JLong,
     manifest_url: JString,
     manifest_text: JString,
     max_bandwidth_bps: JLong,
+    max_height: JInt,
     hdr_preference: JString,
 ) -> JString {
     if hls_handle == 0 {
@@ -1148,6 +1221,7 @@ pub unsafe extern "C" fn Java_io_ngjames_ferrite_NativeBridge_nativeHlsIngestWit
         let hdr_pref = jni_get_string(env, hdr_preference)
             .map(|s| HdrPreference::from_code(&s))
             .unwrap_or(HdrPreference::Auto);
+        let mh = if max_height > 0 { max_height as u32 } else { 0 };
 
         match parse_hls_manifest(&base_url, &body) {
             HlsManifest::Master(variants) => {
@@ -1156,11 +1230,25 @@ pub unsafe extern "C" fn Java_io_ngjames_ferrite_NativeBridge_nativeHlsIngestWit
                 } else {
                     0
                 };
-                if let Some(best) = select_best_variant_with_hdr(&variants, cap, hdr_pref) {
+                if let Some(best) = select_best_variant_with_options(&variants, cap, mh, hdr_pref) {
                     let mut out = String::from("{\"kind\":\"variant\",\"uri\":");
                     push_json_str(&mut out, &best.uri);
                     out.push_str(",\"bandwidth\":");
                     out.push_str(&best.bandwidth.to_string());
+                    out.push_str(",\"width\":");
+                    match best.width {
+                        Some(w) => out.push_str(&w.to_string()),
+                        None => out.push_str("null"),
+                    }
+                    out.push_str(",\"height\":");
+                    match best.height {
+                        Some(h) => out.push_str(&h.to_string()),
+                        None => out.push_str("null"),
+                    }
+                    out.push_str(",\"codecs\":");
+                    push_json_opt_str(&mut out, best.codecs.as_deref());
+                    out.push_str(",\"resolutionLabel\":");
+                    push_json_str(&mut out, &best.resolution_label());
                     out.push_str(",\"videoRange\":");
                     push_json_str(&mut out, best.effective_video_range());
                     out.push('}');
@@ -1212,6 +1300,23 @@ pub unsafe extern "C" fn Java_io_ngjames_ferrite_NativeBridge_nativeHlsIngestWit
         }
     }))
     .unwrap_or_else(|_| jni_json_err(env, "panic_in_hls_ingest"))
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn Java_io_ngjames_ferrite_NativeBridge_nativeHlsParseVariantsJson(
+    env: JNIEnv,
+    _class: JClass,
+    manifest_url: JString,
+    manifest_text: JString,
+) -> JString {
+    catch_unwind(AssertUnwindSafe(|| {
+        let base_url = jni_get_string(env, manifest_url).unwrap_or_default();
+        let Some(body) = jni_get_string(env, manifest_text) else {
+            return jni_new_string(env, "[]");
+        };
+        jni_new_string(env, &serialize_hls_variants_json(&base_url, &body))
+    }))
+    .unwrap_or_else(|_| jni_new_string(env, "[]"))
 }
 
 #[no_mangle]
@@ -1304,6 +1409,7 @@ pub unsafe extern "C" fn Java_io_ngjames_ferrite_NativeBridge_nativeSessionStart
         let pending_track_select = Arc::new(Mutex::new(None::<usize>));
         let sub_tracks = Arc::new(Mutex::new((Some(0usize), Vec::<SubtitleTrackInfo>::new())));
         let pending_sub_select = Arc::new(Mutex::new(None::<Option<usize>>));
+        let format_stats = Arc::new(Mutex::new(StreamFormatStats::default()));
         let queue = Arc::new(Mutex::new(VecDeque::with_capacity(256)));
 
         let w_stop = Arc::clone(&stop_flag);
@@ -1312,6 +1418,7 @@ pub unsafe extern "C" fn Java_io_ngjames_ferrite_NativeBridge_nativeSessionStart
         let w_select = Arc::clone(&pending_track_select);
         let w_sub_tracks = Arc::clone(&sub_tracks);
         let w_sub_select = Arc::clone(&pending_sub_select);
+        let w_format_stats = Arc::clone(&format_stats);
         let w_queue = Arc::clone(&queue);
 
         let worker = thread::Builder::new()
@@ -1338,6 +1445,17 @@ pub unsafe extern "C" fn Java_io_ngjames_ferrite_NativeBridge_nativeSessionStart
                             serialize_subtitle_cues(&cues, &w_queue);
                             if let Ok(mut st) = w_stats.lock() {
                                 *st = snap_stats(&session);
+                            }
+                            if events.iter().any(|ev| matches!(
+                                ev,
+                                PipelineEvent::VideoFrame(vf) if vf.new_format.is_some()
+                            ) || matches!(
+                                ev,
+                                PipelineEvent::AudioFrame(af) if af.new_format.is_some()
+                            )) {
+                                if let Ok(mut tel) = w_format_stats.lock() {
+                                    *tel = session.format_stats("auto");
+                                }
                             }
                             if let Ok(mut tr) = w_tracks.lock() {
                                 tr.0 = session.selected_audio_track();
@@ -1376,6 +1494,7 @@ pub unsafe extern "C" fn Java_io_ngjames_ferrite_NativeBridge_nativeSessionStart
                 pending_track_select,
                 sub_tracks,
                 pending_sub_select,
+                format_stats,
                 rate_ctrl: Mutex::new(LiveRateController::new(target_buffer_ms)),
                 worker: Mutex::new(Some(worker)),
             },
@@ -1564,6 +1683,41 @@ pub unsafe extern "C" fn Java_io_ngjames_ferrite_NativeBridge_nativeSessionStats
         jni_new_string(env, &out)
     }))
     .unwrap_or_else(|_| jni_json_err(env, "panic_in_session_stats"))
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn Java_io_ngjames_ferrite_NativeBridge_nativeSessionFormatStatsJson(
+    env: JNIEnv,
+    _class: JClass,
+    session_handle: JLong,
+    audio_output_mode: JString,
+) -> JString {
+    if session_handle == 0 {
+        return jni_new_string(
+            env,
+            &serialize_format_stats_json(&StreamFormatStats::default()),
+        );
+    }
+    catch_unwind(AssertUnwindSafe(|| {
+        let mode = jni_get_string(env, audio_output_mode).unwrap_or_else(|| "auto".to_string());
+        let boxed = &*(session_handle as *const JniMediaSessionBox);
+        let tel = match &boxed.backend {
+            JniSessionBackend::Push { session } => session
+                .lock()
+                .map(|s| s.format_stats(&mode))
+                .unwrap_or_default(),
+            JniSessionBackend::Udp { format_stats, .. } => {
+                format_stats.lock().map(|g| g.clone()).unwrap_or_default()
+            }
+        };
+        jni_new_string(env, &serialize_format_stats_json(&tel))
+    }))
+    .unwrap_or_else(|_| {
+        jni_new_string(
+            env,
+            &serialize_format_stats_json(&StreamFormatStats::default()),
+        )
+    })
 }
 
 #[no_mangle]

@@ -60,6 +60,111 @@ impl HlsVariant {
             _ => "SDR",
         }
     }
+
+    /// Returns true if this `#EXT-X-STREAM-INF` advertises only audio codecs and no video dimensions.
+    pub fn is_audio_only(&self) -> bool {
+        if self.width.is_some() || self.height.is_some() {
+            return false;
+        }
+        let Some(ref codecs) = self.codecs else {
+            return false;
+        };
+        let lower = codecs.to_ascii_lowercase();
+        let has_video_codec = lower.contains("avc1")
+            || lower.contains("avc3")
+            || lower.contains("hvc1")
+            || lower.contains("hev1")
+            || lower.contains("dvh1")
+            || lower.contains("dvhe")
+            || lower.contains("dav1")
+            || lower.contains("av01")
+            || lower.contains("vp09")
+            || lower.contains("vp9")
+            || lower.contains("mp4v")
+            || lower.contains("vvc1")
+            || lower.contains("vvi1");
+        let has_audio_codec = lower.contains("mp4a")
+            || lower.contains("ac-3")
+            || lower.contains("ec-3")
+            || lower.contains("ac-4")
+            || lower.contains("opus")
+            || lower.contains("flac")
+            || lower.contains("alac")
+            || lower.contains("mp3");
+        !has_video_codec && has_audio_codec
+    }
+
+    pub fn resolution_label(&self) -> String {
+        match self.height {
+            Some(h) if h >= 2160 => format!("{}p (4K)", h),
+            Some(h) if h >= 1440 => format!("{}p (QHD)", h),
+            Some(h) if h >= 1080 => format!("{}p (FHD)", h),
+            Some(h) if h >= 720 => format!("{}p (HD)", h),
+            Some(h) if h > 0 => format!("{}p", h),
+            None if self.bandwidth > 0 => {
+                format!("{:.1} Mbps", self.bandwidth as f64 / 1_000_000.0)
+            }
+            _ => "Auto".to_string(),
+        }
+    }
+}
+
+/// Deduplicated resolution tier discovered from a multivariant HLS (`.m3u8`) master playlist.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HlsResolutionOption {
+    pub height: u32,
+    pub width: Option<u32>,
+    pub max_bandwidth: u64,
+    pub frame_rate: Option<f32>,
+    pub video_range: String,
+    pub codecs: Option<String>,
+    pub label: String,
+}
+
+/// Extracts sorted (highest-to-lowest) resolution options available in a parsed HLS variant list.
+pub fn list_hls_resolutions(variants: &[HlsVariant]) -> Vec<HlsResolutionOption> {
+    let mut map: Vec<HlsResolutionOption> = Vec::new();
+    for v in variants {
+        if v.is_audio_only() {
+            continue;
+        }
+        let Some(h) = v.height.filter(|&h| h > 0) else {
+            continue;
+        };
+        if let Some(existing) = map.iter_mut().find(|opt| opt.height == h) {
+            if v.bandwidth > existing.max_bandwidth {
+                existing.max_bandwidth = v.bandwidth;
+                existing.width = v.width.or(existing.width);
+                existing.frame_rate = v.frame_rate.or(existing.frame_rate);
+                existing.codecs = v.codecs.clone().or_else(|| existing.codecs.clone());
+            }
+            let vr = v.effective_video_range();
+            if vr != "SDR" && existing.video_range == "SDR" {
+                existing.video_range = vr.to_string();
+            }
+        } else {
+            map.push(HlsResolutionOption {
+                height: h,
+                width: v.width,
+                max_bandwidth: v.bandwidth,
+                frame_rate: v.frame_rate,
+                video_range: v.effective_video_range().to_string(),
+                codecs: v.codecs.clone(),
+                label: v.resolution_label(),
+            });
+        }
+    }
+    map.sort_by(|a, b| b.height.cmp(&a.height));
+    map
+}
+
+/// Convenience helper returning deduplicated M3U8 resolution tiers directly from a manifest string.
+pub fn list_hls_resolutions_from_manifest(base_url: &str, text: &str) -> Vec<HlsResolutionOption> {
+    match parse_hls_manifest(base_url, text) {
+        HlsManifest::Master(variants) => list_hls_resolutions(&variants),
+        HlsManifest::Media(_) => Vec::new(),
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -253,9 +358,22 @@ pub fn parse_hls_manifest(base_url: &str, text: &str) -> HlsManifest {
     }
 }
 
+fn estimated_bandwidth_cap_for_height(max_height: u32) -> u64 {
+    match max_height {
+        0 => 0,
+        1..=280 => 700_000,
+        281..=400 => 1_300_000,
+        401..=540 => 2_600_000,
+        541..=800 => 5_800_000,
+        801..=1150 => 12_500_000,
+        1151..=1500 => 22_000_000,
+        _ => 48_000_000,
+    }
+}
+
 /// Picks the best hardware-decodable variant (H.264 / HEVC / Dolby Vision / AV1) up to `max_bandwidth_bps` (0 = unlimited).
 pub fn select_best_variant(variants: &[HlsVariant], max_bandwidth_bps: u64) -> Option<&HlsVariant> {
-    select_best_variant_with_hdr(variants, max_bandwidth_bps, HdrPreference::Auto)
+    select_best_variant_with_options(variants, max_bandwidth_bps, 0, HdrPreference::Auto)
 }
 
 pub fn select_best_variant_with_hdr(
@@ -263,31 +381,58 @@ pub fn select_best_variant_with_hdr(
     max_bandwidth_bps: u64,
     hdr_pref: HdrPreference,
 ) -> Option<&HlsVariant> {
+    select_best_variant_with_options(variants, max_bandwidth_bps, 0, hdr_pref)
+}
+
+/// Picks the optimal HLS variant honoring `max_bandwidth_bps` (`0` = unlimited),
+/// `max_height` (`0` = Auto/Unlimited, or e.g. `2160`/`1080`/`720`/`480`/`360`), and `hdr_pref`.
+pub fn select_best_variant_with_options(
+    variants: &[HlsVariant],
+    max_bandwidth_bps: u64,
+    max_height: u32,
+    hdr_pref: HdrPreference,
+) -> Option<&HlsVariant> {
     if variants.is_empty() {
         return None;
     }
-    let compatible = variants.iter().filter(|v| {
-        if hdr_pref == HdrPreference::ForceSdr && v.effective_video_range() != "SDR" {
-            return false;
-        }
-        v.codecs.as_deref().map_or(true, |c| {
-            let lower = c.to_ascii_lowercase();
-            lower.contains("avc1")
-                || lower.contains("hvc1")
-                || lower.contains("hev1")
-                || lower.contains("dvh1")
-                || lower.contains("dvhe")
-                || lower.contains("dav1")
-                || lower.contains("av01")
-                || !lower.contains("vp09")
-        })
-    });
 
-    let candidates: Vec<&HlsVariant> = compatible.collect();
-    let pool: Vec<&HlsVariant> = if candidates.is_empty() {
-        variants.iter().collect()
+    let has_video_variants = variants.iter().any(|v| !v.is_audio_only());
+    let video_pool: Vec<&HlsVariant> = if has_video_variants {
+        variants.iter().filter(|v| !v.is_audio_only()).collect()
     } else {
-        candidates
+        variants.iter().collect()
+    };
+
+    let compatible: Vec<&HlsVariant> = video_pool
+        .iter()
+        .copied()
+        .filter(|v| {
+            if hdr_pref == HdrPreference::ForceSdr && v.effective_video_range() != "SDR" {
+                return false;
+            }
+            v.codecs.as_deref().map_or(true, |c| {
+                let lower = c.to_ascii_lowercase();
+                lower.contains("avc1")
+                    || lower.contains("avc3")
+                    || lower.contains("hvc1")
+                    || lower.contains("hev1")
+                    || lower.contains("dvh1")
+                    || lower.contains("dvhe")
+                    || lower.contains("dav1")
+                    || lower.contains("av01")
+                    || lower.contains("vp09")
+                    || lower.contains("vp9")
+                    || lower.contains("mp4v")
+                    || (crate::containers::VVC_ENABLED
+                        && (lower.contains("vvc1") || lower.contains("vvi1")))
+            })
+        })
+        .collect();
+
+    let mut pool: Vec<&HlsVariant> = if compatible.is_empty() {
+        video_pool
+    } else {
+        compatible
     };
 
     let hdr_rank = |v: &HlsVariant| -> u8 {
@@ -320,6 +465,44 @@ pub fn select_best_variant_with_hdr(
             }
         }
     };
+
+    if max_height > 0 {
+        let any_has_height = pool.iter().any(|v| v.height.unwrap_or(0) > 0);
+        if any_has_height {
+            let within_height: Vec<&HlsVariant> = pool
+                .iter()
+                .copied()
+                .filter(|v| {
+                    if let Some(h) = v.height.filter(|&h| h > 0) {
+                        h <= max_height
+                    } else {
+                        v.bandwidth <= estimated_bandwidth_cap_for_height(max_height)
+                    }
+                })
+                .collect();
+            if !within_height.is_empty() {
+                pool = within_height;
+            } else {
+                // Every variant exceeds `max_height` (e.g. user requested 360p on a 480p+ stream):
+                // pick the lowest-resolution variant available rather than jumping up to 4K.
+                return pool
+                    .into_iter()
+                    .min_by_key(|v| (v.height.unwrap_or(u32::MAX), v.bandwidth));
+            }
+        } else {
+            let est_bw = estimated_bandwidth_cap_for_height(max_height);
+            let within_bw: Vec<&HlsVariant> = pool
+                .iter()
+                .copied()
+                .filter(|v| v.bandwidth <= est_bw)
+                .collect();
+            if !within_bw.is_empty() {
+                pool = within_bw;
+            } else {
+                return pool.into_iter().min_by_key(|v| v.bandwidth);
+            }
+        }
+    }
 
     if max_bandwidth_bps > 0 {
         if let Some(capped) = pool

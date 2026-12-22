@@ -3,7 +3,7 @@
 
 use std::collections::VecDeque;
 
-use crate::audio::{BroadcastAudioFramer, NormalizedAudioFrame};
+use crate::audio::{AudioFormat, BroadcastAudioFramer, NormalizedAudioFrame};
 use crate::flv::FlvDemuxer;
 use crate::probe::{probe_stream, ContainerFormat, EngineRoute, FallbackReason};
 use crate::rtp_udp::{RtpReorderBuffer, RtpReorderStats};
@@ -11,13 +11,130 @@ use crate::subtitles::{
     parse_subtitles_auto, SubtitleCue, SubtitleFormat, SubtitleTrackInfo, TeletextSubtitleDecoder,
 };
 use crate::ts::{AudioTrackInfo, DemuxPacket, MpegTsDemuxer, TsDemuxStats};
-use crate::video::{NormalizedVideoFrame, VideoBitstreamNormalizer};
+use crate::video::{HdrFormat, NormalizedVideoFrame, VideoBitstreamNormalizer, VideoCodec, VideoFormat};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PipelineEvent {
     VideoFrame(NormalizedVideoFrame),
     AudioFrame(NormalizedAudioFrame),
     FallbackToNativePlayer(FallbackReason),
+}
+
+/// Structured incoming codec & decoded playback format summary for Statistics / Diagnostics HUDs.
+#[derive(Debug, Clone, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StreamFormatStats {
+    pub incoming_video_codec: String,
+    pub incoming_audio_codec: String,
+    pub incoming_codec: String,
+    pub playback_video_format: String,
+    pub playback_audio_format: String,
+    pub playback_format: String,
+}
+
+/// Builds a uniform, cross-platform Incoming Codec + Decoded Playback Format summary.
+pub fn describe_stream_and_playback_formats(
+    vfmt: Option<&VideoFormat>,
+    afmt: Option<&AudioFormat>,
+    audio_output_mode: &str,
+) -> StreamFormatStats {
+    let incoming_video_codec = match vfmt {
+        Some(vf) => {
+            let profile = match (vf.codec, vf.profile_idc, vf.bit_depth) {
+                (VideoCodec::H264, 100, _) => " High",
+                (VideoCodec::H264, 77, _) => " Main",
+                (VideoCodec::H264, 66, _) => " Baseline",
+                (VideoCodec::Hevc, _, d) if d >= 10 => " Main 10",
+                (VideoCodec::Hevc, _, _) => " Main",
+                (VideoCodec::Av1, _, d) if d >= 10 => " Main 10",
+                (VideoCodec::Av1, _, _) => " Main",
+                _ => "",
+            };
+            format!("{}{}", vf.codec.display_name(), profile)
+        }
+        None => String::new(),
+    };
+
+    let incoming_audio_codec = match afmt {
+        Some(af) => af.codec.display_name().to_string(),
+        None => String::new(),
+    };
+
+    let incoming_codec = match (incoming_video_codec.is_empty(), incoming_audio_codec.is_empty()) {
+        (false, false) => format!("{} + {}", incoming_video_codec, incoming_audio_codec),
+        (false, true) => incoming_video_codec.clone(),
+        (true, false) => incoming_audio_codec.clone(),
+        (true, true) => "—".to_string(),
+    };
+
+    let playback_video_format = match vfmt {
+        Some(vf) => {
+            let pix = if vf.bit_depth >= 10 { "P010 10-bit" } else { "NV12 8-bit" };
+            let gamut = if vf.colorimetry.is_bt2020() || vf.hdr_format.is_hdr() {
+                "BT.2020"
+            } else if vf.colorimetry.color_primaries == 12 {
+                "Display P3"
+            } else {
+                "BT.709"
+            };
+            let transfer = match vf.hdr_format {
+                HdrFormat::DolbyVision => "Dolby Vision",
+                HdrFormat::Hdr10Plus => "PQ (HDR10+)",
+                HdrFormat::Hdr10 => "PQ (HDR10)",
+                HdrFormat::Hlg => "HLG",
+                HdrFormat::HdrVivid => "HDR Vivid",
+                HdrFormat::SlHdr => "SL-HDR",
+                HdrFormat::Sdr => "SDR",
+            };
+            let range = if vf.colorimetry.full_range { "Full" } else { "Limited" };
+            format!("{} {} {} ({})", pix, gamut, transfer, range)
+        }
+        None => String::new(),
+    };
+
+    let playback_audio_format = match afmt {
+        Some(af) => {
+            let ch_label = match af.channels {
+                1 => "1.0".to_string(),
+                2 => "2.0".to_string(),
+                6 => "5.1".to_string(),
+                8 => "7.1".to_string(),
+                c if c > 0 => format!("{}ch", c),
+                _ => "2.0".to_string(),
+            };
+            let khz = if af.sample_rate > 0 {
+                format!(" {:.1}kHz", af.sample_rate as f64 / 1000.0)
+            } else {
+                String::new()
+            };
+            let passthrough = audio_output_mode.eq_ignore_ascii_case("passthrough")
+                && af.codec.supports_iec61937_passthrough();
+            if passthrough || !af.codec.supports_software_decode() {
+                format!("IEC 61937 Bitstream {}{}", ch_label, khz)
+            } else if audio_output_mode.eq_ignore_ascii_case("stereo") {
+                format!("PCM 2.0 Downmix{}", khz)
+            } else {
+                format!("PCM {}{}", ch_label, khz)
+            }
+        }
+        None => String::new(),
+    };
+
+    let playback_format = match (playback_video_format.is_empty(), playback_audio_format.is_empty()) {
+        (false, false) => format!("{} · {}", playback_video_format, playback_audio_format),
+        (false, true) => playback_video_format.clone(),
+        (true, false) => playback_audio_format.clone(),
+        (true, true) => "—".to_string(),
+    };
+
+    StreamFormatStats {
+        incoming_video_codec,
+        incoming_audio_codec,
+        incoming_codec,
+        playback_video_format,
+        playback_audio_format,
+        playback_format,
+    }
 }
 
 /// Proportional-Integral (PI) Live-Edge Rate Controller (`0.94x -> 1.00x -> 1.03x`).
@@ -83,6 +200,8 @@ pub struct TsMediaSession {
     rtp_reorder: RtpReorderBuffer,
     video_norm: Option<VideoBitstreamNormalizer>,
     audio_framer: BroadcastAudioFramer,
+    last_video_format: Option<VideoFormat>,
+    last_audio_format: Option<AudioFormat>,
     teletext_dec: TeletextSubtitleDecoder,
     pending_subtitles: VecDeque<SubtitleCue>,
     external_subtitle_tracks: Vec<SubtitleTrackInfo>,
@@ -105,6 +224,8 @@ impl TsMediaSession {
             rtp_reorder: RtpReorderBuffer::new(16),
             video_norm: None,
             audio_framer: BroadcastAudioFramer::new(),
+            last_video_format: None,
+            last_audio_format: None,
             teletext_dec: TeletextSubtitleDecoder::new(888),
             pending_subtitles: VecDeque::new(),
             external_subtitle_tracks: Vec::new(),
@@ -115,6 +236,14 @@ impl TsMediaSession {
             video_frames_emitted: 0,
             audio_frames_emitted: 0,
         }
+    }
+
+    pub fn format_stats(&self, audio_output_mode: &str) -> StreamFormatStats {
+        describe_stream_and_playback_formats(
+            self.last_video_format.as_ref(),
+            self.last_audio_format.as_ref(),
+            audio_output_mode,
+        )
     }
 
     pub fn audio_tracks(&self) -> &[AudioTrackInfo] {
@@ -129,6 +258,7 @@ impl TsMediaSession {
     pub fn select_audio_track(&mut self, index: usize) -> bool {
         if self.demuxer.select_audio_track(index) {
             self.audio_framer.reset();
+            self.last_audio_format = None;
             if let Some(track) = self.demuxer.audio_tracks().get(index) {
                 self.audio_framer.set_atmos_hint(track.is_atmos);
             }
@@ -291,8 +421,18 @@ impl TsMediaSession {
                 let flv_events = flv.push_bytes(chunk);
                 for ev in flv_events {
                     match ev {
-                        PipelineEvent::VideoFrame(_) => self.video_frames_emitted += 1,
-                        PipelineEvent::AudioFrame(_) => self.audio_frames_emitted += 1,
+                        PipelineEvent::VideoFrame(ref vf) => {
+                            if let Some(ref fmt) = vf.new_format {
+                                self.last_video_format = Some(fmt.clone());
+                            }
+                            self.video_frames_emitted += 1;
+                        }
+                        PipelineEvent::AudioFrame(ref af) => {
+                            if let Some(ref fmt) = af.new_format {
+                                self.last_audio_format = Some(fmt.clone());
+                            }
+                            self.audio_frames_emitted += 1;
+                        }
                         PipelineEvent::FallbackToNativePlayer(_) => {}
                     }
                     events.push(ev);
@@ -388,6 +528,9 @@ impl TsMediaSession {
                         norm.set_dolby_vision_hint(dv_profile);
                     }
                     if let Some(frame) = norm.push_annex_b_access_unit(&payload, pts_90k, dts_90k) {
+                        if let Some(ref fmt) = frame.new_format {
+                            self.last_video_format = Some(fmt.clone());
+                        }
                         self.video_frames_emitted += 1;
                         events.push(PipelineEvent::VideoFrame(frame));
                     }
@@ -399,6 +542,9 @@ impl TsMediaSession {
                     payload,
                 } => {
                     for aframe in self.audio_framer.push_pes(codec, &payload, pts_90k) {
+                        if let Some(ref fmt) = aframe.new_format {
+                            self.last_audio_format = Some(fmt.clone());
+                        }
                         self.audio_frames_emitted += 1;
                         events.push(PipelineEvent::AudioFrame(aframe));
                     }

@@ -132,10 +132,78 @@ public struct HlsSegmentItem: Decodable, Sendable {
     public let discontinuity: Bool
 }
 
+public enum StreamProtocolFilter: String, CaseIterable, Identifiable, Sendable {
+    case all = "All"
+    case m3u8 = "M3U8 / HLS"
+    case ts = "MPEG-TS"
+    case udpRtp = "UDP / RTP"
+    case catchup = "Catch-up"
+    case multiRoute = "Multi-Line"
+
+    public var id: String { rawValue }
+
+    public var code: String {
+        switch self {
+        case .all: return "all"
+        case .m3u8: return "m3u8"
+        case .ts: return "ts"
+        case .udpRtp: return "udp_rtp"
+        case .catchup: return "catchup"
+        case .multiRoute: return "multi_route"
+        }
+    }
+
+    public var systemImage: String {
+        switch self {
+        case .all: return "square.grid.2x2"
+        case .m3u8: return "waveform.badge.magnifyingglass"
+        case .ts: return "antenna.radiowaves.left.and.right"
+        case .udpRtp: return "network"
+        case .catchup: return "clock.arrow.circlepath"
+        case .multiRoute: return "arrow.triangle.branch"
+        }
+    }
+}
+
+public struct HlsVariantOption: Codable, Identifiable, Equatable, Hashable, Sendable {
+    public var id: Int { height }
+    public let height: Int
+    public let width: Int?
+    public let maxBandwidth: UInt64
+    public let frameRate: Double?
+    public let videoRange: String
+    public let codecs: String?
+    public let label: String
+
+    public var displayTitle: String {
+        var parts = [label]
+        if videoRange != "SDR" && !videoRange.isEmpty {
+            parts.append(videoRange)
+        }
+        if maxBandwidth > 0 {
+            parts.append(String(format: "%.1f Mbps", Double(maxBandwidth) / 1_000_000.0))
+        }
+        return parts.joined(separator: " · ")
+    }
+}
+
+public struct StreamFormatStatsRecord: Decodable, Sendable {
+    public let incomingVideoCodec: String
+    public let incomingAudioCodec: String
+    public let incomingCodec: String
+    public let playbackVideoFormat: String
+    public let playbackAudioFormat: String
+    public let playbackFormat: String
+}
+
 public struct HlsIngestResponse: Decodable, Sendable {
     public let kind: String
     public let uri: String?
     public let bandwidth: UInt64?
+    public let width: UInt32?
+    public let height: UInt32?
+    public let codecs: String?
+    public let resolutionLabel: String?
     public let videoRange: String?
     public let reason: String?
     public let targetDuration: Double?
@@ -430,6 +498,8 @@ public struct PlaybackDiagnostics: Sendable {
     public var activeEngine: ActiveEngineKind = .idle
     public var fallbackReason: String?
     public var videoCodec: String = "—"
+    public var incomingCodec: String = "—"
+    public var playbackFormat: String = "—"
     public var decodeBackendBadge: String = "HW"
     public var decoderName: String = "—"
     public var width: UInt32 = 0
@@ -474,6 +544,41 @@ public struct PlaybackDiagnostics: Sendable {
             return parts.joined(separator: " · ")
         }
         return audioSummary
+    }
+
+    public var effectiveIncomingCodec: String {
+        if !incomingCodec.isEmpty && incomingCodec != "—" {
+            return incomingCodec
+        }
+        let v = (videoCodec.isEmpty || videoCodec == "—" || videoCodec == "Apple AVPlayer") ? "" : videoCodec
+        let a = !audioCodec.isEmpty ? audioCodec : ((audioSummary != "—" && !audioSummary.isEmpty) ? (audioSummary.components(separatedBy: " · ").first ?? "") : "")
+        if !v.isEmpty && !a.isEmpty { return "\(v) + \(a)" }
+        if !v.isEmpty { return v }
+        if !a.isEmpty { return a }
+        return "—"
+    }
+
+    public var effectivePlaybackFormat: String {
+        if !playbackFormat.isEmpty && playbackFormat != "—" {
+            return playbackFormat
+        }
+        var parts: [String] = []
+        if width > 0 && height > 0 {
+            let pix = bitDepth >= 10 ? "P010 10-bit" : "NV12 8-bit"
+            let color = !hdrBadge.isEmpty ? "BT.2020 \(hdrBadge)" : "BT.709 SDR"
+            parts.append("\(pix) \(color)")
+        }
+        if !audioChannels.isEmpty || audioSampleRateHz > 0 {
+            var aud = "PCM"
+            if !audioChannels.isEmpty { aud += " \(audioChannels)" }
+            if audioSampleRateHz > 0 {
+                aud += String(format: " %.1fkHz", Double(audioSampleRateHz) / 1000.0)
+            }
+            parts.append(aud)
+        } else if audioSummary != "—" && !audioSummary.isEmpty {
+            parts.append("PCM · \(audioSummary)")
+        }
+        return parts.isEmpty ? "—" : parts.joined(separator: " · ")
     }
 
     public var systemUsageSummary: String {
@@ -586,6 +691,8 @@ public struct AppSettingsRecord: Codable, Equatable, Sendable {
     public var proxyMode: String?
     public var proxyUrl: String?
     public var noProxy: String?
+    public var hlsMaxHeight: Int?
+    public var sidebarWidth: Int?
 }
 
 public struct McpCommandRecord: Decodable, Sendable {
@@ -619,6 +726,11 @@ public struct McpCommandRecord: Decodable, Sendable {
     public let username: String?
     public let password: String?
     public let playlistId: Int64?
+    public let positionMs: Int64?
+    public let deltaMs: Int64?
+    public let speed: Double?
+    public let hlsMaxHeight: Int?
+    public let playbackSpeed: Double?
     public let settings: AppSettingsRecord?
 }
 
@@ -644,4 +756,13 @@ public struct McpPlayerStatusPayload: Encodable, Sendable {
     public let hdrFormat: String?
     public let audioCodec: String?
     public let audioTrackIndex: Int
+    public let activeTab: String
+    public let isFullscreen: Bool
+    public let playbackSpeed: Float
+    public let positionMs: Int64
+    public let durationMs: Int64
+    public let hlsMaxHeight: Int
+    public let incomingCodec: String?
+    public let playbackFormat: String?
+    public let currentMediaItemId: Int64?
 }

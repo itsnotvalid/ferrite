@@ -14,6 +14,7 @@ import androidx.media3.common.C
 import androidx.media3.common.MediaItem
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
+import androidx.media3.common.Tracks
 import androidx.media3.common.VideoSize
 import androidx.media3.common.text.CueGroup
 import androidx.media3.datasource.DefaultHttpDataSource
@@ -26,7 +27,7 @@ import io.ngjames.ferrite.StreamRoute
 import java.io.File
 import java.util.Locale
 
-private class AndroidSystemTelemetrySampler {
+private class AndroidSystemMetricsSampler {
     private var lastWallMs: Long = 0L
     private var lastCpuTicks: Long = 0L
     private var lastCpuPct: Float = 0f
@@ -68,10 +69,10 @@ private class AndroidSystemTelemetrySampler {
 }
 
 /**
- * Coordinates hybrid playback on Android & Android TV:
- * 1. Primary path: Rust `ferrite-media` demuxer + hardware/software `MediaCodec` (`Surface`) + `AudioTrack` PI rate sync
- * 2. Automatic circuit-breaker fallback: `androidx.media3.exoplayer.ExoPlayer` for DRM, AES-128/fMP4 HLS, MP4 VOD,
- *    or unsupported profiles, plus `SmartRouter` latency-probed multi-line & split-proxy failover.
+ * Coordinates hybrid Live TV & dedicated VOD playback on Android & Android TV:
+ * 1. Primary broadcast path: Rust `ferrite-media` demuxer + hardware/software `MediaCodec` (`Surface`) + `AudioTrack`
+ * 2. Dedicated VOD & adaptive HLS/DASH/MP4 engine: `androidx.media3.exoplayer.ExoPlayer` with timeline seeking,
+ *    playback speed (`0.5x–2.0x`), M3U8 max-resolution cap (`Auto` default), and local Incoming Codec + Playback Format stats.
  */
 @androidx.annotation.OptIn(androidx.media3.common.util.UnstableApi::class)
 class HybridAndroidPlayer(private val context: Context) : FerriteCodecEngine.Listener {
@@ -79,10 +80,12 @@ class HybridAndroidPlayer(private val context: Context) : FerriteCodecEngine.Lis
     enum class EngineMode { AUTO_HYBRID, FORCE_RUST, FORCE_EXOPLAYER }
 
     var catalogRef: CatalogRepository? = null
-    var onStateChanged: ((PlaybackTelemetry, String?) -> Unit)? = null
+    var onStateChanged: ((PlaybackStats, String?) -> Unit)? = null
     var engineMode: EngineMode = EngineMode.AUTO_HYBRID
     var hdrPreference: String = "auto"
     var decodeMode: String = "auto"
+    var hlsMaxHeight: Int = 0
+    var playbackSpeed: Float = 1.0f
     var audioOutputMode: String = "auto"
     var backgroundPlayOffscreen: Boolean = false
     var subtitlesEnabled: Boolean = true
@@ -96,9 +99,17 @@ class HybridAndroidPlayer(private val context: Context) : FerriteCodecEngine.Lis
     private val probeExecutor = java.util.concurrent.Executors.newFixedThreadPool(2)
     private val rustEngine = FerriteCodecEngine(context.applicationContext).also { it.listener = this }
     private var exoPlayer: ExoPlayer? = null
-    private val sysSampler = AndroidSystemTelemetrySampler()
+    private val sysSampler = AndroidSystemMetricsSampler()
 
     var currentChannel: ChannelRecord? = null
+        private set
+    var isVodSession: Boolean = false
+        private set
+    var currentMediaTitle: String? = null
+        private set
+    var currentMediaItemId: Long? = null
+        private set
+    var currentMediaUrl: String? = null
         private set
     var routes: List<StreamRoute> = emptyList()
         private set
@@ -116,6 +127,8 @@ class HybridAndroidPlayer(private val context: Context) : FerriteCodecEngine.Lis
     private var activeRouteViaProxy: Boolean = false
     private var activeRouteProxyOverride: String? = null
     private var startupMillisSnapshot: Long? = null
+    private var pendingVodSeekMs: Long = 0L
+    private var discoveredExoHeights: List<Int> = emptyList()
     @Volatile private var playGeneration: Long = 0L
     private val triedRouteIndices = HashSet<Int>()
 
@@ -138,34 +151,34 @@ class HybridAndroidPlayer(private val context: Context) : FerriteCodecEngine.Lis
         exoPlayer?.volume = vol
     }
 
-    var telemetry = PlaybackTelemetry()
+    var stats = PlaybackStats()
         private set
 
     private val watchdogRunnable = Runnable {
-        if (telemetry.engineName.startsWith("RUST") && startupMillisSnapshot == null) {
+        if (stats.engineName.startsWith("RUST") && startupMillisSnapshot == null) {
             fallbackToExoPlayer("startup_watchdog_timeout")
         }
     }
 
-    private val liveTelemetryRunnable = object : Runnable {
+    private val liveStatsRunnable = object : Runnable {
         override fun run() {
-            if (telemetry.engineName == "IDLE") return
+            if (stats.engineName == "IDLE") return
             val (cpuPct, ramMb, vramMb) = sysSampler.sample()
             val p = exoPlayer
-            if (p != null && telemetry.engineName.startsWith("EXOPLAYER")) {
+            if (p != null && stats.engineName.startsWith("EXOPLAYER")) {
                 val vf = p.videoFormat
                 val af = p.audioFormat
-                val vCodec = formatMimeName(vf?.sampleMimeType) ?: telemetry.videoCodec
-                val w = vf?.width?.takeIf { it > 0 } ?: telemetry.width
-                val h = vf?.height?.takeIf { it > 0 } ?: telemetry.height
-                val fps = vf?.frameRate?.takeIf { it > 0f } ?: telemetry.fps
+                val vCodec = formatMimeName(vf?.sampleMimeType) ?: stats.videoCodec
+                val w = vf?.width?.takeIf { it > 0 } ?: stats.width
+                val h = vf?.height?.takeIf { it > 0 } ?: stats.height
+                val fps = vf?.frameRate?.takeIf { it > 0f } ?: stats.fps
                 val hdr = when (vf?.colorInfo?.colorTransfer) {
                     C.COLOR_TRANSFER_ST2084 -> "HDR10 (PQ)"
                     C.COLOR_TRANSFER_HLG -> "HLG"
                     else -> if (vf?.sampleMimeType == "video/dolby-vision") "Dolby Vision" else "SDR"
                 }
                 val depth = if (hdr != "SDR") 10 else 8
-                val aCodec = formatMimeName(af?.sampleMimeType)
+                val aCodec = formatMimeName(af?.sampleMimeType) ?: ""
                 val aCh = when (af?.channelCount) {
                     1 -> "1.0"
                     2 -> "2.0"
@@ -174,16 +187,42 @@ class HybridAndroidPlayer(private val context: Context) : FerriteCodecEngine.Lis
                     else -> af?.channelCount?.takeIf { it > 0 }?.let { "${it}ch" } ?: ""
                 }
                 val aRate = af?.sampleRate?.takeIf { it > 0 }?.let { String.format(Locale.US, "%.1f kHz", it / 1000.0) } ?: ""
-                val aSummary = listOfNotNull(aCodec, aCh.ifEmpty { null }, aRate.ifEmpty { null })
+                val aSummary = listOfNotNull(aCodec.ifEmpty { null }, aCh.ifEmpty { null }, aRate.ifEmpty { null })
                     .joinToString(" · ")
-                    .ifEmpty { telemetry.audioSummary }
+                    .ifEmpty { stats.audioSummary }
+                val incVideo = if (vCodec != "—" && vCodec != "Media3 ExoPlayer") vCodec else ""
+                val incCombined = when {
+                    incVideo.isNotEmpty() && aCodec.isNotEmpty() -> "$incVideo + $aCodec"
+                    incVideo.isNotEmpty() -> incVideo
+                    aCodec.isNotEmpty() -> aCodec
+                    else -> "Probing…"
+                }
+                val pixFmt = if (depth >= 10) "Hardware Surface 10-bit $hdr" else "Hardware Surface 8-bit SDR"
+                val audFmt = if (audioOutputMode == "passthrough") {
+                    "IEC 61937 Bitstream"
+                } else if (aRate.isNotEmpty()) {
+                    "AudioTrack PCM $aRate ${aCh.ifEmpty { "2.0" }}"
+                } else {
+                    "AudioTrack PCM"
+                }
+                val playFmt = "$pixFmt · $audFmt"
                 val bitrateBps = ((vf?.bitrate?.takeIf { it > 0 } ?: 0) + (af?.bitrate?.takeIf { it > 0 } ?: 0)).toDouble()
-                val mbps = if (bitrateBps > 0.0) bitrateBps / 1_000_000.0 else telemetry.bitrateMbps
+                val mbps = if (bitrateBps > 0.0) bitrateBps / 1_000_000.0 else stats.bitrateMbps
                 val bufMs = p.totalBufferedDuration.coerceAtLeast(0L).toDouble()
-                val drops = p.videoDecoderCounters?.droppedBufferCount?.toLong() ?: telemetry.droppedFrames
+                val drops = p.videoDecoderCounters?.droppedBufferCount?.toLong() ?: stats.droppedFrames
                 val rate = if (p.isPlaying) p.playbackParameters.speed else 0f
-                telemetry = telemetry.copy(
+                val curPos = p.currentPosition.coerceAtLeast(0L)
+                val dur = p.duration.takeIf { it != C.TIME_UNSET && it > 0L } ?: 0L
+                val itemId = currentMediaItemId
+                if (isVodSession && itemId != null && itemId > 0L && dur > 0L) {
+                    runCatching { catalogRef?.updateMediaProgress(itemId, curPos, dur) }
+                }
+                stats = stats.copy(
                     videoCodec = vCodec,
+                    incomingVideoCodec = incVideo,
+                    incomingAudioCodec = aCodec,
+                    incomingCodec = incCombined,
+                    playbackFormat = playFmt,
                     width = w,
                     height = h,
                     fps = fps,
@@ -192,6 +231,10 @@ class HybridAndroidPlayer(private val context: Context) : FerriteCodecEngine.Lis
                     decoderName = "Media3 ExoPlayer (MediaCodec)",
                     audioSummary = aSummary,
                     playbackRate = rate,
+                    positionMs = curPos,
+                    durationMs = dur,
+                    availableHlsHeights = discoveredExoHeights,
+                    activeHlsMaxHeight = hlsMaxHeight,
                     bufferedMs = bufMs,
                     bitrateMbps = mbps,
                     droppedFrames = drops,
@@ -200,18 +243,19 @@ class HybridAndroidPlayer(private val context: Context) : FerriteCodecEngine.Lis
                     vramMb = vramMb
                 )
             } else {
-                val decName = if (telemetry.decoderName.isEmpty()) {
+                val decName = if (stats.decoderName.isEmpty()) {
                     if (decodeMode.equals("software", ignoreCase = true)) "MediaCodec SW" else "MediaCodec HW"
-                } else telemetry.decoderName
-                telemetry = telemetry.copy(
+                } else stats.decoderName
+                stats = stats.copy(
                     decoderName = decName,
+                    activeHlsMaxHeight = hlsMaxHeight,
                     cpuPercent = cpuPct,
                     memoryMb = ramMb,
                     vramMb = vramMb
                 )
             }
-            onStateChanged?.invoke(telemetry, null)
-            mainHandler.postDelayed(this, 1000L)
+            onStateChanged?.invoke(stats, null)
+            mainHandler.postDelayed(this, 500L)
         }
     }
 
@@ -236,9 +280,9 @@ class HybridAndroidPlayer(private val context: Context) : FerriteCodecEngine.Lis
         else -> mime?.substringAfter('/')?.uppercase(Locale.US)
     }
 
-    private fun startLiveTelemetryLoop() {
-        mainHandler.removeCallbacks(liveTelemetryRunnable)
-        mainHandler.postDelayed(liveTelemetryRunnable, 500L)
+    private fun startLiveStatsLoop() {
+        mainHandler.removeCallbacks(liveStatsRunnable)
+        mainHandler.postDelayed(liveStatsRunnable, 350L)
     }
 
     fun attachSurface(surface: Surface?) {
@@ -270,8 +314,8 @@ class HybridAndroidPlayer(private val context: Context) : FerriteCodecEngine.Lis
                 .build()
         }
         if (!subtitlesEnabled) {
-            telemetry = telemetry.copy(activeSubtitle = "")
-            onStateChanged?.invoke(telemetry, null)
+            stats = stats.copy(activeSubtitle = "")
+            onStateChanged?.invoke(stats, null)
         }
         return true
     }
@@ -285,6 +329,78 @@ class HybridAndroidPlayer(private val context: Context) : FerriteCodecEngine.Lis
         rustEngine.setSubtitleDelayMs(delayMs)
     }
 
+    fun seekTo(positionMs: Long) {
+        val target = positionMs.coerceAtLeast(0L)
+        exoPlayer?.let { p ->
+            val dur = p.duration.takeIf { it != C.TIME_UNSET && it > 0L }
+            val clamped = if (dur != null) target.coerceIn(0L, dur) else target
+            p.seekTo(clamped)
+            stats = stats.copy(positionMs = clamped)
+            onStateChanged?.invoke(stats, null)
+        }
+    }
+
+    fun seekRelative(deltaMs: Long) {
+        exoPlayer?.let { p ->
+            val cur = p.currentPosition.coerceAtLeast(0L)
+            seekTo((cur + deltaMs).coerceAtLeast(0L))
+        }
+    }
+
+    fun updatePlaybackSpeed(speed: Float) {
+        val clamped = speed.coerceIn(0.25f, 4.0f)
+        playbackSpeed = clamped
+        exoPlayer?.setPlaybackSpeed(clamped)
+        stats = stats.copy(playbackRate = if (isPlaying) clamped else 0f)
+        onStateChanged?.invoke(stats, null)
+    }
+
+    fun applyHlsMaxHeight(maxHeight: Int) {
+        val clean = maxHeight.coerceAtLeast(0)
+        hlsMaxHeight = clean
+        val p = exoPlayer
+        if (p != null && stats.engineName.startsWith("EXOPLAYER")) {
+            val builder = p.trackSelectionParameters.buildUpon()
+            if (clean > 0) {
+                builder.setMaxVideoSize((clean * 16) / 9 + 64, clean)
+            } else {
+                builder.clearVideoSizeConstraints()
+            }
+            p.trackSelectionParameters = builder.build()
+            stats = stats.copy(activeHlsMaxHeight = clean)
+            onStateChanged?.invoke(stats, null)
+        } else if (isPlaying && activeUrl != null) {
+            startUrl(activeUrl!!, activeUserAgent, activeReferer)
+        }
+    }
+
+    /**
+     * Dedicated VOD playback path (Library items, local files, shares, catch-up, HLS VOD manifests).
+     * Never hijacks `currentChannel` or the Live TV workspace.
+     */
+    fun playVodStream(
+        title: String,
+        url: String,
+        mediaItemId: Long? = null,
+        startPositionMs: Long = 0L
+    ) {
+        playGeneration++
+        currentChannel = null
+        isVodSession = true
+        currentMediaTitle = title
+        currentMediaItemId = mediaItemId
+        currentMediaUrl = url
+        pendingVodSeekMs = startPositionMs.coerceAtLeast(0L)
+        discoveredExoHeights = emptyList()
+        routes = listOf(StreamRoute(0, url, title, null, null))
+        activeRouteIdx = 0
+        triedRouteIndices.clear()
+        triedRouteIndices.add(0)
+        activeRouteViaProxy = proxyMode.equals("all", ignoreCase = true) && proxyUrl.isNotBlank()
+        activeRouteProxyOverride = null
+        startUrl(url, null, null)
+    }
+
     fun playChannel(
         channel: ChannelRecord,
         streamRoutes: List<StreamRoute>,
@@ -292,6 +408,12 @@ class HybridAndroidPlayer(private val context: Context) : FerriteCodecEngine.Lis
         routeIndex: Int? = null
     ) {
         val gen = ++playGeneration
+        isVodSession = false
+        currentMediaTitle = null
+        currentMediaItemId = null
+        currentMediaUrl = null
+        pendingVodSeekMs = 0L
+        discoveredExoHeights = emptyList()
         currentChannel = channel
         routes = streamRoutes
         selectedAudioTrackIndex = 0
@@ -353,7 +475,7 @@ class HybridAndroidPlayer(private val context: Context) : FerriteCodecEngine.Lis
     fun stop() {
         playGeneration++
         mainHandler.removeCallbacks(watchdogRunnable)
-        mainHandler.removeCallbacks(liveTelemetryRunnable)
+        mainHandler.removeCallbacks(liveStatsRunnable)
         rustEngine.stop()
         exoPlayer?.stop()
         exoPlayer?.release()
@@ -361,13 +483,14 @@ class HybridAndroidPlayer(private val context: Context) : FerriteCodecEngine.Lis
         isPlaying = false
         selectedAudioTrackIndex = 0
         startupMillisSnapshot = null
-        telemetry = PlaybackTelemetry()
-        onStateChanged?.invoke(telemetry, null)
+        discoveredExoHeights = emptyList()
+        stats = PlaybackStats()
+        onStateChanged?.invoke(stats, null)
     }
 
     private fun startUrl(url: String, userAgent: String?, referer: String?) {
         mainHandler.removeCallbacks(watchdogRunnable)
-        mainHandler.removeCallbacks(liveTelemetryRunnable)
+        mainHandler.removeCallbacks(liveStatsRunnable)
         rustEngine.stop()
         exoPlayer?.stop()
 
@@ -387,7 +510,7 @@ class HybridAndroidPlayer(private val context: Context) : FerriteCodecEngine.Lis
             else -> "off"
         }
         val effectiveProxyUrl = activeRouteProxyOverride?.takeIf { it.isNotBlank() } ?: proxyUrl
-        val isLocal = url.startsWith("file://") || url.startsWith("/")
+        val isLocal = url.startsWith("file://") || url.startsWith("/") || url.startsWith("content://")
         val exoTransportBlocked = !isLocal && (
             (effectiveProxyMode != "off" && effectiveProxyUrl.isNotBlank()) ||
                 ipStackMode.equals("ipv4_only", ignoreCase = true) ||
@@ -401,8 +524,8 @@ class HybridAndroidPlayer(private val context: Context) : FerriteCodecEngine.Lis
             if (exoTransportBlocked) {
                 isPlaying = false
                 onStateChanged?.invoke(
-                    telemetry,
-                    "ExoPlayer cannot enforce the configured proxy or strict IPv4/IPv6 stack; switch Engine to Auto/Rust in Preferences."
+                    stats,
+                    "ExoPlayer cannot enforce the configured proxy or strict IPv4/IPv6 stack; switch Engine to Auto/Rust in Settings."
                 )
                 return
             }
@@ -411,11 +534,15 @@ class HybridAndroidPlayer(private val context: Context) : FerriteCodecEngine.Lis
         }
 
         val lower = url.substringBefore('?').lowercase()
-        if (engineMode == EngineMode.AUTO_HYBRID &&
-            !exoTransportBlocked &&
-            (lower.endsWith(".mp4") || lower.endsWith(".m4v") || (probe == NativeBridge.ROUTE_NATIVE_FALLBACK && lower.endsWith(".mpd")))
+        val preferExoForVod = isVodSession && !isUdpOrFlv && !exoTransportBlocked && engineMode != EngineMode.FORCE_RUST
+        if (preferExoForVod ||
+            (engineMode == EngineMode.AUTO_HYBRID &&
+                !exoTransportBlocked &&
+                (isLocal || lower.endsWith(".mp4") || lower.endsWith(".mkv") || lower.endsWith(".webm") ||
+                    lower.endsWith(".mov") || lower.endsWith(".m4v") ||
+                    (probe == NativeBridge.ROUTE_NATIVE_FALLBACK && lower.endsWith(".mpd"))))
         ) {
-            launchExoPlayer(url, userAgent, referer, "direct_vod_or_dash")
+            launchExoPlayer(url, userAgent, referer, if (isVodSession) "vod_player" else "direct_vod_or_dash")
             return
         }
 
@@ -430,14 +557,15 @@ class HybridAndroidPlayer(private val context: Context) : FerriteCodecEngine.Lis
             decodeMode.equals("software", ignoreCase = true) -> "RUST + SW MEDIACODEC"
             else -> "RUST + HW MEDIACODEC"
         }
-        telemetry = PlaybackTelemetry(
+        stats = PlaybackStats(
             engineName = initEngineName,
             decodeBadge = if (decodeMode.equals("software", ignoreCase = true)) "SW" else "HW",
             decoderName = if (decodeMode.equals("software", ignoreCase = true)) "MediaCodec SW" else "MediaCodec HW",
+            activeHlsMaxHeight = hlsMaxHeight,
             networkBadge = ipStackMode.uppercase() + if (effectiveProxyMode != "off" && effectiveProxyUrl.isNotBlank()) " · PROXY" else ""
         )
-        onStateChanged?.invoke(telemetry, null)
-        startLiveTelemetryLoop()
+        onStateChanged?.invoke(stats, null)
+        startLiveStatsLoop()
 
         rustEngine.setVolume(if (isMuted) 0f else volumeLevel)
         rustEngine.start(
@@ -448,6 +576,7 @@ class HybridAndroidPlayer(private val context: Context) : FerriteCodecEngine.Lis
             referer = referer,
             hdrPreference = hdrPreference,
             decodeMode = decodeMode,
+            hlsMaxHeight = hlsMaxHeight,
             ipStackMode = ipStackMode,
             proxyMode = effectiveProxyMode,
             proxyUrl = effectiveProxyUrl,
@@ -476,33 +605,70 @@ class HybridAndroidPlayer(private val context: Context) : FerriteCodecEngine.Lis
             .setAllowCrossProtocolRedirects(false)
 
         exoPlayer?.release()
+        val isLocalUri = url.startsWith("file://") || url.startsWith("/") || url.startsWith("content://")
         val player = ExoPlayer.Builder(context)
-            .setMediaSourceFactory(DefaultMediaSourceFactory(context).setDataSourceFactory(httpFactory))
+            .apply {
+                if (!isLocalUri) {
+                    setMediaSourceFactory(DefaultMediaSourceFactory(context).setDataSourceFactory(httpFactory))
+                }
+            }
             .build()
             .also { exoPlayer = it }
 
-        player.trackSelectionParameters = player.trackSelectionParameters
+        val trackParams = player.trackSelectionParameters
             .buildUpon()
             .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, !subtitlesEnabled)
+            .apply {
+                if (hlsMaxHeight > 0) {
+                    setMaxVideoSize((hlsMaxHeight * 16) / 9 + 64, hlsMaxHeight)
+                } else {
+                    clearVideoSizeConstraints()
+                }
+            }
             .build()
+        player.trackSelectionParameters = trackParams
         player.volume = if (isMuted) 0f else volumeLevel
+        if (kotlin.math.abs(playbackSpeed - 1.0f) > 0.01f) {
+            player.setPlaybackSpeed(playbackSpeed)
+        }
         player.setVideoSurface(boundSurface)
         player.addListener(object : Player.Listener {
+            override fun onTracksChanged(tracks: Tracks) {
+                if (gen != playGeneration) return
+                val heights = HashSet<Int>()
+                for (group in tracks.groups) {
+                    if (group.type == C.TRACK_TYPE_VIDEO) {
+                        for (i in 0 until group.length) {
+                            val h = group.getTrackFormat(i).height
+                            if (h > 0) heights.add(h)
+                        }
+                    }
+                }
+                if (heights.isNotEmpty()) {
+                    discoveredExoHeights = heights.sortedDescending()
+                    stats = stats.copy(
+                        availableHlsHeights = discoveredExoHeights,
+                        activeHlsMaxHeight = hlsMaxHeight
+                    )
+                    onStateChanged?.invoke(stats, null)
+                }
+            }
+
             override fun onVideoSizeChanged(videoSize: VideoSize) {
                 if (gen != playGeneration) return
                 val zapMs = startupMillisSnapshot ?: (System.currentTimeMillis() - startMs).also {
                     startupMillisSnapshot = it
                     reportRouteOutcome(url, true, it)
                 }
-                telemetry = telemetry.copy(
-                    engineName = "EXOPLAYER FALLBACK",
-                    fallbackReason = reason,
+                stats = stats.copy(
+                    engineName = if (isVodSession) "EXOPLAYER MEDIA3" else "EXOPLAYER FALLBACK",
+                    fallbackReason = if (isVodSession) null else reason,
                     decoderName = "Media3 ExoPlayer (MediaCodec)",
                     width = videoSize.width,
                     height = videoSize.height,
                     startupMs = zapMs
                 )
-                onStateChanged?.invoke(telemetry, null)
+                onStateChanged?.invoke(stats, null)
             }
 
             override fun onCues(cueGroup: CueGroup) {
@@ -512,8 +678,8 @@ class HybridAndroidPlayer(private val context: Context) : FerriteCodecEngine.Lis
                         .filter { it.isNotEmpty() }
                         .joinToString("\n")
                 } else ""
-                telemetry = telemetry.copy(activeSubtitle = text)
-                onStateChanged?.invoke(telemetry, null)
+                stats = stats.copy(activeSubtitle = text)
+                onStateChanged?.invoke(stats, null)
             }
 
             override fun onPlayerError(error: PlaybackException) {
@@ -522,31 +688,37 @@ class HybridAndroidPlayer(private val context: Context) : FerriteCodecEngine.Lis
             }
         })
 
-        telemetry = PlaybackTelemetry(
-            engineName = "EXOPLAYER FALLBACK",
-            fallbackReason = reason,
+        val normalizedUri = if (url.startsWith("/")) "file://$url" else url
+        stats = PlaybackStats(
+            engineName = if (isVodSession) "EXOPLAYER MEDIA3" else "EXOPLAYER FALLBACK",
+            fallbackReason = if (isVodSession) null else reason,
             videoCodec = "Media3 ExoPlayer",
             decoderName = "Media3 ExoPlayer (MediaCodec)",
-            networkBadge = ipStackMode.uppercase()
+            activeHlsMaxHeight = hlsMaxHeight,
+            networkBadge = if (isLocalUri) "LOCAL" else ipStackMode.uppercase()
         )
-        onStateChanged?.invoke(telemetry, null)
-        startLiveTelemetryLoop()
+        onStateChanged?.invoke(stats, null)
+        startLiveStatsLoop()
 
-        player.setMediaItem(MediaItem.fromUri(url))
+        player.setMediaItem(MediaItem.fromUri(normalizedUri))
         player.prepare()
+        if (pendingVodSeekMs > 0L) {
+            player.seekTo(pendingVodSeekMs)
+            pendingVodSeekMs = 0L
+        }
         player.play()
     }
 
     private fun fallbackToExoPlayer(reason: String) {
         val url = activeUrl ?: return
         val scheme = url.substringBefore("://").lowercase()
-        val isLocal = url.startsWith("file://") || url.startsWith("/")
+        val isLocal = url.startsWith("file://") || url.startsWith("/") || url.startsWith("content://")
         val effectiveProxyUrl = activeRouteProxyOverride?.takeIf { it.isNotBlank() } ?: proxyUrl
         val proxyActive = (activeRouteViaProxy || proxyMode.equals("all", ignoreCase = true)) && effectiveProxyUrl.isNotBlank()
         val strictIp = ipStackMode.equals("ipv4_only", ignoreCase = true) || ipStackMode.equals("ipv6_only", ignoreCase = true)
         val exoTransportBlocked = !isLocal && (proxyActive || strictIp)
 
-        if ((scheme == "http" || scheme == "https") && engineMode != EngineMode.FORCE_RUST && !exoTransportBlocked) {
+        if ((isLocal || scheme == "http" || scheme == "https") && engineMode != EngineMode.FORCE_RUST && !exoTransportBlocked) {
             launchExoPlayer(url, activeUserAgent, activeReferer, reason)
         } else {
             val msg = if (exoTransportBlocked) {
@@ -578,7 +750,7 @@ class HybridAndroidPlayer(private val context: Context) : FerriteCodecEngine.Lis
                 return
             }
         }
-        onStateChanged?.invoke(telemetry, errorMsg)
+        onStateChanged?.invoke(stats, errorMsg)
     }
 
     private fun reportRouteOutcome(url: String, success: Boolean, latencyMs: Long) {
@@ -592,37 +764,37 @@ class HybridAndroidPlayer(private val context: Context) : FerriteCodecEngine.Lis
     override fun onFirstVideoFrame(startupMs: Long) {
         val gen = playGeneration
         mainHandler.post {
-            if (gen != playGeneration || !telemetry.engineName.startsWith("RUST")) return@post
+            if (gen != playGeneration || !stats.engineName.startsWith("RUST")) return@post
             mainHandler.removeCallbacks(watchdogRunnable)
             startupMillisSnapshot = startupMs
             activeUrl?.let { reportRouteOutcome(it, true, startupMs) }
-            telemetry = telemetry.copy(startupMs = startupMs)
-            onStateChanged?.invoke(telemetry, null)
+            stats = stats.copy(startupMs = startupMs)
+            onStateChanged?.invoke(stats, null)
         }
     }
 
-    override fun onTelemetryUpdated(telemetry: PlaybackTelemetry) {
+    override fun onStatsUpdated(stats: PlaybackStats) {
         val gen = playGeneration
         mainHandler.post {
-            if (gen != playGeneration || !this.telemetry.engineName.startsWith("RUST")) return@post
-            val prev = this.telemetry
-            this.telemetry = telemetry.copy(
+            if (gen != playGeneration || !this.stats.engineName.startsWith("RUST")) return@post
+            val prev = this.stats
+            this.stats = stats.copy(
                 startupMs = startupMillisSnapshot,
-                decoderName = telemetry.decoderName.ifEmpty {
+                decoderName = stats.decoderName.ifEmpty {
                     if (decodeMode.equals("software", ignoreCase = true)) "MediaCodec SW" else "MediaCodec HW"
                 },
                 cpuPercent = prev.cpuPercent,
                 memoryMb = prev.memoryMb,
                 vramMb = prev.vramMb
             )
-            onStateChanged?.invoke(this.telemetry, null)
+            onStateChanged?.invoke(this.stats, null)
         }
     }
 
     override fun onFallbackRequired(reason: String) {
         val gen = playGeneration
         mainHandler.post {
-            if (gen != playGeneration || !telemetry.engineName.startsWith("RUST")) return@post
+            if (gen != playGeneration || !stats.engineName.startsWith("RUST")) return@post
             fallbackToExoPlayer(reason)
         }
     }
@@ -630,7 +802,7 @@ class HybridAndroidPlayer(private val context: Context) : FerriteCodecEngine.Lis
     override fun onStreamError(message: String) {
         val gen = playGeneration
         mainHandler.post {
-            if (gen != playGeneration || !telemetry.engineName.startsWith("RUST")) return@post
+            if (gen != playGeneration || !stats.engineName.startsWith("RUST")) return@post
             val url = activeUrl ?: ""
             if (engineMode == EngineMode.AUTO_HYBRID && (url.startsWith("http://") || url.startsWith("https://"))) {
                 fallbackToExoPlayer("network_or_demux_error")

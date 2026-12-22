@@ -33,6 +33,96 @@ pub struct StreamRoute {
     pub referer: Option<String>,
 }
 
+/// Classifies a stream URL into a transport/container bucket (`"m3u8"`, `"ts"`, `"udp_rtp"`, `"flv"`, `"rtsp_rtmp"`, `"other"`).
+pub fn classify_stream_protocol(url: &str) -> &'static str {
+    let trimmed = url.trim();
+    if trimmed.is_empty() {
+        return "other";
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.starts_with("udp://") || lower.starts_with("rtp://") {
+        return "udp_rtp";
+    }
+    if lower.starts_with("rtsp://")
+        || lower.starts_with("rtsps://")
+        || lower.starts_with("rtmp://")
+        || lower.starts_with("rtmps://")
+    {
+        return "rtsp_rtmp";
+    }
+    let path_only = lower
+        .split('#')
+        .next()
+        .unwrap_or(&lower)
+        .split('?')
+        .next()
+        .unwrap_or(&lower);
+    if path_only.ends_with(".m3u8")
+        || path_only.ends_with(".m3u")
+        || lower.contains(".m3u8?")
+        || lower.contains("format=m3u8")
+        || lower.contains("output=m3u8")
+        || lower.contains("output=hls")
+        || lower.contains("type=m3u8")
+    {
+        return "m3u8";
+    }
+    if path_only.ends_with(".ts")
+        || path_only.ends_with(".m2ts")
+        || path_only.ends_with(".mts")
+        || lower.contains("output=ts")
+        || lower.contains("output=mpegts")
+    {
+        return "ts";
+    }
+    if path_only.ends_with(".flv") || lower.contains(".flv?") {
+        return "flv";
+    }
+    "other"
+}
+
+/// Evaluates whether a channel (given its primary URL, optional route list, catch-up flag, and route count)
+/// matches an M3U8 / transport filter chip (`"all"`, `"m3u8"`, `"ts"`, `"udp_rtp"`, `"flv"`, `"catchup"`, `"multi_route"`).
+pub fn matches_stream_protocol_filter(
+    primary_url: &str,
+    extra_urls: &[&str],
+    has_catchup: bool,
+    stream_count: usize,
+    filter_code: &str,
+) -> bool {
+    let norm = filter_code.trim().to_ascii_lowercase();
+    match norm.as_str() {
+        "" | "all" => true,
+        "m3u8" | "hls" => {
+            classify_stream_protocol(primary_url) == "m3u8"
+                || extra_urls
+                    .iter()
+                    .any(|u| classify_stream_protocol(u) == "m3u8")
+        }
+        "ts" | "mpegts" => {
+            classify_stream_protocol(primary_url) == "ts"
+                || extra_urls
+                    .iter()
+                    .any(|u| classify_stream_protocol(u) == "ts")
+        }
+        "udp" | "rtp" | "udp_rtp" => {
+            classify_stream_protocol(primary_url) == "udp_rtp"
+                || extra_urls
+                    .iter()
+                    .any(|u| classify_stream_protocol(u) == "udp_rtp")
+        }
+        "flv" => {
+            classify_stream_protocol(primary_url) == "flv"
+                || extra_urls
+                    .iter()
+                    .any(|u| classify_stream_protocol(u) == "flv")
+        }
+        "catchup" | "archive" => has_catchup,
+        "multi_route" | "multiroute" | "backup" => stream_count > 1,
+        _ => true,
+    }
+}
+
 #[derive(Default)]
 struct PendingMeta {
     has_extinf: bool,
@@ -49,7 +139,8 @@ struct PendingMeta {
 }
 
 /// Parses both Extended M3U/M3U8 playlists and `#genre#` / `Name,URL` TXT playlists,
-/// automatically merging duplicate `(group_name, name)` entries into multi-route channels.
+/// extracting `#EXTVLCOPT`, `#KODIPROP`, and Kodi `|User-Agent=...&Referer=...` pipe options,
+/// and automatically merging duplicate `(group_name, name)` entries into multi-route channels.
 pub fn parse_playlist(input: &str) -> ParsedPlaylist {
     let text = input.strip_prefix('\u{feff}').unwrap_or(input);
     let mut playlist = ParsedPlaylist::default();
@@ -143,9 +234,29 @@ pub fn parse_playlist(input: &str) -> ParsedPlaylist {
             continue;
         }
 
+        if let Some(rest) = strip_tag_ci(line, "#KODIPROP:") {
+            if let Some((prop_key, prop_val)) = rest.split_once('=') {
+                let val = prop_val.trim();
+                if !val.is_empty() {
+                    match prop_key.trim().to_ascii_lowercase().as_str() {
+                        "http-user-agent" | "user-agent" => {
+                            pending.user_agent = Some(val.to_string());
+                        }
+                        "http-referrer" | "http-referer" | "referer" | "referrer" => {
+                            pending.referer = Some(val.to_string());
+                        }
+                        "inputstream.adaptive.stream_headers"
+                        | "inputstream.adaptive.manifest_headers" => {
+                            apply_pipe_header_kv_pairs(val, &mut pending.user_agent, &mut pending.referer);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            continue;
+        }
+
         if line.starts_with('#') {
-            // Commented-out stream URL or unhandled directive: keep pending only if it was another metadata tag,
-            // otherwise ignore commented lines cleanly.
             continue;
         }
 
@@ -162,7 +273,7 @@ pub fn parse_playlist(input: &str) -> ParsedPlaylist {
         }
 
         if pending.has_extinf {
-            let (clean_url, route_label) = split_url_and_route_label(line);
+            let (clean_url, route_label, pipe_ua, pipe_ref) = split_url_label_and_pipe_headers(line);
             if is_supported_stream_url(clean_url) {
                 let name = if !pending.title.is_empty() {
                     pending.title.clone()
@@ -180,8 +291,8 @@ pub fn parse_playlist(input: &str) -> ParsedPlaylist {
                 let route = StreamRoute {
                     url: clean_url.to_string(),
                     label: route_label,
-                    user_agent: pending.user_agent.clone(),
-                    referer: pending.referer.clone(),
+                    user_agent: pipe_ua.or_else(|| pending.user_agent.clone()),
+                    referer: pipe_ref.or_else(|| pending.referer.clone()),
                 };
 
                 let channel = ParsedChannel {
@@ -210,7 +321,8 @@ pub fn parse_playlist(input: &str) -> ParsedPlaylist {
         // Plain TXT `Channel Name,http://...` or bare URL line
         if let Some((title_part, url_part)) = line.split_once(',') {
             let candidate = url_part.trim();
-            let (clean_url, route_label) = split_url_and_route_label(candidate);
+            let (clean_url, route_label, pipe_ua, pipe_ref) =
+                split_url_label_and_pipe_headers(candidate);
             if is_supported_stream_url(clean_url) {
                 let name = {
                     let t = title_part.trim();
@@ -232,8 +344,8 @@ pub fn parse_playlist(input: &str) -> ParsedPlaylist {
                     streams: vec![StreamRoute {
                         url: clean_url.to_string(),
                         label: route_label,
-                        user_agent: None,
-                        referer: None,
+                        user_agent: pipe_ua,
+                        referer: pipe_ref,
                     }],
                 };
                 upsert_merged_channel(&mut playlist, &mut merge_index, channel);
@@ -241,7 +353,7 @@ pub fn parse_playlist(input: &str) -> ParsedPlaylist {
             }
         }
 
-        let (clean_url, route_label) = split_url_and_route_label(line);
+        let (clean_url, route_label, pipe_ua, pipe_ref) = split_url_label_and_pipe_headers(line);
         if is_supported_stream_url(clean_url) {
             let channel = ParsedChannel {
                 name: fallback_name_from_url(clean_url),
@@ -255,8 +367,8 @@ pub fn parse_playlist(input: &str) -> ParsedPlaylist {
                 streams: vec![StreamRoute {
                     url: clean_url.to_string(),
                     label: route_label,
-                    user_agent: None,
-                    referer: None,
+                    user_agent: pipe_ua,
+                    referer: pipe_ref,
                 }],
             };
             upsert_merged_channel(&mut playlist, &mut merge_index, channel);
@@ -395,6 +507,79 @@ fn parse_kv_attributes(section: &str) -> Vec<(String, String)> {
         }
     }
     out
+}
+
+fn percent_decode_header_val(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let Ok(hex_str) = std::str::from_utf8(&bytes[i + 1..i + 3]) {
+                if let Ok(b) = u8::from_str_radix(hex_str, 16) {
+                    if b != b'\r' && b != b'\n' && b != 0 {
+                        out.push(b);
+                    }
+                    i += 3;
+                    continue;
+                }
+            }
+        } else if bytes[i] == b'+' {
+            out.push(b' ');
+            i += 1;
+            continue;
+        }
+        if bytes[i] != b'\r' && bytes[i] != b'\n' && bytes[i] != 0 {
+            out.push(bytes[i]);
+        }
+        i += 1;
+    }
+    String::from_utf8(out).unwrap_or_else(|_| raw.replace(['\r', '\n', '\0'], ""))
+}
+
+fn apply_pipe_header_kv_pairs(
+    kv_str: &str,
+    user_agent: &mut Option<String>,
+    referer: &mut Option<String>,
+) {
+    for pair in kv_str.split('&') {
+        let Some((k, v)) = pair.split_once('=') else {
+            continue;
+        };
+        let clean_v = percent_decode_header_val(v.trim().trim_matches('"'));
+        if clean_v.is_empty() {
+            continue;
+        }
+        match k.trim().to_ascii_lowercase().as_str() {
+            "user-agent" | "http-user-agent" => *user_agent = Some(clean_v),
+            "referer" | "referrer" | "http-referer" | "http-referrer" => *referer = Some(clean_v),
+            _ => {}
+        }
+    }
+}
+
+fn split_url_label_and_pipe_headers(
+    raw: &str,
+) -> (&str, Option<String>, Option<String>, Option<String>) {
+    let trimmed = raw.trim();
+    // First split Kodi pipe options (`http://.../index.m3u8|User-Agent=...&Referer=...`),
+    // allowing optional trailing `$RouteLabel` either before or after the pipe.
+    if let Some((before_pipe, after_pipe)) = trimmed.split_once('|') {
+        let (clean_url, label_before) = split_url_and_route_label(before_pipe);
+        let (pipe_headers_str, label_after) = match after_pipe.rfind('$') {
+            Some(d_idx) if !after_pipe[d_idx + 1..].trim().contains('=') => (
+                after_pipe[..d_idx].trim(),
+                Some(after_pipe[d_idx + 1..].trim().to_string()).filter(|s| !s.is_empty()),
+            ),
+            _ => (after_pipe.trim(), None),
+        };
+        let mut ua = None;
+        let mut rf = None;
+        apply_pipe_header_kv_pairs(pipe_headers_str, &mut ua, &mut rf);
+        return (clean_url, label_after.or(label_before), ua, rf);
+    }
+    let (u, lbl) = split_url_and_route_label(trimmed);
+    (u, lbl, None, None)
 }
 
 fn split_url_and_route_label(raw: &str) -> (&str, Option<String>) {

@@ -1,0 +1,418 @@
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Copyright (c) 2026 James Ng
+
+import SwiftUI
+#if os(macOS)
+import AppKit
+#endif
+
+// MARK: - Apple Liquid Glass Design System (macOS, iOS, iPadOS, tvOS)
+//
+// Follows Apple Human Interface Guidelines for Liquid Glass surfaces:
+// - Concentric continuous squircle & capsule geometry
+// - Native `.glassEffect(...)` on OS 26+ SDKs with multi-layer translucent material,
+//   top-left specular rim refraction, inner luminance highlight, and soft depth shadow
+//   fallback on macOS 14–15, iOS 17–18, and tvOS 17–18.
+
+public struct LiquidGlassCardModifier: ViewModifier {
+    public var cornerRadius: CGFloat
+    public var tint: Color?
+    public var interactive: Bool
+
+    public init(cornerRadius: CGFloat = 18, tint: Color? = nil, interactive: Bool = false) {
+        self.cornerRadius = cornerRadius
+        self.tint = tint
+        self.interactive = interactive
+    }
+
+    public func body(content: Content) -> some View {
+        let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+        #if compiler(>=6.2)
+        if #available(macOS 26.0, iOS 26.0, tvOS 26.0, *) {
+            if let tint {
+                content.glassEffect(
+                    interactive ? .regular.tint(tint).interactive() : .regular.tint(tint),
+                    in: shape
+                )
+            } else {
+                content.glassEffect(
+                    interactive ? .regular.interactive() : .regular,
+                    in: shape
+                )
+            }
+        } else {
+            fallbackBody(content: content, shape: shape)
+        }
+        #else
+        fallbackBody(content: content, shape: shape)
+        #endif
+    }
+
+    @ViewBuilder
+    private func fallbackBody(content: Content, shape: RoundedRectangle) -> some View {
+        content
+            .background {
+                ZStack {
+                    shape.fill(.ultraThinMaterial)
+                    if let tint {
+                        shape.fill(tint.opacity(0.11))
+                    }
+                    shape.fill(
+                        LinearGradient(
+                            colors: [
+                                Color.white.opacity(0.14),
+                                Color.white.opacity(0.03),
+                                Color.clear
+                            ],
+                            startPoint: .topLeading,
+                            endPoint: .bottomTrailing
+                        )
+                    )
+                }
+            }
+            .overlay {
+                shape.strokeBorder(
+                    LinearGradient(
+                        colors: [
+                            Color.white.opacity(0.36),
+                            Color.white.opacity(0.10),
+                            Color.white.opacity(0.20)
+                        ],
+                        startPoint: .topLeading,
+                        endPoint: .bottomTrailing
+                    ),
+                    lineWidth: 0.9
+                )
+            }
+            .shadow(color: Color.black.opacity(0.18), radius: 14, x: 0, y: 6)
+    }
+}
+
+public struct LiquidGlassCapsuleModifier: ViewModifier {
+    public var tint: Color?
+    public var interactive: Bool
+
+    public init(tint: Color? = nil, interactive: Bool = true) {
+        self.tint = tint
+        self.interactive = interactive
+    }
+
+    public func body(content: Content) -> some View {
+        let shape = Capsule(style: .continuous)
+        #if compiler(>=6.2)
+        if #available(macOS 26.0, iOS 26.0, tvOS 26.0, *) {
+            if let tint {
+                content.glassEffect(
+                    interactive ? .regular.tint(tint).interactive() : .regular.tint(tint),
+                    in: shape
+                )
+            } else {
+                content.glassEffect(
+                    interactive ? .regular.interactive() : .regular,
+                    in: shape
+                )
+            }
+        } else {
+            fallbackBody(content: content, shape: shape)
+        }
+        #else
+        fallbackBody(content: content, shape: shape)
+        #endif
+    }
+
+    @ViewBuilder
+    private func fallbackBody(content: Content, shape: Capsule) -> some View {
+        content
+            .background {
+                ZStack {
+                    shape.fill(.ultraThinMaterial)
+                    if let tint {
+                        shape.fill(tint.opacity(0.18))
+                    }
+                    shape.fill(
+                        LinearGradient(
+                            colors: [
+                                Color.white.opacity(0.18),
+                                Color.white.opacity(0.03)
+                            ],
+                            startPoint: .top,
+                            endPoint: .bottom
+                        )
+                    )
+                }
+            }
+            .overlay {
+                shape.strokeBorder(
+                    LinearGradient(
+                        colors: [
+                            Color.white.opacity(0.40),
+                            Color.white.opacity(0.12)
+                        ],
+                        startPoint: .topLeading,
+                        endPoint: .bottomTrailing
+                    ),
+                    lineWidth: 0.85
+                )
+            }
+            .shadow(color: Color.black.opacity(0.16), radius: 10, x: 0, y: 4)
+    }
+}
+
+public extension View {
+    func liquidGlassCard(
+        cornerRadius: CGFloat = 18,
+        tint: Color? = nil,
+        interactive: Bool = false
+    ) -> some View {
+        modifier(LiquidGlassCardModifier(cornerRadius: cornerRadius, tint: tint, interactive: interactive))
+    }
+
+    func liquidGlassCapsule(tint: Color? = nil, interactive: Bool = true) -> some View {
+        modifier(LiquidGlassCapsuleModifier(tint: tint, interactive: interactive))
+    }
+}
+
+/// Interactive Liquid Glass filter / tab pill following Apple HIG touch & pointer targets.
+public struct LiquidGlassChip: View {
+    public let title: String
+    public var systemImage: String?
+    public var badgeCount: Int?
+    public let isSelected: Bool
+    public var accent: Color = .accentColor
+    public let action: () -> Void
+
+    public init(
+        title: String,
+        systemImage: String? = nil,
+        badgeCount: Int? = nil,
+        isSelected: Bool,
+        accent: Color = .accentColor,
+        action: @escaping () -> Void
+    ) {
+        self.title = title
+        self.systemImage = systemImage
+        self.badgeCount = badgeCount
+        self.isSelected = isSelected
+        self.accent = accent
+        self.action = action
+    }
+
+    public var body: some View {
+        Button(action: action) {
+            HStack(spacing: 5) {
+                if let systemImage {
+                    Image(systemName: systemImage)
+                        .font(.caption.weight(.semibold))
+                }
+                Text(title)
+                    .font(.caption.weight(isSelected ? .semibold : .medium))
+                    .lineLimit(1)
+                if let badgeCount, badgeCount > 0 {
+                    Text("\(badgeCount)")
+                        .font(.system(size: 10, weight: .bold, design: .rounded))
+                        .padding(.horizontal, 5)
+                        .padding(.vertical, 1)
+                        .background(Color.primary.opacity(0.12), in: Capsule())
+                }
+            }
+            .padding(.horizontal, 11)
+            .padding(.vertical, 6)
+            .foregroundStyle(isSelected ? accent : .primary.opacity(0.85))
+            .liquidGlassCapsule(tint: isSelected ? accent : nil, interactive: true)
+        }
+        .buttonStyle(.plain)
+    }
+}
+
+/// Wrapping flow layout (`macOS 14+`, `iOS 17+`, `tvOS 17+`) used by DiagnosticsHUDView
+/// and filter bars so badges wrap onto compact rows instead of stretching wide.
+public struct LiquidGlassFlowLayout: Layout {
+    public var horizontalSpacing: CGFloat
+    public var verticalSpacing: CGFloat
+
+    public init(horizontalSpacing: CGFloat = 6, verticalSpacing: CGFloat = 6) {
+        self.horizontalSpacing = horizontalSpacing
+        self.verticalSpacing = verticalSpacing
+    }
+
+    public func sizeThatFits(
+        proposal: ProposedViewSize,
+        subviews: Subviews,
+        cache: inout ()
+    ) -> CGSize {
+        let maxWidth = proposal.width ?? 340
+        var currentX: CGFloat = 0
+        var currentY: CGFloat = 0
+        var rowHeight: CGFloat = 0
+        var usedWidth: CGFloat = 0
+
+        for subview in subviews {
+            let size = subview.sizeThatFits(.unspecified)
+            if currentX > 0 && currentX + size.width > maxWidth {
+                currentX = 0
+                currentY += rowHeight + verticalSpacing
+                rowHeight = 0
+            }
+            usedWidth = max(usedWidth, currentX + size.width)
+            currentX += size.width + horizontalSpacing
+            rowHeight = max(rowHeight, size.height)
+        }
+        return CGSize(width: min(usedWidth, maxWidth), height: currentY + rowHeight)
+    }
+
+    public func placeSubviews(
+        in bounds: CGRect,
+        proposal: ProposedViewSize,
+        subviews: Subviews,
+        cache: inout ()
+    ) {
+        var currentX = bounds.minX
+        var currentY = bounds.minY
+        var rowHeight: CGFloat = 0
+
+        for subview in subviews {
+            let size = subview.sizeThatFits(.unspecified)
+            if currentX > bounds.minX && currentX + size.width > bounds.maxX {
+                currentX = bounds.minX
+                currentY += rowHeight + verticalSpacing
+                rowHeight = 0
+            }
+            subview.place(
+                at: CGPoint(x: currentX, y: currentY),
+                anchor: .topLeading,
+                proposal: ProposedViewSize(size)
+            )
+            currentX += size.width + horizontalSpacing
+            rowHeight = max(rowHeight, size.height)
+        }
+    }
+}
+
+#if !os(tvOS)
+/// User-draggable Liquid Glass sidebar/column splitter with min/max clamping,
+/// macOS resize cursor feedback, and double-click reset.
+public struct LiquidGlassVerticalSplitter: View {
+    @Binding public var width: CGFloat
+    public let minWidth: CGFloat
+    public let maxWidth: CGFloat
+    public let defaultWidth: CGFloat
+    public var onCommit: ((CGFloat) -> Void)?
+
+    @State private var dragStartWidth: CGFloat?
+    @State private var isHovering: Bool = false
+
+    public init(
+        width: Binding<CGFloat>,
+        minWidth: CGFloat,
+        maxWidth: CGFloat,
+        defaultWidth: CGFloat,
+        onCommit: ((CGFloat) -> Void)? = nil
+    ) {
+        self._width = width
+        self.minWidth = minWidth
+        self.maxWidth = maxWidth
+        self.defaultWidth = defaultWidth
+        self.onCommit = onCommit
+    }
+
+    public var body: some View {
+        ZStack {
+            Rectangle()
+                .fill(Color.primary.opacity(0.08))
+                .frame(width: 1)
+
+            Capsule(style: .continuous)
+                .fill(isHovering || dragStartWidth != nil ? Color.accentColor : Color.secondary.opacity(0.35))
+                .frame(width: isHovering || dragStartWidth != nil ? 4 : 3, height: 36)
+                .animation(.easeOut(duration: 0.15), value: isHovering)
+        }
+        .frame(width: 8)
+        .frame(maxHeight: .infinity)
+        .contentShape(Rectangle())
+        #if os(macOS)
+        .onHover { hovering in
+            isHovering = hovering
+            if hovering {
+                NSCursor.resizeLeftRight.push()
+            } else {
+                NSCursor.pop()
+            }
+        }
+        #endif
+        .onTapGesture(count: 2) {
+            withAnimation(.spring(response: 0.25, dampingFraction: 0.82)) {
+                width = defaultWidth
+            }
+            onCommit?(defaultWidth)
+        }
+        .gesture(
+            DragGesture(minimumDistance: 1, coordinateSpace: .global)
+                .onChanged { value in
+                    let base = dragStartWidth ?? width
+                    if dragStartWidth == nil {
+                        dragStartWidth = width
+                    }
+                    let proposed = min(maxWidth, max(minWidth, base + value.translation.width))
+                    width = proposed
+                }
+                .onEnded { _ in
+                    dragStartWidth = nil
+                    onCommit?(width)
+                }
+        )
+        .accessibilityLabel("Resize Sidebar")
+    }
+}
+#endif
+
+/// Reusable Liquid Glass settings section card for responsive desktop & tablet preferences.
+public struct LiquidGlassSettingsCard<Content: View>: View {
+    public let title: String
+    public let systemImage: String
+    public var subtitle: String?
+    @ViewBuilder public let content: () -> Content
+
+    public init(
+        title: String,
+        systemImage: String,
+        subtitle: String? = nil,
+        @ViewBuilder content: @escaping () -> Content
+    ) {
+        self.title = title
+        self.systemImage = systemImage
+        self.subtitle = subtitle
+        self.content = content
+    }
+
+    public var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            HStack(spacing: 10) {
+                Image(systemName: systemImage)
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(Color.accentColor)
+                    .frame(width: 28, height: 28)
+                    .background(Color.accentColor.opacity(0.16), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+
+                VStack(alignment: .leading, spacing: 1) {
+                    Text(title)
+                        .font(.headline)
+                    if let subtitle, !subtitle.isEmpty {
+                        Text(subtitle)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                Spacer()
+            }
+
+            Divider().opacity(0.3)
+
+            VStack(alignment: .leading, spacing: 12) {
+                content()
+            }
+        }
+        .padding(18)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .liquidGlassCard(cornerRadius: 20)
+    }
+}

@@ -1,5 +1,6 @@
 package io.ngjames.ferrite
 
+import io.ngjames.ferrite.player.PlaybackStats
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -29,5 +30,27 @@ class SecurityAuditTests {
         assertFalse(LanDropServer.isSafeRemoteHttpUrl("http://169.254.169.254/latest/meta-data/"))
         assertFalse(LanDropServer.isSafeRemoteHttpUrl("file:///etc/passwd"))
         assertFalse(LanDropServer.isSafeRemoteHttpUrl("javascript:alert(1)"))
+    }
+
+    @Test
+    fun classifyStreamProtocolRecognizesM3u8TsAndUdp() {
+        assertEquals("m3u8", CatalogRepository.classifyStreamProtocol("https://cdn.example.com/live/index.m3u8?token=xyz"))
+        assertEquals("m3u8", CatalogRepository.classifyStreamProtocol("https://cdn.example.com/playlist.m3u"))
+        assertEquals("ts", CatalogRepository.classifyStreamProtocol("http://iptv.example.com/live/101.ts"))
+        assertEquals("udp", CatalogRepository.classifyStreamProtocol("udp://@239.255.0.1:5000"))
+        assertEquals("udp", CatalogRepository.classifyStreamProtocol("rtp://@239.255.0.2:5004"))
+    }
+
+    @Test
+    fun playbackStatisticsDefaultsToAutoResolutionAndIncludesCodecFormatFields() {
+        val stats = PlaybackStats(
+            incomingVideoCodec = "H.265 (HEVC)",
+            incomingAudioCodec = "E-AC-3",
+            incomingCodec = "H.265 (HEVC) + E-AC-3",
+            playbackFormat = "Hardware Surface 10-bit HDR10 (PQ) · AudioTrack PCM 48.0 kHz 5.1"
+        )
+        assertEquals(0, stats.activeHlsMaxHeight)
+        assertTrue(stats.incomingCodec.contains("H.265"))
+        assertTrue(stats.playbackFormat.contains("HDR10"))
     }
 }

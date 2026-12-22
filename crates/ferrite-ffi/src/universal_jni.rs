@@ -401,6 +401,92 @@ pub unsafe extern "C" fn Java_io_ngjames_ferrite_NativeBridge_nativeLibraryUpdat
 }
 
 #[no_mangle]
+pub unsafe extern "C" fn Java_io_ngjames_ferrite_NativeBridge_nativeLibrarySearchItemsJson(
+    env: JNIEnv,
+    _cls: JClass,
+    store_handle: JLong,
+    query: JString,
+    limit: JInt,
+) -> JString {
+    if store_handle == 0 { return jni_err(env, "null_store"); }
+    catch_unwind(AssertUnwindSafe(|| {
+        let q = jni_get_str(env, query).unwrap_or_default();
+        let boxed = &*(store_handle as *const JniStoreBox);
+        let Ok(store) = boxed.store.lock() else { return jni_err(env, "store_poisoned"); };
+        match store.search_media_items(&q, limit.max(1) as usize) {
+            Ok(list) => {
+                let mut out = String::from("[");
+                for (i, m) in list.iter().enumerate() {
+                    if i > 0 { out.push(','); }
+                    m.to_json(&mut out);
+                }
+                out.push(']');
+                jni_new_str(env, &out)
+            }
+            Err(e) => jni_err(env, &e.to_string()),
+        }
+    }))
+    .unwrap_or_else(|_| jni_err(env, "panic_in_search_items"))
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn Java_io_ngjames_ferrite_NativeBridge_nativeLibrarySetFavorite(
+    _env: JNIEnv,
+    _cls: JClass,
+    store_handle: JLong,
+    item_id: JLong,
+    is_favorite: JBoolean,
+) -> JInt {
+    if store_handle == 0 { return -1; }
+    catch_unwind(AssertUnwindSafe(|| {
+        let boxed = &*(store_handle as *const JniStoreBox);
+        let Ok(store) = boxed.store.lock() else { return -2; };
+        if store.set_media_favorite(item_id, is_favorite != 0).is_ok() { 0 } else { -1 }
+    }))
+    .unwrap_or(-2)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn Java_io_ngjames_ferrite_NativeBridge_nativeLibraryDeleteItem(
+    _env: JNIEnv,
+    _cls: JClass,
+    store_handle: JLong,
+    item_id: JLong,
+) -> JInt {
+    if store_handle == 0 { return -1; }
+    catch_unwind(AssertUnwindSafe(|| {
+        let boxed = &*(store_handle as *const JniStoreBox);
+        let Ok(store) = boxed.store.lock() else { return -2; };
+        match store.delete_media_item(item_id) {
+            Ok(true) => 0,
+            Ok(false) => -1,
+            Err(_) => -2,
+        }
+    }))
+    .unwrap_or(-2)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn Java_io_ngjames_ferrite_NativeBridge_nativeLibraryClearItems(
+    _env: JNIEnv,
+    _cls: JClass,
+    store_handle: JLong,
+    share_id: JLong,
+) -> JInt {
+    if store_handle == 0 { return -1; }
+    catch_unwind(AssertUnwindSafe(|| {
+        let boxed = &*(store_handle as *const JniStoreBox);
+        let Ok(store) = boxed.store.lock() else { return -2; };
+        let sid = if share_id > 0 { Some(share_id) } else { None };
+        match store.clear_media_items(sid) {
+            Ok(c) => c.min(JInt::MAX as usize) as JInt,
+            Err(_) => -2,
+        }
+    }))
+    .unwrap_or(-2)
+}
+
+#[no_mangle]
 pub unsafe extern "C" fn Java_io_ngjames_ferrite_NativeBridge_nativeLibraryEnrichItemJson(
     env: JNIEnv,
     _cls: JClass,
@@ -572,6 +658,83 @@ pub unsafe extern "C" fn Java_io_ngjames_ferrite_NativeBridge_nativeCollectionsU
         }
     }))
     .unwrap_or_else(|_| jni_err(env, "panic_in_collections_upsert"))
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn Java_io_ngjames_ferrite_NativeBridge_nativeCollectionsAddItem(
+    env: JNIEnv,
+    _cls: JClass,
+    store_handle: JLong,
+    collection_id: JLong,
+    item_kind: JString,
+    target_id: JLong,
+) -> JInt {
+    if store_handle == 0 { return -1; }
+    catch_unwind(AssertUnwindSafe(|| {
+        let kind = jni_get_str(env, item_kind).unwrap_or_else(|| "media".to_string());
+        let boxed = &*(store_handle as *const JniStoreBox);
+        let Ok(store) = boxed.store.lock() else { return -2; };
+        if store.add_collection_item(collection_id, &kind, target_id).is_ok() { 0 } else { -1 }
+    }))
+    .unwrap_or(-2)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn Java_io_ngjames_ferrite_NativeBridge_nativeCollectionsRemoveItem(
+    env: JNIEnv,
+    _cls: JClass,
+    store_handle: JLong,
+    collection_id: JLong,
+    item_kind: JString,
+    target_id: JLong,
+) -> JInt {
+    if store_handle == 0 { return -1; }
+    catch_unwind(AssertUnwindSafe(|| {
+        let kind = jni_get_str(env, item_kind).unwrap_or_else(|| "media".to_string());
+        let boxed = &*(store_handle as *const JniStoreBox);
+        let Ok(store) = boxed.store.lock() else { return -2; };
+        match store.remove_collection_item(collection_id, &kind, target_id) {
+            Ok(true) => 0,
+            Ok(false) => -1,
+            Err(_) => -2,
+        }
+    }))
+    .unwrap_or(-2)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn Java_io_ngjames_ferrite_NativeBridge_nativeCollectionsListItemsJson(
+    env: JNIEnv,
+    _cls: JClass,
+    store_handle: JLong,
+    collection_id: JLong,
+) -> JString {
+    if store_handle == 0 { return jni_err(env, "null_store"); }
+    catch_unwind(AssertUnwindSafe(|| {
+        let boxed = &*(store_handle as *const JniStoreBox);
+        let Ok(store) = boxed.store.lock() else { return jni_err(env, "store_poisoned"); };
+        match store.list_collection_items_json(collection_id) {
+            Ok(j) => jni_new_str(env, &j),
+            Err(e) => jni_err(env, &e.to_string()),
+        }
+    }))
+    .unwrap_or_else(|_| jni_err(env, "panic_in_collections_items"))
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn Java_io_ngjames_ferrite_NativeBridge_nativeCollectionsDelete(
+    _env: JNIEnv,
+    _cls: JClass,
+    store_handle: JLong,
+    collection_id: JLong,
+) -> JInt {
+    if store_handle == 0 { return -1; }
+    catch_unwind(AssertUnwindSafe(|| {
+        let boxed = &*(store_handle as *const JniStoreBox);
+        let Ok(store) = boxed.store.lock() else { return -2; };
+        if store.delete_collection(collection_id).is_ok() { 0 } else { -1 }
+    }))
+    .unwrap_or(-2)
 }
 
 #[no_mangle]

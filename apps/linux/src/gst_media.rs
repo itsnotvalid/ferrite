@@ -5,8 +5,10 @@
 // - Primary path: Rust `ferrite-media` (`TsMediaSession` / `HlsLiveTracker` / `UdpEndpoint` IPv4/IPv6 multicast)
 //   demuxing into Annex-B H.264/HEVC/AV1 + broadcast audio + live CEA-608/Teletext/WebVTT subtitles
 //   -> GStreamer `appsrc` -> VA-API / NVDEC / V4L2 hardware OR software `avdec_*` / `dav1ddec` -> `gtk4paintablesink`.
-// - Supports off-screen audio-only continuation, `SmartRouter` multi-route probing & failover, and HTTP/SOCKS5 proxies.
-// - Automatic fallback path: GStreamer `playbin3` / `playbin` for DRM, encrypted/fMP4 HLS, and MP4 VOD.
+// - Supports M3U8 variant resolution discovery & max-height cap (`Auto` default), VOD timeline seeking & playback speed,
+//   Incoming Codec & Playback Format local stream statistics (zero user telemetry), off-screen audio-only continuation,
+//   `SmartRouter` multi-route probing & failover, and HTTP/SOCKS5 proxies.
+// - Automatic fallback path: GStreamer `playbin3` / `playbin` (bound to `gtk4paintablesink` when available) and `libmpv`.
 
 #![cfg(target_os = "linux")]
 
@@ -21,11 +23,12 @@ use std::time::{Duration, Instant};
 
 use ferrite_core::{NetworkPolicy, ProxyRoutingMode, SmartRouter, StreamRoute};
 use ferrite_media::{
-    pack_iec61937_burst, parse_hls_manifest, parse_hls_subtitle_renditions, probe_stream,
-    requires_ffmpeg_fallback_for_path, resolve_relative_url, select_best_variant_with_hdr,
-    AudioCodec, AudioTrackInfo, ContainerFormat, EngineRoute, HdrPreference, HlsLiveTracker,
-    HlsManifest, IpFamilyPreference, MpvConfig, MpvRuntimeEngine, PipelineEvent, SubtitleCue,
-    SubtitleFormat, SubtitleTrackInfo, TsMediaSession, UdpEndpoint, VideoCodec,
+    list_hls_resolutions, pack_iec61937_burst, parse_hls_manifest, parse_hls_subtitle_renditions,
+    probe_stream, requires_ffmpeg_fallback_for_path, resolve_relative_url,
+    select_best_variant_with_options, AudioCodec, AudioTrackInfo, ContainerFormat, EngineRoute,
+    HdrPreference, HlsLiveTracker, HlsManifest, IpFamilyPreference, MpvConfig, MpvRuntimeEngine,
+    PipelineEvent, SubtitleCue, SubtitleFormat, SubtitleTrackInfo, TsMediaSession, UdpEndpoint,
+    VideoCodec,
 };
 
 use crate::curl_net::{http_get_bytes_with_policy, http_stream_chunks_with_policy};
@@ -40,6 +43,12 @@ const GST_STATE_NULL: c_int = 1;
 const GST_STATE_PAUSED: c_int = 3;
 const GST_STATE_PLAYING: c_int = 4;
 
+const GST_FORMAT_TIME: c_int = 3;
+const GST_SEEK_FLAG_FLUSH: c_int = 1;
+const GST_SEEK_FLAG_KEY_UNIT: c_int = 4;
+const GST_SEEK_TYPE_NONE: c_int = 0;
+const GST_SEEK_TYPE_SET: c_int = 1;
+
 pub struct GstApi {
     _glib: SharedLib,
     _gobj: SharedLib,
@@ -47,10 +56,18 @@ pub struct GstApi {
     _gstapp: SharedLib,
     gst_init_check: unsafe extern "C" fn(*mut c_int, *mut *mut *mut c_char, *mut *mut c_void) -> c_int,
     gst_element_factory_find: unsafe extern "C" fn(*const c_char) -> *mut c_void,
+    gst_element_factory_make:
+        Option<unsafe extern "C" fn(*const c_char, *const c_char) -> *mut GstElement>,
     gst_parse_launch: unsafe extern "C" fn(*const c_char, *mut *mut c_void) -> *mut GstElement,
     gst_bin_get_by_name: unsafe extern "C" fn(*mut GstElement, *const c_char) -> *mut GstElement,
     gst_element_set_state: unsafe extern "C" fn(*mut GstElement, c_int) -> c_int,
     gst_element_get_state: unsafe extern "C" fn(*mut GstElement, *mut c_int, *mut c_int, u64) -> c_int,
+    gst_element_seek_simple: Option<unsafe extern "C" fn(*mut GstElement, c_int, c_int, i64) -> c_int>,
+    gst_element_seek: Option<
+        unsafe extern "C" fn(*mut GstElement, f64, c_int, c_int, c_int, i64, c_int, i64) -> c_int,
+    >,
+    gst_element_query_position: Option<unsafe extern "C" fn(*mut GstElement, c_int, *mut i64) -> c_int>,
+    gst_element_query_duration: Option<unsafe extern "C" fn(*mut GstElement, c_int, *mut i64) -> c_int>,
     gst_object_unref: unsafe extern "C" fn(*mut c_void),
     gst_buffer_new_allocate: unsafe extern "C" fn(*mut c_void, usize, *mut c_void) -> *mut GstBuffer,
     gst_buffer_fill: unsafe extern "C" fn(*mut GstBuffer, usize, *const u8, usize) -> usize,
@@ -93,10 +110,15 @@ impl GstApi {
                 Ok(Self {
                     gst_init_check: init_fn,
                     gst_element_factory_find: gst.sym("gst_element_factory_find")?,
+                    gst_element_factory_make: gst.sym("gst_element_factory_make").ok(),
                     gst_parse_launch: gst.sym("gst_parse_launch")?,
                     gst_bin_get_by_name: gst.sym("gst_bin_get_by_name")?,
                     gst_element_set_state: gst.sym("gst_element_set_state")?,
                     gst_element_get_state: gst.sym("gst_element_get_state")?,
+                    gst_element_seek_simple: gst.sym("gst_element_seek_simple").ok(),
+                    gst_element_seek: gst.sym("gst_element_seek").ok(),
+                    gst_element_query_position: gst.sym("gst_element_query_position").ok(),
+                    gst_element_query_duration: gst.sym("gst_element_query_duration").ok(),
                     gst_object_unref: gst.sym("gst_object_unref")?,
                     gst_buffer_new_allocate: gst.sym("gst_buffer_new_allocate")?,
                     gst_buffer_fill: gst.sym("gst_buffer_fill")?,
@@ -258,9 +280,15 @@ pub fn wrap_raw_aac_in_adts(asc: &[u8], raw_aac: &[u8]) -> Vec<u8> {
     out
 }
 
+/// Purely local in-memory stream and decoder statistics for the on-screen Statistics overlay
+/// (zero user data collection).
 #[derive(Debug, Clone, Default)]
 pub struct LinuxHudMetrics {
     pub engine_label: String,
+    pub incoming_video_codec: String,
+    pub incoming_audio_codec: String,
+    pub incoming_codec: String,
+    pub playback_format: String,
     pub video_summary: String,
     pub audio_summary: String,
     pub hdr_format: String,
@@ -275,6 +303,10 @@ pub struct LinuxHudMetrics {
     pub fps: f64,
     pub bit_depth: u8,
     pub rate: f32,
+    pub position_ms: u64,
+    pub duration_ms: u64,
+    pub available_hls_heights: Vec<u32>,
+    pub active_hls_max_height: u32,
     pub buffered_ms: f64,
     pub bitrate_mbps: f64,
     pub ts_packets: u64,
@@ -344,6 +376,10 @@ pub struct LinuxHybridPlayer {
     subtitles_enabled: Arc<AtomicBool>,
     hdr_preference: Arc<Mutex<String>>,
     decode_mode: Arc<Mutex<String>>,
+    hls_max_height: Arc<Mutex<u32>>,
+    playback_speed: Arc<Mutex<f32>>,
+    pending_seek_ms: Arc<Mutex<Option<u64>>>,
+    pending_rel_seek_ms: Arc<Mutex<Option<i64>>>,
     engine_preference: Arc<Mutex<String>>,
     audio_output_mode: Arc<Mutex<String>>,
     upscaling_mode: Arc<Mutex<String>>,
@@ -370,6 +406,10 @@ impl LinuxHybridPlayer {
             subtitles_enabled: Arc::new(AtomicBool::new(true)),
             hdr_preference: Arc::new(Mutex::new("auto".to_string())),
             decode_mode: Arc::new(Mutex::new("auto".to_string())),
+            hls_max_height: Arc::new(Mutex::new(0)),
+            playback_speed: Arc::new(Mutex::new(1.0)),
+            pending_seek_ms: Arc::new(Mutex::new(None)),
+            pending_rel_seek_ms: Arc::new(Mutex::new(None)),
             engine_preference: Arc::new(Mutex::new("auto".to_string())),
             audio_output_mode: Arc::new(Mutex::new("auto".to_string())),
             upscaling_mode: Arc::new(Mutex::new("off".to_string())),
@@ -394,6 +434,77 @@ impl LinuxHybridPlayer {
 
     pub fn mpv_available() -> bool {
         MpvRuntimeEngine::is_library_available()
+    }
+
+    pub fn set_hls_max_height(&self, max_height: u32) {
+        if let Ok(mut h) = self.hls_max_height.lock() {
+            *h = max_height;
+        }
+        if let Ok(mut hud) = self.hud.lock() {
+            hud.active_hls_max_height = max_height;
+        }
+    }
+
+    pub fn hls_max_height(&self) -> u32 {
+        self.hls_max_height.lock().map(|h| *h).unwrap_or(0)
+    }
+
+    pub fn set_playback_speed(&self, speed: f32) {
+        let clamped = speed.clamp(0.25, 4.0);
+        if let Ok(mut s) = self.playback_speed.lock() {
+            *s = clamped;
+        }
+        if let Ok(guard) = self.mpv_engine.lock() {
+            if let Some(mpv) = guard.as_ref() {
+                let _ = mpv.set_property("speed", &format!("{:.2}", clamped));
+            }
+        }
+        if let Ok(mut hud) = self.hud.lock() {
+            hud.rate = if self.paused_flag.load(Ordering::Relaxed) {
+                0.0
+            } else {
+                clamped
+            };
+        }
+    }
+
+    pub fn playback_speed(&self) -> f32 {
+        self.playback_speed.lock().map(|s| *s).unwrap_or(1.0)
+    }
+
+    pub fn seek_to_ms(&self, target_ms: u64) {
+        if let Ok(guard) = self.mpv_engine.lock() {
+            if let Some(mpv) = guard.as_ref() {
+                mpv.seek_seconds(target_ms as f64 / 1000.0);
+                if let Ok(mut hud) = self.hud.lock() {
+                    hud.position_ms = target_ms;
+                }
+                return;
+            }
+        }
+        if let Ok(mut slot) = self.pending_seek_ms.lock() {
+            *slot = Some(target_ms);
+        }
+    }
+
+    pub fn seek_relative_ms(&self, delta_ms: i64) {
+        if let Ok(guard) = self.mpv_engine.lock() {
+            if let Some(mpv) = guard.as_ref() {
+                let cur_secs = mpv
+                    .get_property("time-pos")
+                    .and_then(|s| s.parse::<f64>().ok())
+                    .unwrap_or(0.0);
+                let target_secs = (cur_secs + (delta_ms as f64 / 1000.0)).max(0.0);
+                mpv.seek_seconds(target_secs);
+                if let Ok(mut hud) = self.hud.lock() {
+                    hud.position_ms = (target_secs * 1000.0) as u64;
+                }
+                return;
+            }
+        }
+        if let Ok(mut slot) = self.pending_rel_seek_ms.lock() {
+            *slot = Some(delta_ms);
+        }
     }
 
     pub fn set_engine_preference(&self, engine: &str) {
@@ -617,12 +728,25 @@ impl LinuxHybridPlayer {
         if let Ok(mut st) = self.subtitle_tracks.lock() {
             st.clear();
         }
+        if let Ok(mut s) = self.pending_seek_ms.lock() {
+            *s = None;
+        }
+        if let Ok(mut rs) = self.pending_rel_seek_ms.lock() {
+            *rs = None;
+        }
         if let Ok(mut h) = self.hud.lock() {
             h.engine_label = "IDLE".to_string();
+            h.incoming_video_codec.clear();
+            h.incoming_audio_codec.clear();
+            h.incoming_codec.clear();
+            h.playback_format.clear();
             h.hdr_format.clear();
             h.active_subtitle.clear();
             h.audio_codec_name.clear();
             h.audio_track_index = 0;
+            h.position_ms = 0;
+            h.duration_ms = 0;
+            h.available_hls_heights.clear();
         }
     }
 
@@ -673,6 +797,10 @@ impl LinuxHybridPlayer {
         let subs_enabled = Arc::clone(&self.subtitles_enabled);
         let hdr_pref = Arc::clone(&self.hdr_preference);
         let dec_mode = Arc::clone(&self.decode_mode);
+        let hls_max_h = Arc::clone(&self.hls_max_height);
+        let play_speed = Arc::clone(&self.playback_speed);
+        let seek_ms_slot = Arc::clone(&self.pending_seek_ms);
+        let rel_seek_slot = Arc::clone(&self.pending_rel_seek_ms);
         let engine_pref = Arc::clone(&self.engine_preference);
         let audio_out = Arc::clone(&self.audio_output_mode);
         let upscaling = Arc::clone(&self.upscaling_mode);
@@ -701,6 +829,10 @@ impl LinuxHybridPlayer {
                     subs_enabled,
                     hdr_pref,
                     dec_mode,
+                    hls_max_h,
+                    play_speed,
+                    seek_ms_slot,
+                    rel_seek_slot,
                     engine_pref,
                     audio_out,
                     upscaling,
@@ -728,7 +860,7 @@ impl Drop for LinuxHybridPlayer {
 }
 
 unsafe fn push_slice_to_appsrc(api: &GstApi, appsrc: *mut GstElement, bytes: &[u8]) {
-    if appsrc.is_null() || bytes.is_null_or_empty() {
+    if appsrc.is_null() || bytes.is_empty() {
         return;
     }
     let buf = (api.gst_buffer_new_allocate)(ptr::null_mut(), bytes.len(), ptr::null_mut());
@@ -738,13 +870,90 @@ unsafe fn push_slice_to_appsrc(api: &GstApi, appsrc: *mut GstElement, bytes: &[u
     }
 }
 
-trait SliceExt {
-    fn is_null_or_empty(&self) -> bool;
-}
-impl SliceExt for [u8] {
-    fn is_null_or_empty(&self) -> bool {
-        self.is_empty()
+/// Binds a `gtk4paintablesink` to a GStreamer `playbin3` / `playbin` element when available
+/// so local/VOD files render inline inside the `Video` tab `GtkPicture`.
+unsafe fn attach_gtk4_sink_to_playbin(
+    api: &GstApi,
+    playbin: *mut GstElement,
+    paintable_slot: &Mutex<Option<usize>>,
+) {
+    if !api.has_factory("gtk4paintablesink") {
+        return;
     }
+    let Some(make_fn) = api.gst_element_factory_make else {
+        return;
+    };
+    let factory_c = CString::new("gtk4paintablesink").unwrap();
+    let name_c = CString::new("pbsink").unwrap();
+    let sink_el = make_fn(factory_c.as_ptr(), name_c.as_ptr());
+    if sink_el.is_null() {
+        return;
+    }
+    let prop_c = CString::new("paintable").unwrap();
+    let mut paintable_ptr: *mut c_void = ptr::null_mut();
+    (api.g_object_get_1)(
+        sink_el as *mut c_void,
+        prop_c.as_ptr(),
+        &mut paintable_ptr,
+        ptr::null::<c_void>(),
+    );
+    if !paintable_ptr.is_null() {
+        let old = paintable_slot
+            .lock()
+            .ok()
+            .and_then(|mut slot| slot.replace(paintable_ptr as usize));
+        if let Some(old_ptr) = old {
+            (api.g_object_unref)(old_ptr as *mut c_void);
+        }
+    }
+    let vsink_prop = CString::new("video-sink").unwrap();
+    (api.g_object_set_str)(
+        playbin as *mut c_void,
+        vsink_prop.as_ptr(),
+        sink_el,
+        ptr::null::<c_void>(),
+    );
+}
+
+/// Pre-resolves an M3U8 master manifest when `hls_max_height > 0` or to populate discovered variant heights
+/// before handing off to `libmpv` or `playbin3`.
+fn pre_resolve_hls_master_for_native_engine(
+    url: &str,
+    user_agent: Option<&str>,
+    referer: Option<&str>,
+    policy: &NetworkPolicy,
+    router: &SmartRouter,
+    hdr_pref_code: &str,
+    max_height: u32,
+    hud_arc: &Mutex<LinuxHudMetrics>,
+) -> String {
+    let lower = url.to_ascii_lowercase();
+    if is_local_media_uri(url) || (!lower.contains(".m3u8") && !lower.contains(".m3u")) {
+        return url.to_string();
+    }
+    let Ok(bytes) = http_get_bytes_with_policy(url, user_agent, referer, 8_000, policy, Some(router))
+    else {
+        return url.to_string();
+    };
+    let text = String::from_utf8_lossy(&bytes);
+    if let HlsManifest::Master(vars) = parse_hls_manifest(url, &text) {
+        let heights: Vec<u32> = list_hls_resolutions(&vars).into_iter().map(|o| o.height).collect();
+        if let Ok(mut h) = hud_arc.lock() {
+            h.available_hls_heights = heights;
+            h.active_hls_max_height = max_height;
+        }
+        if max_height > 0 {
+            if let Some(best) = select_best_variant_with_options(
+                &vars,
+                0,
+                max_height,
+                HdrPreference::from_code(hdr_pref_code),
+            ) {
+                return best.uri.clone();
+            }
+        }
+    }
+    url.to_string()
 }
 
 unsafe fn build_rust_appsrc_graph(
@@ -756,7 +965,7 @@ unsafe fn build_rust_appsrc_graph(
     lpcm_rate: u32,
     lpcm_channels: u8,
     paintable_slot: &Mutex<Option<usize>>,
-) -> Result<(ActiveGstGraph, String, bool), String> {
+) -> Result<(ActiveGstGraph, String, String, bool), String> {
     let parser = match v_codec {
         VideoCodec::H264 => "h264parse",
         VideoCodec::Hevc => "h265parse",
@@ -774,13 +983,9 @@ unsafe fn build_rust_appsrc_graph(
 
     let audio_branch: String = match a_codec {
         Some(ac) if passthrough_audio && ac.supports_iec61937_passthrough() => {
-            // Direct IEC 61937 HDMI / S/PDIF compressed bitstream passthrough (Atmos/DTS:X/AC-4/TrueHD/DTS-HD)
             " appsrc name=asrc is-live=true do-timestamp=true format=time caps=\"audio/x-iec958\" ! autoaudiosink".to_string()
         }
-        Some(AudioCodec::Ac4) => {
-            // Dolby AC-4 has no open-source software decoder: cut from software decodebin.
-            String::new()
-        }
+        Some(AudioCodec::Ac4) => String::new(),
         Some(AudioCodec::AacLc)
         | Some(AudioCodec::HeAacV1)
         | Some(AudioCodec::HeAacV2)
@@ -788,7 +993,6 @@ unsafe fn build_rust_appsrc_graph(
             " appsrc name=asrc is-live=true do-timestamp=true format=time ! aacparse ! decodebin ! audioconvert ! audioresample ! autoaudiosink".to_string()
         }
         Some(AudioCodec::Ac3) | Some(AudioCodec::Eac3) | Some(AudioCodec::Eac3Atmos) => {
-            // Gracefully decodes 5.1/7.1 bed channels via GStreamer/FFmpeg (3D Atmos object layer cut in SW).
             " appsrc name=asrc is-live=true do-timestamp=true format=time ! ac3parse ! decodebin ! audioconvert ! audioresample ! autoaudiosink".to_string()
         }
         Some(AudioCodec::Mp2) | Some(AudioCodec::Mp3) => {
@@ -895,8 +1099,146 @@ unsafe fn build_rust_appsrc_graph(
             asrc,
         },
         engine_badge,
+        dec_elem.to_string(),
         is_hw,
     ))
+}
+
+unsafe fn drive_playbin_loop(
+    api: &GstApi,
+    pb: *mut GstElement,
+    bin_name: &str,
+    is_local_file: bool,
+    start_time: Instant,
+    stop: &AtomicBool,
+    paused: &AtomicBool,
+    play_speed_arc: &Mutex<f32>,
+    seek_ms_slot: &Mutex<Option<u64>>,
+    rel_seek_slot: &Mutex<Option<i64>>,
+    hud_arc: &Mutex<LinuxHudMetrics>,
+) -> bool {
+    let mut confirmed_playing = false;
+    let mut was_paused = false;
+    let mut applied_speed: f32 = 1.0;
+
+    while !stop.load(Ordering::Relaxed) {
+        let now_p = paused.load(Ordering::Relaxed);
+        if now_p != was_paused {
+            was_paused = now_p;
+            (api.gst_element_set_state)(
+                pb,
+                if now_p { GST_STATE_PAUSED } else { GST_STATE_PLAYING },
+            );
+        }
+
+        // Poll current playback position & duration from GStreamer
+        let mut pos_ns: i64 = -1;
+        let mut dur_ns: i64 = -1;
+        if let Some(q_pos) = api.gst_element_query_position {
+            let _ = q_pos(pb, GST_FORMAT_TIME, &mut pos_ns);
+        }
+        if let Some(q_dur) = api.gst_element_query_duration {
+            let _ = q_dur(pb, GST_FORMAT_TIME, &mut dur_ns);
+        }
+        let cur_pos_ms = if pos_ns > 0 {
+            (pos_ns / 1_000_000) as u64
+        } else {
+            0
+        };
+        let cur_dur_ms = if dur_ns > 0 {
+            (dur_ns / 1_000_000) as u64
+        } else {
+            0
+        };
+
+        // Drain absolute or relative seek requests
+        let mut target_seek_ms: Option<u64> = seek_ms_slot.lock().ok().and_then(|mut s| s.take());
+        if let Some(delta_ms) = rel_seek_slot.lock().ok().and_then(|mut rs| rs.take()) {
+            let base = cur_pos_ms as i64;
+            let unclamped = (base + delta_ms).max(0) as u64;
+            target_seek_ms = Some(if cur_dur_ms > 0 {
+                unclamped.min(cur_dur_ms)
+            } else {
+                unclamped
+            });
+        }
+
+        let desired_speed = play_speed_arc
+            .lock()
+            .map(|s| *s)
+            .unwrap_or(1.0)
+            .clamp(0.25, 4.0);
+        let speed_changed = (desired_speed - applied_speed).abs() > 0.01;
+
+        if confirmed_playing && (target_seek_ms.is_some() || speed_changed) {
+            let seek_ns = (target_seek_ms.unwrap_or(cur_pos_ms) as i64).saturating_mul(1_000_000);
+            if let Some(seek_fn) = api.gst_element_seek {
+                let _ = seek_fn(
+                    pb,
+                    desired_speed as f64,
+                    GST_FORMAT_TIME,
+                    GST_SEEK_FLAG_FLUSH | GST_SEEK_FLAG_KEY_UNIT,
+                    GST_SEEK_TYPE_SET,
+                    seek_ns,
+                    GST_SEEK_TYPE_NONE,
+                    -1,
+                );
+                applied_speed = desired_speed;
+            } else if let (Some(simple_fn), Some(_)) = (api.gst_element_seek_simple, target_seek_ms)
+            {
+                let _ = simple_fn(
+                    pb,
+                    GST_FORMAT_TIME,
+                    GST_SEEK_FLAG_FLUSH | GST_SEEK_FLAG_KEY_UNIT,
+                    seek_ns,
+                );
+            }
+        }
+
+        if let Ok(mut h) = hud_arc.lock() {
+            h.position_ms = target_seek_ms.unwrap_or(cur_pos_ms);
+            h.duration_ms = cur_dur_ms;
+            h.rate = if now_p { 0.0 } else { desired_speed };
+        }
+
+        if !confirmed_playing {
+            let mut cur_state: c_int = 0;
+            let mut pending_state: c_int = 0;
+            let rc = (api.gst_element_get_state)(pb, &mut cur_state, &mut pending_state, 150_000_000);
+            if rc == GST_STATE_CHANGE_FAILURE {
+                if let Ok(mut h) = hud_arc.lock() {
+                    h.status_banner = Some(format!("GStreamer {} playback error", bin_name));
+                }
+                return false;
+            }
+            if cur_state == GST_STATE_PLAYING {
+                confirmed_playing = true;
+                if let Ok(mut h) = hud_arc.lock() {
+                    h.video_summary = if is_local_file {
+                        "Local Media Playback".to_string()
+                    } else {
+                        "GStreamer Adaptive Playback".to_string()
+                    };
+                    if h.incoming_codec.is_empty() {
+                        h.incoming_codec = format!("GStreamer {} Demux", bin_name);
+                    }
+                    if h.playback_format.is_empty() {
+                        h.playback_format =
+                            "GTK4 Paintable Surface · PipeWire/PulseAudio PCM".to_string();
+                    }
+                    h.startup_ms = Some(start_time.elapsed().as_millis() as u64);
+                }
+            } else if start_time.elapsed() > Duration::from_secs(15) {
+                if let Ok(mut h) = hud_arc.lock() {
+                    h.status_banner = Some(format!("GStreamer {} startup timed out", bin_name));
+                }
+                return false;
+            }
+        } else {
+            thread::sleep(Duration::from_millis(100));
+        }
+    }
+    confirmed_playing
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -910,6 +1252,10 @@ fn run_gst_hybrid_worker(
     subs_enabled: Arc<AtomicBool>,
     hdr_pref_arc: Arc<Mutex<String>>,
     decode_mode_arc: Arc<Mutex<String>>,
+    hls_max_h_arc: Arc<Mutex<u32>>,
+    play_speed_arc: Arc<Mutex<f32>>,
+    seek_ms_slot: Arc<Mutex<Option<u64>>>,
+    rel_seek_slot: Arc<Mutex<Option<i64>>>,
     engine_pref_arc: Arc<Mutex<String>>,
     audio_out_arc: Arc<Mutex<String>>,
     upscaling_arc: Arc<Mutex<String>>,
@@ -938,6 +1284,11 @@ fn run_gst_hybrid_worker(
         .lock()
         .map(|m| m.clone())
         .unwrap_or_else(|_| "auto".to_string());
+    let hdr_pref_init = hdr_pref_arc
+        .lock()
+        .map(|s| s.clone())
+        .unwrap_or_else(|_| "auto".to_string());
+    let max_hls_height = hls_max_h_arc.lock().map(|h| *h).unwrap_or(0);
     let audio_out = audio_out_arc
         .lock()
         .map(|m| m.clone())
@@ -967,9 +1318,18 @@ fn run_gst_hybrid_worker(
         }
     }
 
-    // Optional IINA-style runtime libmpv (FFmpeg libavcodec + libplacebo + libdovi + audio-spdif) backend
     if use_mpv {
         let active_route = primary_route;
+        let resolved_url = pre_resolve_hls_master_for_native_engine(
+            &active_route.url,
+            active_route.user_agent.as_deref(),
+            active_route.referer.as_deref(),
+            &policy,
+            &router,
+            &hdr_pref_init,
+            max_hls_height,
+            &hud_arc,
+        );
         let mpv_start = Instant::now();
         let cfg = MpvConfig {
             hwdec: decode_mode != "software",
@@ -978,11 +1338,13 @@ fn run_gst_hybrid_worker(
             window_id: None,
             user_agent: active_route.user_agent.clone(),
             proxy_url: policy
-                .effective_proxy_for_url(&active_route.url, Some(&router))
+                .effective_proxy_for_url(&resolved_url, Some(&router))
                 .map(|p| p.to_url_string()),
         };
         if let Ok(mpv) = MpvRuntimeEngine::new(&cfg) {
-            if mpv.load_file(&active_route.url).is_ok() {
+            let init_spd = play_speed_arc.lock().map(|s| *s).unwrap_or(1.0);
+            let _ = mpv.set_property("speed", &format!("{:.2}", init_spd));
+            if mpv.load_file(&resolved_url).is_ok() {
                 let sub_style = sub_appearance_arc
                     .lock()
                     .map(|s| s.clone())
@@ -1021,37 +1383,50 @@ fn run_gst_hybrid_worker(
                         policy.ip_stack.as_code().to_uppercase(),
                         preferred_idx + 1
                     );
+                    h.active_hls_max_height = max_hls_height;
                     h.startup_ms = None;
                     h.status_banner = None;
                 }
                 let mut started_playback = false;
                 let mut prev_pos: Option<f64> = None;
-                let mut last_telemetry = Instant::now();
+                let mut last_stats_tick = Instant::now();
                 while !stop.load(Ordering::Relaxed) {
-                    let (pos, eof, idle, snap_opt) = if let Ok(slot) = mpv_slot.lock() {
+                    let (pos, dur, eof, idle, snap_opt) = if let Ok(slot) = mpv_slot.lock() {
                         if let Some(m) = slot.as_ref() {
                             let pos = m
                                 .get_property("time-pos")
                                 .and_then(|s| s.parse::<f64>().ok())
-                                .filter(|v| v.is_finite());
+                                .filter(|v| v.is_finite() && *v >= 0.0);
+                            let dur = m
+                                .get_property("duration")
+                                .and_then(|s| s.parse::<f64>().ok())
+                                .filter(|v| v.is_finite() && *v > 0.0);
                             let eof = m.get_property("eof-reached").as_deref() == Some("yes");
                             let idle = m.get_property("idle-active").as_deref() == Some("yes");
-                            let snap = if started_playback && last_telemetry.elapsed() >= Duration::from_millis(500) {
+                            let snap = if started_playback
+                                && last_stats_tick.elapsed() >= Duration::from_millis(450)
+                            {
                                 Some(m.read_telemetry())
                             } else {
                                 None
                             };
-                            (pos, eof, idle, snap)
+                            (pos, dur, eof, idle, snap)
                         } else {
-                            (None, true, true, None)
+                            (None, None, true, true, None)
                         }
                     } else {
-                        (None, false, false, None)
+                        (None, None, false, false, None)
                     };
 
                     if let Some(p) = pos {
                         let advanced = prev_pos.map_or(p > 0.0, |old| p > old);
                         prev_pos = Some(p);
+                        if let Ok(mut h) = hud_arc.lock() {
+                            h.position_ms = (p * 1000.0) as u64;
+                            if let Some(d) = dur {
+                                h.duration_ms = (d * 1000.0) as u64;
+                            }
+                        }
                         if advanced && !started_playback {
                             started_playback = true;
                             let init_snap = mpv_slot
@@ -1061,21 +1436,36 @@ fn run_gst_hybrid_worker(
                             if let Ok(mut h) = hud_arc.lock() {
                                 h.startup_ms = Some(mpv_start.elapsed().as_millis() as u64);
                                 if let Some(ref snap) = init_snap {
-                                    apply_mpv_telemetry_to_linux_hud(&mut h, snap, subs_enabled.load(Ordering::Relaxed));
+                                    apply_mpv_stats_to_linux_hud(
+                                        &mut h,
+                                        snap,
+                                        &audio_out,
+                                        subs_enabled.load(Ordering::Relaxed),
+                                    );
                                 } else {
                                     h.video_summary = "libmpv / FFmpeg universal decoder".to_string();
                                 }
                                 h.status_banner = None;
                             }
-                            last_telemetry = Instant::now();
+                            last_stats_tick = Instant::now();
                         }
                     }
 
                     if let Some(snap) = snap_opt {
-                        last_telemetry = Instant::now();
+                        last_stats_tick = Instant::now();
+                        let cur_spd = play_speed_arc.lock().map(|s| *s).unwrap_or(1.0);
                         if let Ok(mut h) = hud_arc.lock() {
-                            h.rate = if paused.load(Ordering::Relaxed) { 0.0 } else { 1.0 };
-                            apply_mpv_telemetry_to_linux_hud(&mut h, &snap, subs_enabled.load(Ordering::Relaxed));
+                            h.rate = if paused.load(Ordering::Relaxed) {
+                                0.0
+                            } else {
+                                cur_spd
+                            };
+                            apply_mpv_stats_to_linux_hud(
+                                &mut h,
+                                &snap,
+                                &audio_out,
+                                subs_enabled.load(Ordering::Relaxed),
+                            );
                         }
                     }
 
@@ -1165,8 +1555,12 @@ fn run_gst_hybrid_worker(
             &subs_enabled,
             &hdr_pref_arc,
             &decode_mode_arc,
+            &hls_max_h_arc,
+            &play_speed_arc,
+            &seek_ms_slot,
+            &rel_seek_slot,
             &engine_pref_arc,
-            audio_out == "passthrough",
+            &audio_out,
             &sub_delay_arc,
             &pending_audio_track,
             &pending_subtitle_track,
@@ -1180,7 +1574,6 @@ fn run_gst_hybrid_worker(
             break;
         }
 
-        // Multi-route smart failover
         let next_opt = router
             .next_failover_route(&routes, cur_route_idx)
             .filter(|idx| !tried_indices.contains(idx))
@@ -1265,8 +1658,12 @@ fn run_single_route_attempt(
     subs_enabled: &Arc<AtomicBool>,
     hdr_pref_arc: &Arc<Mutex<String>>,
     decode_mode_arc: &Arc<Mutex<String>>,
+    hls_max_h_arc: &Arc<Mutex<u32>>,
+    play_speed_arc: &Arc<Mutex<f32>>,
+    seek_ms_slot: &Arc<Mutex<Option<u64>>>,
+    rel_seek_slot: &Arc<Mutex<Option<i64>>>,
     engine_pref_arc: &Arc<Mutex<String>>,
-    passthrough_audio: bool,
+    audio_out_mode: &str,
     sub_delay_arc: &Arc<Mutex<i32>>,
     pending_audio_track: &Arc<Mutex<Option<usize>>>,
     pending_subtitle_track: &Arc<Mutex<Option<Option<usize>>>>,
@@ -1276,18 +1673,38 @@ fn run_single_route_attempt(
     paintable_slot: &Arc<Mutex<Option<usize>>>,
 ) -> bool {
     let start_time = Instant::now();
+    let passthrough_audio = audio_out_mode == "passthrough";
     let engine_pref_str = engine_pref_arc
         .lock()
         .map(|s| s.clone())
         .unwrap_or_else(|_| "auto".to_string());
+    let hdr_pref_str = hdr_pref_arc
+        .lock()
+        .map(|s| s.clone())
+        .unwrap_or_else(|_| "auto".to_string());
+    let max_hls_height = hls_max_h_arc.lock().map(|h| *h).unwrap_or(0);
+
     let is_local_file = is_local_media_uri(url);
-    let playbin_uri = if url.starts_with('/') {
-        format!("file://{}", url)
-    } else {
-        url.to_string()
-    };
     let playbin_blocked = linux_playbin_blocked_reason(url, user_agent, referer, policy, router);
     if is_local_file || (engine_pref_str == "native" && playbin_blocked.is_none()) {
+        let resolved_target = if is_local_file {
+            if url.starts_with('/') {
+                format!("file://{}", url)
+            } else {
+                url.to_string()
+            }
+        } else {
+            pre_resolve_hls_master_for_native_engine(
+                url,
+                user_agent,
+                referer,
+                policy,
+                router,
+                &hdr_pref_str,
+                max_hls_height,
+                hud_arc,
+            )
+        };
         unsafe {
             let bin_name = if api.has_factory("playbin3") {
                 "playbin3"
@@ -1303,8 +1720,9 @@ fn run_single_route_attempt(
                 }
             }
             if !pb.is_null() {
+                attach_gtk4_sink_to_playbin(api, pb, paintable_slot);
                 let uri_prop = CString::new("uri").unwrap();
-                if let Ok(url_c) = CString::new(playbin_uri.as_str()) {
+                if let Ok(url_c) = CString::new(resolved_target.as_str()) {
                     (api.g_object_set_str)(
                         pb as *mut c_void,
                         uri_prop.as_ptr(),
@@ -1329,62 +1747,26 @@ fn run_single_route_attempt(
                         "Connecting via GStreamer…".to_string()
                     };
                     h.network_badge = net_badge.to_string();
+                    h.active_hls_max_height = max_hls_height;
                     h.startup_ms = None;
                     h.status_banner = None;
                 }
-                let mut confirmed_playing = false;
-                let mut was_paused = false;
-                while !stop.load(Ordering::Relaxed) {
-                    let now_p = paused.load(Ordering::Relaxed);
-                    if now_p != was_paused {
-                        was_paused = now_p;
-                        (api.gst_element_set_state)(
-                            pb,
-                            if now_p { GST_STATE_PAUSED } else { GST_STATE_PLAYING },
-                        );
-                    }
-                    if !confirmed_playing {
-                        let mut cur_state: c_int = 0;
-                        let mut pending_state: c_int = 0;
-                        let rc = (api.gst_element_get_state)(
-                            pb,
-                            &mut cur_state,
-                            &mut pending_state,
-                            150_000_000,
-                        );
-                        if rc == GST_STATE_CHANGE_FAILURE {
-                            if let Ok(mut h) = hud_arc.lock() {
-                                h.status_banner = Some(format!("GStreamer {} playback error", bin_name));
-                            }
-                            (api.gst_element_set_state)(pb, GST_STATE_NULL);
-                            (api.gst_object_unref)(pb as *mut c_void);
-                            return false;
-                        }
-                        if cur_state == GST_STATE_PLAYING {
-                            confirmed_playing = true;
-                            if let Ok(mut h) = hud_arc.lock() {
-                                h.video_summary = if is_local_file {
-                                    "Local Media Playback".to_string()
-                                } else {
-                                    "Native GStreamer Engine".to_string()
-                                };
-                                h.startup_ms = Some(start_time.elapsed().as_millis() as u64);
-                            }
-                        } else if start_time.elapsed() > Duration::from_secs(15) {
-                            if let Ok(mut h) = hud_arc.lock() {
-                                h.status_banner = Some(format!("GStreamer {} startup timed out", bin_name));
-                            }
-                            (api.gst_element_set_state)(pb, GST_STATE_NULL);
-                            (api.gst_object_unref)(pb as *mut c_void);
-                            return false;
-                        }
-                    } else {
-                        thread::sleep(Duration::from_millis(100));
-                    }
-                }
+                let ok = drive_playbin_loop(
+                    api,
+                    pb,
+                    bin_name,
+                    is_local_file,
+                    start_time,
+                    stop,
+                    paused,
+                    play_speed_arc,
+                    seek_ms_slot,
+                    rel_seek_slot,
+                    hud_arc,
+                );
                 (api.gst_element_set_state)(pb, GST_STATE_NULL);
                 (api.gst_object_unref)(pb as *mut c_void);
-                return confirmed_playing;
+                return ok;
             }
         }
     } else if engine_pref_str == "native" {
@@ -1415,6 +1797,7 @@ fn run_single_route_attempt(
     let mut param_sets: Vec<Vec<u8>> = Vec::new();
     let mut aac_asc: Vec<u8> = Vec::new();
     let mut subtitle_cues: Vec<SubtitleCue> = Vec::new();
+    let mut first_pts_90k: Option<i64> = None;
     let mut latest_pts_90k: Option<i64> = None;
     let mut first_keyframe = false;
     let mut was_paused = false;
@@ -1433,6 +1816,8 @@ fn run_single_route_attempt(
         h.engine_label = "RUST + GSTREAMER".to_string();
         h.video_summary = "Probing stream…".to_string();
         h.audio_summary = "—".to_string();
+        h.incoming_codec = "Probing…".to_string();
+        h.playback_format.clear();
         h.hdr_format.clear();
         h.decode_badge = if decode_mode_str == "software" {
             "SW".to_string()
@@ -1441,6 +1826,7 @@ fn run_single_route_attempt(
         };
         h.network_badge = net_badge.to_string();
         h.active_route_index = route_idx;
+        h.active_hls_max_height = max_hls_height;
         h.active_subtitle.clear();
         h.audio_codec_name.clear();
         h.startup_ms = None;
@@ -1480,6 +1866,9 @@ fn run_single_route_attempt(
         for ev in events {
             match ev {
                 PipelineEvent::VideoFrame(vf) => {
+                    if first_pts_90k.is_none() {
+                        first_pts_90k = Some(vf.pts_90k);
+                    }
                     latest_pts_90k = Some(vf.pts_90k);
                     if let Some(fmt) = &vf.new_format {
                         param_sets = fmt.parameter_sets.clone();
@@ -1492,8 +1881,14 @@ fn run_single_route_attempt(
                         } else {
                             String::new()
                         };
+                        let fs = sess.format_stats(audio_out_mode);
                         if let Ok(mut h) = hud_arc.lock() {
                             h.hdr_format = badge;
+                            h.bit_depth = fmt.bit_depth;
+                            h.incoming_video_codec = fs.incoming_video_codec;
+                            h.incoming_audio_codec = fs.incoming_audio_codec;
+                            h.incoming_codec = fs.incoming_codec;
+                            h.playback_format = fs.playback_format;
                             h.video_summary = format!(
                                 "{} · {}x{}{}{}",
                                 vf.codec.display_name(),
@@ -1519,11 +1914,12 @@ fn run_single_route_attempt(
                                 active_channels,
                                 paintable_slot,
                             ) {
-                                Ok((g, badge, is_hw)) => {
+                                Ok((g, badge, dec_name, is_hw)) => {
                                     graph = g;
                                     active_is_hw = is_hw;
                                     if let Ok(mut h) = hud_arc.lock() {
                                         h.engine_label = badge;
+                                        h.decoder_name = dec_name;
                                         h.decode_badge = if is_hw {
                                             "HW".to_string()
                                         } else {
@@ -1586,6 +1982,9 @@ fn run_single_route_attempt(
                     }
                 }
                 PipelineEvent::AudioFrame(af) => {
+                    if first_pts_90k.is_none() {
+                        first_pts_90k = Some(af.pts_90k);
+                    }
                     if latest_pts_90k.is_none() {
                         latest_pts_90k = Some(af.pts_90k);
                     }
@@ -1593,8 +1992,13 @@ fn run_single_route_attempt(
                         aac_asc = fmt.magic_cookie.clone();
                         active_sample_rate = fmt.sample_rate;
                         active_channels = fmt.channels;
+                        let fs = sess.format_stats(audio_out_mode);
                         if let Ok(mut h) = hud_arc.lock() {
                             h.audio_codec_name = af.codec.display_name().to_string();
+                            h.incoming_video_codec = fs.incoming_video_codec;
+                            h.incoming_audio_codec = fs.incoming_audio_codec;
+                            h.incoming_codec = fs.incoming_codec;
+                            h.playback_format = fs.playback_format;
                             h.audio_summary = if passthrough_audio && af.codec.supports_iec61937_passthrough() {
                                 format!("{} · IEC 61937 Passthrough", af.codec.display_name())
                             } else if !af.codec.supports_software_decode() {
@@ -1614,7 +2018,7 @@ fn run_single_route_attempt(
                         if let Some(vc) = active_vcodec {
                             unsafe {
                                 graph.teardown(api);
-                                if let Ok((g, badge, is_hw)) = build_rust_appsrc_graph(
+                                if let Ok((g, badge, dec_name, is_hw)) = build_rust_appsrc_graph(
                                     api,
                                     vc,
                                     &decode_mode_str,
@@ -1628,6 +2032,7 @@ fn run_single_route_attempt(
                                     active_is_hw = is_hw;
                                     if let Ok(mut h) = hud_arc.lock() {
                                         h.engine_label = badge;
+                                        h.decoder_name = dec_name;
                                     }
                                 }
                             }
@@ -1665,7 +2070,6 @@ fn run_single_route_attempt(
             }
         }
 
-        // Drain newly decoded CEA-608, DVB Teletext, WebVTT, or SRT subtitle cues
         for mut cue in sess.drain_subtitles() {
             if cue.end_pts_90k <= cue.start_pts_90k {
                 cue.end_pts_90k = cue.start_pts_90k.saturating_add(3 * 90_000);
@@ -1688,6 +2092,7 @@ fn run_single_route_attempt(
             let mbps = (delta as f64 * 8.0) / (dt * 1_000_000.0);
             let rec_rate = sess.compute_recommended_rate(550.0, dt);
             let ds = sess.demux_stats();
+            let fs = sess.format_stats(audio_out_mode);
             if let Ok(mut tracks) = audio_tracks_out.lock() {
                 *tracks = sess.audio_tracks().to_vec();
             }
@@ -1698,7 +2103,11 @@ fn run_single_route_attempt(
             let active_sub = if !subs_enabled.load(Ordering::Relaxed) {
                 String::new()
             } else if let Some(pts) = latest_pts_90k {
-                let delay_90k = sub_delay_arc.lock().map(|d| *d as i64).unwrap_or(0).saturating_mul(90);
+                let delay_90k = sub_delay_arc
+                    .lock()
+                    .map(|d| *d as i64)
+                    .unwrap_or(0)
+                    .saturating_mul(90);
                 let query_pts = pts.saturating_sub(delay_90k);
                 subtitle_cues
                     .iter()
@@ -1710,12 +2119,22 @@ fn run_single_route_attempt(
                 String::new()
             };
 
+            let elapsed_ms = match (first_pts_90k, latest_pts_90k) {
+                (Some(f), Some(l)) if l >= f => ((l - f) / 90) as u64,
+                _ => 0,
+            };
+
             if let Ok(mut h) = hud_arc.lock() {
                 h.rate = if now_paused { 0.0 } else { rec_rate };
+                h.position_ms = elapsed_ms;
                 h.buffered_ms = 550.0;
                 h.bitrate_mbps = mbps;
                 h.ts_packets = ds.packets_processed;
                 h.cc_errors = ds.cc_discontinuities;
+                h.incoming_video_codec = fs.incoming_video_codec;
+                h.incoming_audio_codec = fs.incoming_audio_codec;
+                h.incoming_codec = fs.incoming_codec;
+                h.playback_format = fs.playback_format;
                 h.audio_track_index = sess.selected_audio_track();
                 h.subtitle_track_index = sess.selected_subtitle_track();
                 h.active_subtitle = active_sub;
@@ -1809,13 +2228,23 @@ fn run_single_route_attempt(
 
                         match parse_hls_manifest(&manifest_url, &text) {
                             HlsManifest::Master(vars) => {
+                                let heights: Vec<u32> = list_hls_resolutions(&vars)
+                                    .into_iter()
+                                    .map(|o| o.height)
+                                    .collect();
+                                let cur_cap = hls_max_h_arc.lock().map(|h| *h).unwrap_or(0);
+                                if let Ok(mut h) = hud_arc.lock() {
+                                    h.available_hls_heights = heights;
+                                    h.active_hls_max_height = cur_cap;
+                                }
                                 let pref_code = hdr_pref_arc
                                     .lock()
                                     .map(|s| s.clone())
                                     .unwrap_or_else(|_| "auto".to_string());
-                                if let Some(best) = select_best_variant_with_hdr(
+                                if let Some(best) = select_best_variant_with_options(
                                     &vars,
                                     0,
+                                    cur_cap,
                                     HdrPreference::from_code(&pref_code),
                                 ) {
                                     manifest_url = best.uri.clone();
@@ -1833,6 +2262,23 @@ fn run_single_route_attempt(
                                 if media.has_fmp4_init_map {
                                     fallback_reason = Some("fmp4_hls".to_string());
                                     break;
+                                }
+                                if media.is_endlist {
+                                    // VOD HLS playlist: route to seekable GStreamer playbin3 so full timeline seek works
+                                    let total_dur_ms: u64 = (media
+                                        .segments
+                                        .iter()
+                                        .map(|s| s.duration_secs)
+                                        .sum::<f64>()
+                                        * 1000.0)
+                                        as u64;
+                                    if let Ok(mut h) = hud_arc.lock() {
+                                        h.duration_ms = total_dur_ms;
+                                    }
+                                    if playbin_blocked.is_none() && total_dur_ms > 0 {
+                                        fallback_reason = Some("hls_vod_seekable".to_string());
+                                        break;
+                                    }
                                 }
                                 tracker.ingest_playlist(&media);
                                 while let Some(seg) = tracker.pop_next_segment() {
@@ -1862,7 +2308,6 @@ fn run_single_route_attempt(
                                     }
                                 }
 
-                                // Poll active HLS WebVTT subtitle rendition
                                 if subs_enabled.load(Ordering::Relaxed) && !hls_sub_uris.is_empty()
                                 {
                                     let sel_sub = session.selected_subtitle_track().unwrap_or(0);
@@ -1969,7 +2414,7 @@ fn run_single_route_attempt(
         graph.teardown(api);
     }
 
-    // Automatic GStreamer `playbin3` / `playbin` fallback for encrypted HLS, fMP4, DASH, or MP4 VOD!
+    // Automatic GStreamer `playbin3` / `playbin` fallback for encrypted HLS, fMP4, HLS VOD, DASH, or MP4 VOD
     if let Some(reason) = fallback_reason {
         if !stop.load(Ordering::Relaxed) {
             if let Some(blocked) =
@@ -1983,6 +2428,16 @@ fn run_single_route_attempt(
                 }
                 return false;
             }
+            let resolved_fb_url = pre_resolve_hls_master_for_native_engine(
+                url,
+                user_agent,
+                referer,
+                policy,
+                router,
+                &hdr_pref_str,
+                max_hls_height,
+                hud_arc,
+            );
             unsafe {
                 let bin_name = if api.has_factory("playbin3") {
                     "playbin3"
@@ -1998,8 +2453,9 @@ fn run_single_route_attempt(
                     }
                 }
                 if !pb.is_null() {
+                    attach_gtk4_sink_to_playbin(api, pb, paintable_slot);
                     let uri_prop = CString::new("uri").unwrap();
-                    if let Ok(url_c) = CString::new(url) {
+                    if let Ok(url_c) = CString::new(resolved_fb_url.as_str()) {
                         (api.g_object_set_str)(
                             pb as *mut c_void,
                             uri_prop.as_ptr(),
@@ -2023,51 +2479,21 @@ fn run_single_route_attempt(
                         h.video_summary = "Connecting via GStreamer fallback…".to_string();
                         h.startup_ms = None;
                     }
-                    let fb_start = Instant::now();
-                    let mut confirmed = false;
-                    let mut was_paused = false;
-                    while !stop.load(Ordering::Relaxed) {
-                        let now_p = paused.load(Ordering::Relaxed);
-                        if now_p != was_paused {
-                            was_paused = now_p;
-                            (api.gst_element_set_state)(
-                                pb,
-                                if now_p { GST_STATE_PAUSED } else { GST_STATE_PLAYING },
-                            );
-                        }
-                        if !confirmed {
-                            let mut cur_state: c_int = 0;
-                            let mut pending_state: c_int = 0;
-                            let rc = (api.gst_element_get_state)(
-                                pb,
-                                &mut cur_state,
-                                &mut pending_state,
-                                150_000_000,
-                            );
-                            if rc == GST_STATE_CHANGE_FAILURE {
-                                if let Ok(mut h) = hud_arc.lock() {
-                                    h.status_banner =
-                                        Some(format!("GStreamer {} fallback playback error", bin_name));
-                                }
-                                break;
-                            }
-                            if cur_state == GST_STATE_PLAYING {
-                                confirmed = true;
-                                stream_succeeded = true;
-                                if let Ok(mut h) = hud_arc.lock() {
-                                    h.video_summary = "Native GStreamer Fallback".to_string();
-                                    h.startup_ms = Some(start_time.elapsed().as_millis() as u64);
-                                }
-                            } else if fb_start.elapsed() > Duration::from_secs(15) {
-                                if let Ok(mut h) = hud_arc.lock() {
-                                    h.status_banner =
-                                        Some(format!("GStreamer {} fallback timed out", bin_name));
-                                }
-                                break;
-                            }
-                        } else {
-                            thread::sleep(Duration::from_millis(100));
-                        }
+                    let ok = drive_playbin_loop(
+                        api,
+                        pb,
+                        bin_name,
+                        false,
+                        start_time,
+                        stop,
+                        paused,
+                        play_speed_arc,
+                        seek_ms_slot,
+                        rel_seek_slot,
+                        hud_arc,
+                    );
+                    if ok {
+                        stream_succeeded = true;
                     }
                     (api.gst_element_set_state)(pb, GST_STATE_NULL);
                     (api.gst_object_unref)(pb as *mut c_void);
@@ -2079,9 +2505,10 @@ fn run_single_route_attempt(
     stream_succeeded || first_keyframe
 }
 
-fn apply_mpv_telemetry_to_linux_hud(
+fn apply_mpv_stats_to_linux_hud(
     h: &mut LinuxHudMetrics,
     snap: &ferrite_media::MpvTelemetrySnapshot,
+    audio_out_mode: &str,
     subs_enabled: bool,
 ) {
     let codec = if snap.video_codec.is_empty() {
@@ -2101,7 +2528,7 @@ fn apply_mpv_telemetry_to_linux_hud(
     let depth = if snap.bit_depth > 0 {
         format!("{}-bit", snap.bit_depth)
     } else {
-        String::new()
+        "8-bit".to_string()
     };
     let hdr = if !snap.hdr_label.is_empty() {
         snap.hdr_label.as_str()
@@ -2112,14 +2539,45 @@ fn apply_mpv_telemetry_to_linux_hud(
     if !res.is_empty() {
         v_parts.push(res);
     }
-    if !depth.is_empty() {
-        v_parts.push(depth);
-    }
+    v_parts.push(depth.clone());
     v_parts.push(hdr.to_string());
     h.video_summary = v_parts.join(" · ");
     h.fps = snap.fps;
     h.bit_depth = snap.bit_depth;
     h.hdr_format = hdr.to_string();
+
+    let v_in = snap.video_codec.to_uppercase();
+    let a_in = snap.audio_codec.to_uppercase();
+    h.incoming_video_codec = v_in.clone();
+    h.incoming_audio_codec = a_in.clone();
+    h.incoming_codec = match (v_in.is_empty(), a_in.is_empty()) {
+        (false, false) => format!("{} + {}", v_in, a_in),
+        (false, true) => v_in,
+        (true, false) => a_in,
+        (true, true) => "Probing…".to_string(),
+    };
+
+    let pix_surface = if snap.bit_depth >= 10 {
+        format!("P010 / VA-API 10-bit {}", hdr)
+    } else {
+        "NV12 / VA-API 8-bit SDR".to_string()
+    };
+    let aud_surface = if audio_out_mode == "passthrough" {
+        "IEC 61937 Bitstream".to_string()
+    } else if snap.audio_sample_rate > 0 {
+        format!(
+            "PipeWire PCM {:.1}kHz {}",
+            snap.audio_sample_rate as f64 / 1000.0,
+            if snap.audio_channels.is_empty() {
+                "2.0"
+            } else {
+                snap.audio_channels.as_str()
+            }
+        )
+    } else {
+        "PipeWire PCM".to_string()
+    };
+    h.playback_format = format!("{} · {}", pix_surface, aud_surface);
 
     if !snap.audio_codec.is_empty() {
         let mut a_parts = vec![snap.audio_codec.to_uppercase()];
@@ -2193,5 +2651,18 @@ mod tests {
             &router
         )
         .is_some());
+    }
+
+    #[test]
+    fn linux_player_hls_resolution_and_speed_state_roundtrip() {
+        let player = LinuxHybridPlayer::new();
+        assert_eq!(player.hls_max_height(), 0);
+        player.set_hls_max_height(1080);
+        assert_eq!(player.hls_max_height(), 1080);
+        assert_eq!(player.hud.lock().unwrap().active_hls_max_height, 1080);
+
+        player.set_playback_speed(1.5);
+        assert!((player.playback_speed() - 1.5).abs() < 1e-4);
+        assert!((player.hud.lock().unwrap().rate - 1.5).abs() < 1e-4);
     }
 }

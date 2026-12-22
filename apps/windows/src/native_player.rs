@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Copyright (c) 2026 James Ng
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Mutex};
@@ -18,6 +19,80 @@ pub fn clock_advanced(previous: &mut Option<f64>, position: f64) -> bool {
         && previous
             .replace(position)
             .is_some_and(|last| position > last)
+}
+
+#[derive(Debug)]
+pub struct NativePlaybackControls {
+    pub pending_seek_sec: Mutex<Option<f64>>,
+    pub pending_rel_seek_sec: Mutex<Option<f64>>,
+    pub playback_rate: Mutex<f64>,
+}
+
+impl Default for NativePlaybackControls {
+    fn default() -> Self {
+        Self {
+            pending_seek_sec: Mutex::new(None),
+            pending_rel_seek_sec: Mutex::new(None),
+            playback_rate: Mutex::new(1.0),
+        }
+    }
+}
+
+impl NativePlaybackControls {
+    pub fn reset_seeks(&self) {
+        if let Ok(mut s) = self.pending_seek_sec.lock() {
+            *s = None;
+        }
+        if let Ok(mut r) = self.pending_rel_seek_sec.lock() {
+            *r = None;
+        }
+    }
+}
+
+fn infer_mf_incoming_codecs(url: &str, has_video: bool, has_audio: bool) -> (String, String, String) {
+    let lower = url.to_ascii_lowercase();
+    let base = lower.split('?').next().unwrap_or(&lower);
+    let v = if !has_video {
+        String::new()
+    } else if base.contains("hevc") || base.contains("h265") || base.contains("x265") {
+        "HEVC".to_string()
+    } else if base.contains("av1") {
+        "AV1".to_string()
+    } else if base.ends_with(".webm") {
+        "VP9 / AV1".to_string()
+    } else if base.ends_with(".m3u8") {
+        "HLS Video (H.264/HEVC)".to_string()
+    } else if base.ends_with(".mp4") || base.ends_with(".m4v") || base.ends_with(".mov") {
+        "MP4 Video (H.264/HEVC)".to_string()
+    } else if base.ends_with(".mkv") {
+        "Matroska Video".to_string()
+    } else {
+        "MF Video Stream".to_string()
+    };
+
+    let a = if !has_audio {
+        String::new()
+    } else if base.ends_with(".flac") {
+        "FLAC".to_string()
+    } else if base.ends_with(".mp3") {
+        "MP3".to_string()
+    } else if base.ends_with(".webm") || base.ends_with(".ogg") {
+        "Opus / Vorbis".to_string()
+    } else if base.contains("eac3") || base.contains("ddp") {
+        "E-AC-3".to_string()
+    } else if base.contains("ac3") {
+        "AC-3".to_string()
+    } else {
+        "AAC / MF Audio".to_string()
+    };
+
+    let combined = match (v.is_empty(), a.is_empty()) {
+        (false, false) => format!("{v} + {a}"),
+        (false, true) => v.clone(),
+        (true, false) => a.clone(),
+        (true, true) => "Media Foundation".to_string(),
+    };
+    (v, a, combined)
 }
 
 #[implement(IMFMediaEngineNotify)]
@@ -45,13 +120,14 @@ pub fn play(
     window: u64,
     stop: &AtomicBool,
     paused: &AtomicBool,
+    controls: &NativePlaybackControls,
     hud: &Mutex<WinPlaybackHud>,
 ) -> Result<()> {
     // COM and Media Foundation must be balanced on the playback worker, including failed opens.
     unsafe {
         CoInitializeEx(None, COINIT_MULTITHREADED).ok()?;
         let result = MFStartup(MF_VERSION, MFSTARTUP_FULL).and_then(|_| {
-            let result = run(url, window, stop, paused, hud);
+            let result = run(url, window, stop, paused, controls, hud);
             let _ = MFShutdown();
             result
         });
@@ -65,6 +141,7 @@ unsafe fn run(
     window: u64,
     stop: &AtomicBool,
     paused: &AtomicBool,
+    controls: &NativePlaybackControls,
     hud: &Mutex<WinPlaybackHud>,
 ) -> Result<()> {
     let (tx, events) = mpsc::channel();
@@ -81,6 +158,15 @@ unsafe fn run(
         let video: IMFMediaEngineEx = player.cast()?;
         let mut start = Instant::now();
         player.SetSource(&BSTR::from(url))?;
+        let mut applied_rate = 1.0_f64;
+        if let Ok(g) = controls.playback_rate.lock() {
+            let desired = (*g).clamp(0.25, 4.0);
+            if (desired - 1.0).abs() > 0.01 {
+                let _ = player.SetDefaultPlaybackRate(desired);
+                let _ = player.SetPlaybackRate(desired);
+                applied_rate = desired;
+            }
+        }
         player.Play()?;
         let mut playing = false;
         let mut frame_ready = false;
@@ -99,6 +185,35 @@ unsafe fn run(
                     player.Play()?;
                 }
                 suspended = pause;
+            }
+            if started {
+                if let Ok(g) = controls.playback_rate.lock() {
+                    let desired = (*g).clamp(0.25, 4.0);
+                    if (desired - applied_rate).abs() > 0.01 {
+                        let _ = player.SetDefaultPlaybackRate(desired);
+                        let _ = player.SetPlaybackRate(desired);
+                        applied_rate = desired;
+                    }
+                }
+                let abs_seek = controls.pending_seek_sec.lock().ok().and_then(|mut s| s.take());
+                let rel_seek = controls.pending_rel_seek_sec.lock().ok().and_then(|mut s| s.take());
+                if let Some(target_sec) = abs_seek.or_else(|| {
+                    rel_seek.map(|delta| {
+                        let cur = player.GetCurrentTime();
+                        if cur.is_finite() { (cur + delta).max(0.0) } else { 0.0 }
+                    })
+                }) {
+                    let dur = player.GetDuration();
+                    let clamped = if dur.is_finite() && dur > 0.0 {
+                        target_sec.clamp(0.0, dur)
+                    } else {
+                        target_sec.max(0.0)
+                    };
+                    let _ = player.SetCurrentTime(clamped);
+                    if let Ok(mut h) = hud.lock() {
+                        h.position_ms = (clamped * 1000.0) as u64;
+                    }
+                }
             }
             if player.HasVideo().as_bool() {
                 let mut rect = RECT::default();
@@ -119,7 +234,8 @@ unsafe fn run(
                 Ok(event @ (MF_MEDIA_ENGINE_EVENT_PLAYING | MF_MEDIA_ENGINE_EVENT_PAUSE)) => {
                     playing = event == MF_MEDIA_ENGINE_EVENT_PLAYING;
                     if let Ok(mut h) = hud.lock() {
-                        h.rate = if playing { 1.0 } else { 0.0 };
+                        h.rate = if playing { applied_rate as f32 } else { 0.0 };
+                        h.playback_speed = applied_rate as f32;
                     }
                 }
                 Ok(MF_MEDIA_ENGINE_EVENT_FIRSTFRAMEREADY) => frame_ready = true,
@@ -127,16 +243,35 @@ unsafe fn run(
             }
             if !started && playing && !pause {
                 let has_video = player.HasVideo().as_bool();
-                let ready = if has_video {
-                    frame_ready
-                } else {
-                    player.HasAudio().as_bool()
-                };
+                let has_audio = player.HasAudio().as_bool();
+                let ready = if has_video { frame_ready } else { has_audio };
                 if clock_advanced(&mut last_position, player.GetCurrentTime()) && ready {
                     started = true;
+                    let (inc_v, inc_a, inc_all) =
+                        infer_mf_incoming_codecs(url, has_video, has_audio);
+                    let cur_sec = player.GetCurrentTime();
+                    let dur_sec = player.GetDuration();
                     if let Ok(mut h) = hud.lock() {
                         h.startup_ms = Some(start.elapsed().as_millis() as u64);
                         h.decoder_name = "Media Foundation (D3D11VA)".into();
+                        h.decode_badge = "HW".into();
+                        h.incoming_video_codec = inc_v;
+                        h.incoming_audio_codec = inc_a;
+                        h.incoming_codec = inc_all;
+                        h.playback_format = if has_video && has_audio {
+                            "NV12/P010 D3D11VA Surface · WASAPI PCM".into()
+                        } else if has_video {
+                            "NV12/P010 D3D11VA Surface".into()
+                        } else {
+                            "WASAPI Shared Float32 PCM".into()
+                        };
+                        if cur_sec.is_finite() && cur_sec >= 0.0 {
+                            h.position_ms = (cur_sec * 1000.0) as u64;
+                        }
+                        if dur_sec.is_finite() && dur_sec > 0.0 {
+                            h.duration_ms = (dur_sec * 1000.0) as u64;
+                        }
+                        h.playback_speed = applied_rate as f32;
                         if has_video {
                             let (mut width, mut height) = (0, 0);
                             h.video_summary = if player
@@ -150,18 +285,23 @@ unsafe fn run(
                                 "Media Foundation".into()
                             };
                         }
-                        if player.HasAudio().as_bool() {
+                        if has_audio {
                             h.audio_summary = "Media Foundation".into();
                         }
                         h.status_banner = None;
                     }
                 }
-            } else if started && last_metrics_tick.elapsed() >= Duration::from_millis(500) {
+            } else if started && last_metrics_tick.elapsed() >= Duration::from_millis(250) {
                 last_metrics_tick = Instant::now();
                 let cur_time = player.GetCurrentTime();
+                let dur_time = player.GetDuration();
                 let rate = if playing && !pause {
                     let r = player.GetPlaybackRate() as f32;
-                    if r.is_finite() && r > 0.0 { r } else { 1.0 }
+                    if r.is_finite() && r > 0.0 {
+                        r
+                    } else {
+                        applied_rate as f32
+                    }
                 } else {
                     0.0
                 };
@@ -186,7 +326,14 @@ unsafe fn run(
                     && height > 0;
                 if let Ok(mut h) = hud.lock() {
                     h.rate = rate;
+                    h.playback_speed = applied_rate as f32;
                     h.buffered_ms = buffered_ms;
+                    if cur_time.is_finite() && cur_time >= 0.0 {
+                        h.position_ms = (cur_time * 1000.0) as u64;
+                    }
+                    if dur_time.is_finite() && dur_time > 0.0 {
+                        h.duration_ms = (dur_time * 1000.0) as u64;
+                    }
                     if h.decoder_name.is_empty() {
                         h.decoder_name = "Media Foundation (D3D11VA)".into();
                     }

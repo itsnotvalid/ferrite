@@ -56,7 +56,10 @@ pub use network::{
     IpStackMode, NetworkPolicy, ParsedHttpUrl, ProxyConfig, ProxyRoutingMode, ProxyScheme,
     RouteHealthEntry, SmartRouteSelection, SmartRouter,
 };
-pub use playlist::{parse_playlist, ParsedChannel, ParsedPlaylist, StreamRoute};
+pub use playlist::{
+    classify_stream_protocol, matches_stream_protocol_filter, parse_playlist, ParsedChannel,
+    ParsedPlaylist, StreamRoute,
+};
 pub use plugins::{
     builtin_plugin_manifests, install_plugin_from_dir, parse_plugin_manifest,
     resolve_and_validate_plugin_webhook_target, trigger_plugin_action, PluginEffect,
@@ -75,7 +78,7 @@ pub use store::{
 };
 pub use sys_metrics::{normalize_subtitle_color, SystemMetrics, SystemMetricsSampler};
 pub use vfs::{
-    build_item_from_path, is_supported_media_file, pull_cloud_sync, push_cloud_sync,
+    build_item_from_path, is_m3u_playlist_file, is_supported_media_file, pull_cloud_sync, push_cloud_sync,
     scan_dlna_content_directory, scan_local_directory, scan_share_into_store, scan_webdav,
     ShareScanSummary, SUPPORTED_PROTOCOLS,
 };

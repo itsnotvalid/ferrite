@@ -544,6 +544,20 @@ impl CatalogStore {
     }
 
     pub fn delete_media_share(&self, share_id: i64) -> Result<bool> {
+        {
+            let mut del_fts = self.conn_ref().prepare(
+                "DELETE FROM media_items_fts WHERE rowid IN (SELECT id FROM media_items WHERE share_id = ?1);",
+            )?;
+            del_fts.bind_int64(1, share_id)?;
+            del_fts.step()?;
+        }
+        {
+            let mut del_col = self.conn_ref().prepare(
+                "DELETE FROM collection_items WHERE item_kind = 'media' AND target_id IN (SELECT id FROM media_items WHERE share_id = ?1);",
+            )?;
+            del_col.bind_int64(1, share_id)?;
+            del_col.step()?;
+        }
         let mut del_items = self
             .conn_ref()
             .prepare("DELETE FROM media_items WHERE share_id = ?1;")?;
@@ -555,6 +569,131 @@ impl CatalogStore {
         del_s.bind_int64(1, share_id)?;
         del_s.step()?;
         Ok(true)
+    }
+
+    /// Deletes a single media item from the Library, removing its FTS5 row, collection links,
+    /// and updating any parent `media_shares.item_count`.
+    pub fn delete_media_item(&self, item_id: i64) -> Result<bool> {
+        let existing_share_id = {
+            let mut q = self
+                .conn_ref()
+                .prepare("SELECT share_id FROM media_items WHERE id = ?1;")?;
+            q.bind_int64(1, item_id)?;
+            if !q.step()? {
+                return Ok(false);
+            }
+            if q.column_is_null(0) {
+                None
+            } else {
+                Some(q.column_int64(0))
+            }
+        };
+
+        if let Ok(mut del_fts) = self
+            .conn_ref()
+            .prepare("DELETE FROM media_items_fts WHERE rowid = ?1;")
+        {
+            let _ = del_fts.bind_int64(1, item_id);
+            let _ = del_fts.step();
+        }
+        if let Ok(mut del_col) = self.conn_ref().prepare(
+            "DELETE FROM collection_items WHERE item_kind = 'media' AND target_id = ?1;",
+        ) {
+            let _ = del_col.bind_int64(1, item_id);
+            let _ = del_col.step();
+        }
+        let mut del = self
+            .conn_ref()
+            .prepare("DELETE FROM media_items WHERE id = ?1;")?;
+        del.bind_int64(1, item_id)?;
+        del.step()?;
+
+        if let Some(sid) = existing_share_id.filter(|&s| s > 0) {
+            let mut cnt_st = self
+                .conn_ref()
+                .prepare("SELECT COUNT(*) FROM media_items WHERE share_id = ?1;")?;
+            cnt_st.bind_int64(1, sid)?;
+            let remaining = if cnt_st.step()? {
+                cnt_st.column_int64(0).max(0) as usize
+            } else {
+                0
+            };
+            drop(cnt_st);
+            let _ = self.update_media_share_count(sid, remaining);
+        }
+        Ok(true)
+    }
+
+    /// Bulk-deletes media items (either all items when `share_id` is `None`, or only items under `share_id`),
+    /// returning the number of deleted records while keeping FTS5, collections, and share counts consistent.
+    pub fn clear_media_items(&self, share_id: Option<i64>) -> Result<usize> {
+        let sid_filter = share_id.filter(|&s| s > 0);
+        let count = {
+            let mut cnt_st = if sid_filter.is_some() {
+                self.conn_ref()
+                    .prepare("SELECT COUNT(*) FROM media_items WHERE share_id = ?1;")?
+            } else {
+                self.conn_ref()
+                    .prepare("SELECT COUNT(*) FROM media_items;")?
+            };
+            if let Some(sid) = sid_filter {
+                cnt_st.bind_int64(1, sid)?;
+            }
+            if cnt_st.step()? {
+                cnt_st.column_int64(0).max(0) as usize
+            } else {
+                0
+            }
+        };
+        if count == 0 {
+            return Ok(0);
+        }
+
+        if let Some(sid) = sid_filter {
+            let mut del_fts = self.conn_ref().prepare(
+                "DELETE FROM media_items_fts WHERE rowid IN (SELECT id FROM media_items WHERE share_id = ?1);",
+            )?;
+            del_fts.bind_int64(1, sid)?;
+            del_fts.step()?;
+
+            let mut del_col = self.conn_ref().prepare(
+                "DELETE FROM collection_items WHERE item_kind = 'media' AND target_id IN (SELECT id FROM media_items WHERE share_id = ?1);",
+            )?;
+            del_col.bind_int64(1, sid)?;
+            del_col.step()?;
+
+            let mut del_items = self
+                .conn_ref()
+                .prepare("DELETE FROM media_items WHERE share_id = ?1;")?;
+            del_items.bind_int64(1, sid)?;
+            del_items.step()?;
+            let _ = self.update_media_share_count(sid, 0);
+        } else {
+            self.conn_ref().execute_batch(
+                "DELETE FROM media_items_fts;
+                 DELETE FROM collection_items WHERE item_kind = 'media';
+                 DELETE FROM media_items;
+                 UPDATE media_shares SET item_count = 0;",
+            )?;
+        }
+        Ok(count)
+    }
+
+    /// Removes an individual item from a custom collection/playlist.
+    pub fn remove_collection_item(
+        &self,
+        collection_id: i64,
+        item_kind: &str,
+        target_id: i64,
+    ) -> Result<bool> {
+        let mut st = self.conn_ref().prepare(
+            "DELETE FROM collection_items WHERE collection_id = ?1 AND item_kind = ?2 AND target_id = ?3;",
+        )?;
+        st.bind_int64(1, collection_id)?;
+        st.bind_text(2, item_kind.trim())?;
+        st.bind_int64(3, target_id)?;
+        st.step()?;
+        Ok(self.conn_ref().changes() > 0)
     }
 
     // ------------------------------------------------------------------------

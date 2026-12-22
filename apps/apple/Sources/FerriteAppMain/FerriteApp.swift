@@ -33,8 +33,10 @@ struct FerriteApp: App {
         #if os(macOS)
         WindowGroup("Ferrite") {
             MainWorkspaceView(viewModel: viewModel)
-                .frame(minWidth: 1040, minHeight: 620)
+                .frame(minWidth: 960, minHeight: 600)
         }
+        .windowResizability(.contentMinSize)
+        .defaultSize(width: 1380, height: 840)
         .commands {
             CommandGroup(replacing: .appSettings) {
                 Button("Preferences…") {
@@ -99,10 +101,20 @@ struct FerriteApp: App {
                 }
                 .keyboardShortcut("i", modifiers: [.command])
 
-                Button(viewModel.isVideoFullscreen ? "Exit Full Screen" : "Enter Full Screen") {
+                Button("Skip Backward 10s") {
+                    viewModel.primaryPlayer.skip(bySeconds: -10)
+                }
+                .keyboardShortcut(.leftArrow, modifiers: [.command])
+
+                Button("Skip Forward 10s") {
+                    viewModel.primaryPlayer.skip(bySeconds: 10)
+                }
+                .keyboardShortcut(.rightArrow, modifiers: [.command])
+
+                Button(viewModel.isVideoFullscreen ? "Exit Full Screen" : "Enter Player Full Screen") {
                     viewModel.toggleVideoFullscreen()
                 }
-                .keyboardShortcut("f", modifiers: [.command, .control])
+                .keyboardShortcut("f", modifiers: [.command, .option])
 
                 if viewModel.isVideoFullscreen {
                     Button("Leave Full Screen") {
@@ -188,6 +200,22 @@ struct FerriteApp: App {
                             } else {
                                 Text(dec.rawValue)
                             }
+                        }
+                    }
+                }
+
+                Menu("M3U8 / HLS Resolution") {
+                    Button {
+                        viewModel.player.setHlsMaxHeight(0, persistIn: viewModel.catalog)
+                    } label: {
+                        Text(viewModel.player.hlsMaxHeight <= 0 ? "✓ Auto (Default)" : "Auto (Default)")
+                    }
+                    Divider()
+                    ForEach([2160, 1440, 1080, 720, 480, 360], id: \.self) { h in
+                        Button {
+                            viewModel.player.setHlsMaxHeight(h, persistIn: viewModel.catalog)
+                        } label: {
+                            Text(viewModel.player.hlsMaxHeight == h ? "✓ \(h)p" : "\(h)p")
                         }
                     }
                 }

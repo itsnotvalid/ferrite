@@ -29,7 +29,7 @@ unsafe impl Sync for SharedLib {}
 
 impl SharedLib {
     pub fn open_any(candidates: &[&str]) -> Result<Self, String> {
-        let mut last_err = String::new();
+        let mut errors: Vec<String> = Vec::with_capacity(candidates.len());
         for &soname in candidates {
             let cs = CString::new(soname).unwrap();
             let handle = unsafe { dlopen(cs.as_ptr(), RTLD_NOW | RTLD_LOCAL) };
@@ -42,13 +42,18 @@ impl SharedLib {
             unsafe {
                 let err_ptr = dlerror();
                 if !err_ptr.is_null() {
-                    last_err = CStr::from_ptr(err_ptr).to_string_lossy().into_owned();
+                    errors.push(format!(
+                        "{}: {}",
+                        soname,
+                        CStr::from_ptr(err_ptr).to_string_lossy()
+                    ));
                 }
             }
         }
         Err(format!(
             "Unable to load shared library {:?}: {}",
-            candidates, last_err
+            candidates,
+            errors.join("; ")
         ))
     }
 
@@ -70,5 +75,19 @@ impl Drop for SharedLib {
                 dlclose(self.handle);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn open_any_preserves_diagnostics_for_every_candidate() {
+        let err = SharedLib::open_any(&["libnonexistent_primary_1.so.0", "libnonexistent_fallback_2.so"])
+            .err()
+            .expect("expected failure for missing shared libraries");
+        assert!(err.contains("libnonexistent_primary_1.so.0"));
+        assert!(err.contains("libnonexistent_fallback_2.so"));
     }
 }

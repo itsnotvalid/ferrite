@@ -192,6 +192,10 @@ int32_t ferrite_media_session_push_subtitle_text(
     int64_t base_pts_90k
 );
 char *ferrite_media_session_poll_subtitles_json(FerriteMediaSessionHandle *handle);
+char *ferrite_media_session_format_stats_json(
+    const FerriteMediaSessionHandle *handle,
+    const char *audio_output_mode
+);
 void ferrite_media_session_free(FerriteMediaSessionHandle *handle);
 
 // Native UDP / RTP Multicast & Unicast Socket Session (IPv4 & IPv6)
@@ -223,6 +227,10 @@ int32_t ferrite_udp_session_select_subtitle_track(
     int32_t track_index
 );
 char *ferrite_udp_session_poll_subtitles_json(FerriteUdpSessionHandle *handle);
+char *ferrite_udp_session_format_stats_json(
+    const FerriteUdpSessionHandle *handle,
+    const char *audio_output_mode
+);
 void ferrite_udp_session_stop(FerriteUdpSessionHandle *handle);
 
 // HLS Manifest & Sliding-Window Live Segment Session
@@ -239,6 +247,18 @@ char *ferrite_hls_session_ingest_with_hdr_json(
     const char *manifest_text,
     uint64_t max_bandwidth_bps,
     const char *hdr_preference
+);
+char *ferrite_hls_session_ingest_with_options_json(
+    FerriteHlsSessionHandle *handle,
+    const char *manifest_url,
+    const char *manifest_text,
+    uint64_t max_bandwidth_bps,
+    uint32_t max_height,
+    const char *hdr_preference
+);
+char *ferrite_hls_parse_variants_json(
+    const char *manifest_url,
+    const char *manifest_text
 );
 char *ferrite_hls_parse_subtitles_json(
     const char *manifest_url,
@@ -290,6 +310,14 @@ char *ferrite_store_list_channels_json(
     int64_t playlist_id,
     const char *group_name,
     bool favorites_only
+);
+char *ferrite_store_list_channels_filtered_json(
+    FerriteStoreHandle *store,
+    int64_t playlist_id,
+    const char *group_name,
+    bool favorites_only,
+    const char *stream_filter,
+    const char *search_query
 );
 char *ferrite_store_search_channels_json(
     FerriteStoreHandle *store,
@@ -472,11 +500,19 @@ int32_t ferrite_library_update_progress(
 );
 int32_t ferrite_library_set_favorite(FerriteStoreHandle *store, int64_t item_id, bool is_favorite);
 int32_t ferrite_library_set_rating(FerriteStoreHandle *store, int64_t item_id, int32_t rating);
+int32_t ferrite_library_delete_item(FerriteStoreHandle *store, int64_t item_id);
+int32_t ferrite_library_clear_items(FerriteStoreHandle *store, int64_t share_id);
 
 // Collections & Playlists (Shuffle / Loop)
 char *ferrite_collections_list_json(FerriteStoreHandle *store);
 char *ferrite_collections_upsert_json(FerriteStoreHandle *store, const char *collection_json);
 int32_t ferrite_collections_add_item(
+    FerriteStoreHandle *store,
+    int64_t collection_id,
+    const char *item_kind,
+    int64_t target_id
+);
+int32_t ferrite_collections_remove_item(
     FerriteStoreHandle *store,
     int64_t collection_id,
     const char *item_kind,

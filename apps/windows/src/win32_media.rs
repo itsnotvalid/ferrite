@@ -2,7 +2,7 @@
 // Copyright (c) 2026 James Ng
 //
 // Native playback through Media Foundation or libmpv. The Rust demuxer supplies
-// diagnostics for transports that do not have a Windows renderer.
+// local stream diagnostics for transports that do not have a Windows renderer.
 
 #![cfg(target_os = "windows")]
 
@@ -17,12 +17,13 @@ use std::time::Instant;
 
 use ferrite_core::{NetworkPolicy, ProxyRoutingMode, SmartRouter, StreamRoute};
 use ferrite_media::{
-    parse_hls_manifest, parse_hls_subtitle_renditions, probe_stream, resolve_relative_url,
-    select_best_variant_with_hdr, ContainerFormat, EngineRoute, HdrPreference, HlsLiveTracker,
-    HlsManifest, IpFamilyPreference, MpvConfig, MpvRuntimeEngine, PipelineEvent, SubtitleCue,
-    SubtitleFormat, TsMediaSession, UdpEndpoint, VideoCodec,
+    list_hls_resolutions, parse_hls_manifest, parse_hls_subtitle_renditions, probe_stream,
+    resolve_relative_url, select_best_variant_with_options, ContainerFormat, EngineRoute,
+    HdrPreference, HlsLiveTracker, HlsManifest, IpFamilyPreference, MpvConfig, MpvRuntimeEngine,
+    PipelineEvent, SubtitleCue, SubtitleFormat, TsMediaSession, UdpEndpoint, VideoCodec,
 };
 
+use crate::native_player::NativePlaybackControls;
 use crate::state::WinPlaybackHud;
 use crate::win32_net::{http_get_bytes_with_policy, http_stream_chunks_with_policy};
 
@@ -90,7 +91,8 @@ const MF_VIDEO_FORMAT_AV1: GUID = GUID {
 
 #[repr(C)]
 struct IUnknownVtbl {
-    query_interface: unsafe extern "system" fn(*mut c_void, *const GUID, *mut *mut c_void) -> HRESULT,
+    query_interface:
+        unsafe extern "system" fn(*mut c_void, *const GUID, *mut *mut c_void) -> HRESULT,
     add_ref: unsafe extern "system" fn(*mut c_void) -> ULONG,
     release: unsafe extern "system" fn(*mut c_void) -> ULONG,
 }
@@ -280,12 +282,14 @@ pub struct WinHybridMediaController {
     target_hwnd: Arc<Mutex<Option<u64>>>,
     hdr_preference: Arc<Mutex<String>>,
     decode_mode: Arc<Mutex<String>>,
+    hls_max_height: Arc<Mutex<u32>>,
     subtitle_delay_ms: Arc<Mutex<i32>>,
     subtitle_appearance: Arc<Mutex<WinSubtitleAppearance>>,
     network_policy: Arc<Mutex<NetworkPolicy>>,
     smart_router: SmartRouter,
     pending_audio_track: Arc<Mutex<Option<usize>>>,
     pending_subtitle_track: Arc<Mutex<Option<Option<usize>>>>,
+    native_controls: Arc<NativePlaybackControls>,
     mpv_engine: Arc<Mutex<Option<MpvRuntimeEngine>>>,
     shared_hud: Arc<Mutex<WinPlaybackHud>>,
     worker: Option<JoinHandle<()>>,
@@ -304,12 +308,14 @@ impl WinHybridMediaController {
             target_hwnd: Arc::new(Mutex::new(None)),
             hdr_preference: Arc::new(Mutex::new("auto".to_string())),
             decode_mode: Arc::new(Mutex::new("auto".to_string())),
+            hls_max_height: Arc::new(Mutex::new(0)),
             subtitle_delay_ms: Arc::new(Mutex::new(0)),
             subtitle_appearance: Arc::new(Mutex::new(WinSubtitleAppearance::default())),
             network_policy: Arc::new(Mutex::new(NetworkPolicy::default())),
             smart_router,
             pending_audio_track: Arc::new(Mutex::new(None)),
             pending_subtitle_track: Arc::new(Mutex::new(None)),
+            native_controls: Arc::new(NativePlaybackControls::default()),
             mpv_engine: Arc::new(Mutex::new(None)),
             shared_hud,
             worker: None,
@@ -353,6 +359,67 @@ impl WinHybridMediaController {
     pub fn set_decode_mode(&self, mode: &str) {
         if let Ok(mut slot) = self.decode_mode.lock() {
             *slot = mode.to_ascii_lowercase();
+        }
+    }
+
+    pub fn set_hls_max_height(&self, max_height: u32) {
+        if let Ok(mut slot) = self.hls_max_height.lock() {
+            *slot = max_height;
+        }
+        if let Ok(mut h) = self.shared_hud.lock() {
+            h.active_hls_max_height = max_height;
+        }
+    }
+
+    pub fn seek_to_ms(&self, position_ms: u64) {
+        let sec = position_ms as f64 / 1000.0;
+        if let Ok(guard) = self.mpv_engine.lock() {
+            if let Some(mpv) = guard.as_ref() {
+                let _ = mpv.set_property("time-pos", &format!("{:.3}", sec));
+                if let Ok(mut h) = self.shared_hud.lock() {
+                    h.position_ms = position_ms;
+                }
+                return;
+            }
+        }
+        if let Ok(mut slot) = self.native_controls.pending_seek_sec.lock() {
+            *slot = Some(sec);
+        }
+    }
+
+    pub fn seek_relative_ms(&self, delta_ms: i64) {
+        let delta_sec = delta_ms as f64 / 1000.0;
+        if let Ok(guard) = self.mpv_engine.lock() {
+            if let Some(mpv) = guard.as_ref() {
+                let cur = mpv
+                    .get_property("time-pos")
+                    .and_then(|s| s.parse::<f64>().ok())
+                    .unwrap_or(0.0);
+                let target = (cur + delta_sec).max(0.0);
+                let _ = mpv.set_property("time-pos", &format!("{:.3}", target));
+                if let Ok(mut h) = self.shared_hud.lock() {
+                    h.position_ms = (target * 1000.0) as u64;
+                }
+                return;
+            }
+        }
+        if let Ok(mut slot) = self.native_controls.pending_rel_seek_sec.lock() {
+            *slot = Some(delta_sec);
+        }
+    }
+
+    pub fn set_playback_speed(&self, speed: f32) {
+        let clamped = speed.clamp(0.25, 4.0) as f64;
+        if let Ok(mut slot) = self.native_controls.playback_rate.lock() {
+            *slot = clamped;
+        }
+        if let Ok(guard) = self.mpv_engine.lock() {
+            if let Some(mpv) = guard.as_ref() {
+                let _ = mpv.set_property("speed", &format!("{:.2}", clamped));
+            }
+        }
+        if let Ok(mut h) = self.shared_hud.lock() {
+            h.playback_speed = clamped as f32;
         }
     }
 
@@ -454,8 +521,14 @@ impl WinHybridMediaController {
         if let Some(w) = self.worker.take() {
             let _ = w.join();
         }
+        let max_h = self.hls_max_height.lock().map(|v| *v).unwrap_or(0);
         if let Ok(mut hud) = self.shared_hud.lock() {
-            *hud = WinPlaybackHud { engine_label: "IDLE".into(), ..Default::default() };
+            *hud = WinPlaybackHud {
+                engine_label: "IDLE".into(),
+                playback_speed: 1.0,
+                active_hls_max_height: max_h,
+                ..Default::default()
+            };
         }
     }
 
@@ -489,6 +562,7 @@ impl WinHybridMediaController {
         }
         self.stop_flag = Arc::new(AtomicBool::new(false));
         self.paused_flag.store(false, Ordering::Relaxed);
+        self.native_controls.reset_seeks();
         if let Ok(mut slot) = self.pending_audio_track.lock() {
             *slot = None;
         }
@@ -510,12 +584,14 @@ impl WinHybridMediaController {
         let hwnd_slot = Arc::clone(&self.target_hwnd);
         let hdr_pref = Arc::clone(&self.hdr_preference);
         let dec_mode = Arc::clone(&self.decode_mode);
+        let hls_max_h = Arc::clone(&self.hls_max_height);
         let sub_delay = Arc::clone(&self.subtitle_delay_ms);
         let sub_appearance = Arc::clone(&self.subtitle_appearance);
         let net_policy = Arc::clone(&self.network_policy);
         let router = self.smart_router.clone();
         let pending_track = Arc::clone(&self.pending_audio_track);
         let pending_sub = Arc::clone(&self.pending_subtitle_track);
+        let native_ctrls = Arc::clone(&self.native_controls);
         let mpv_slot = Arc::clone(&self.mpv_engine);
         let hud = Arc::clone(&self.shared_hud);
 
@@ -536,12 +612,14 @@ impl WinHybridMediaController {
                     hwnd_slot,
                     hdr_pref,
                     dec_mode,
+                    hls_max_h,
                     sub_delay,
                     sub_appearance,
                     net_policy,
                     router,
                     pending_track,
                     pending_sub,
+                    native_ctrls,
                     mpv_slot,
                     Arc::clone(&hud),
                 );
@@ -565,6 +643,81 @@ impl Drop for WinHybridMediaController {
     }
 }
 
+/// Resolves an HLS master playlist ahead of native/libmpv opening when an explicit resolution cap is active
+/// or discovers available HLS resolution heights for the UI selector.
+fn pre_resolve_hls_url(
+    raw_url: &str,
+    user_agent: Option<&str>,
+    referer: Option<&str>,
+    max_height: u32,
+    hdr_pref_code: &str,
+    policy: &NetworkPolicy,
+    router: &SmartRouter,
+    hud_arc: &Arc<Mutex<WinPlaybackHud>>,
+) -> String {
+    let lower = raw_url.to_ascii_lowercase();
+    let is_hls_path = lower
+        .split('?')
+        .next()
+        .unwrap_or(&lower)
+        .ends_with(".m3u8");
+    if !is_hls_path {
+        return raw_url.to_string();
+    }
+    if raw_url.starts_with("http://") || raw_url.starts_with("https://") {
+        if let Ok((_, bytes)) =
+            http_get_bytes_with_policy(raw_url, user_agent, referer, 8_000, policy, Some(router))
+        {
+            let text = String::from_utf8_lossy(&bytes);
+            if let HlsManifest::Master(vars) = parse_hls_manifest(raw_url, &text) {
+                let heights: Vec<u32> = list_hls_resolutions(&vars)
+                    .into_iter()
+                    .map(|o| o.height)
+                    .collect();
+                if let Ok(mut h) = hud_arc.lock() {
+                    h.available_hls_heights = heights;
+                    h.active_hls_max_height = max_height;
+                }
+                if max_height > 0 {
+                    if let Some(best) = select_best_variant_with_options(
+                        &vars,
+                        0,
+                        max_height,
+                        HdrPreference::from_code(hdr_pref_code),
+                    ) {
+                        return best.uri.clone();
+                    }
+                }
+            }
+        }
+    } else {
+        let local_p = raw_url.strip_prefix("file:///").unwrap_or(raw_url);
+        if let Ok(text) = std::fs::read_to_string(local_p) {
+            if let HlsManifest::Master(vars) = parse_hls_manifest(raw_url, &text) {
+                let heights: Vec<u32> = list_hls_resolutions(&vars)
+                    .into_iter()
+                    .map(|o| o.height)
+                    .collect();
+                if let Ok(mut h) = hud_arc.lock() {
+                    h.available_hls_heights = heights;
+                    h.active_hls_max_height = max_height;
+                }
+                if max_height > 0 {
+                    if let Some(best) = select_best_variant_with_options(
+                        &vars,
+                        0,
+                        max_height,
+                        HdrPreference::from_code(hdr_pref_code),
+                    ) {
+                        return best.uri.clone();
+                    }
+                }
+            }
+        }
+    }
+    raw_url.to_string()
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_windows_hybrid_worker(
     routes: Vec<StreamRoute>,
@@ -580,12 +733,14 @@ fn run_windows_hybrid_worker(
     hwnd_arc: Arc<Mutex<Option<u64>>>,
     hdr_pref_arc: Arc<Mutex<String>>,
     dec_mode_arc: Arc<Mutex<String>>,
+    hls_max_height_arc: Arc<Mutex<u32>>,
     sub_delay_arc: Arc<Mutex<i32>>,
     sub_appearance_arc: Arc<Mutex<WinSubtitleAppearance>>,
     net_policy_arc: Arc<Mutex<NetworkPolicy>>,
     router: SmartRouter,
     pending_audio_track: Arc<Mutex<Option<usize>>>,
     pending_subtitle_track: Arc<Mutex<Option<Option<usize>>>>,
+    native_controls: Arc<NativePlaybackControls>,
     mpv_slot: Arc<Mutex<Option<MpvRuntimeEngine>>>,
     hud_arc: Arc<Mutex<WinPlaybackHud>>,
 ) {
@@ -610,6 +765,11 @@ fn run_windows_hybrid_worker(
         .lock()
         .map(|m| m.clone())
         .unwrap_or_else(|_| "off".to_string());
+    let hdr_pref_code = hdr_pref_arc
+        .lock()
+        .map(|s| s.clone())
+        .unwrap_or_else(|_| "auto".to_string());
+    let max_hls_h = hls_max_height_arc.lock().map(|v| *v).unwrap_or(0);
     let target_hwnd = hwnd_arc.lock().ok().and_then(|v| *v);
 
     let primary_route = &routes[preferred_idx.min(routes.len().saturating_sub(1))];
@@ -620,7 +780,8 @@ fn run_windows_hybrid_worker(
         }
         return;
     }
-    let remote = primary_route.url.starts_with("https://") || primary_route.url.starts_with("http://");
+    let remote =
+        primary_route.url.starts_with("https://") || primary_route.url.starts_with("http://");
     let effective_mpv_proxy = policy.effective_proxy_for_url(&primary_route.url, Some(&router));
     let mpv_socks_blocked = matches!(
         effective_mpv_proxy.as_ref().map(|p| p.scheme),
@@ -628,16 +789,26 @@ fn run_windows_hybrid_worker(
     );
     let use_mpv = target_hwnd.is_some()
         && !mpv_socks_blocked
-        && (!remote || (primary_route.referer.as_deref().unwrap_or_default().is_empty()
-            && policy.ip_stack == ferrite_core::IpStackMode::Auto))
+        && (!remote
+            || (primary_route.referer.as_deref().unwrap_or_default().is_empty()
+                && policy.ip_stack == ferrite_core::IpStackMode::Auto))
         && (engine_pref == "mpv"
             || (engine_pref == "auto"
                 && ferrite_media::requires_ffmpeg_fallback_for_path(&primary_route.url)))
         && MpvRuntimeEngine::is_library_available();
 
-    // Optional IINA-style runtime libmpv (FFmpeg libavcodec + libplacebo + libdovi + audio-spdif) backend
     if use_mpv {
         let r = primary_route;
+        let effective_url = pre_resolve_hls_url(
+            &r.url,
+            r.user_agent.as_deref(),
+            r.referer.as_deref(),
+            max_hls_h,
+            &hdr_pref_code,
+            &policy,
+            &router,
+            &hud_arc,
+        );
         let cfg = MpvConfig {
             hwdec: decode_mode != "software",
             passthrough_audio: audio_out == "passthrough",
@@ -647,7 +818,15 @@ fn run_windows_hybrid_worker(
             proxy_url: effective_mpv_proxy.map(|p| p.to_url_string()),
         };
         if let Ok(mpv) = MpvRuntimeEngine::new(&cfg) {
-            if mpv.load_file(&r.url).is_ok() {
+            if mpv.load_file(&effective_url).is_ok() {
+                let desired_speed = native_controls
+                    .playback_rate
+                    .lock()
+                    .map(|s| *s)
+                    .unwrap_or(1.0);
+                if (desired_speed - 1.0).abs() > 0.01 {
+                    let _ = mpv.set_property("speed", &format!("{:.2}", desired_speed));
+                }
                 let sub_style = sub_appearance_arc
                     .lock()
                     .map(|s| s.clone())
@@ -676,7 +855,11 @@ fn run_windows_hybrid_worker(
                     };
                     h.active_route_index = preferred_idx.min(routes.len() - 1);
                     h.audio_summary = audio_out.to_uppercase();
-                    h.decode_badge = if cfg.hwdec { "HW".to_string() } else { "SW".to_string() };
+                    h.decode_badge = if cfg.hwdec {
+                        "HW".to_string()
+                    } else {
+                        "SW".to_string()
+                    };
                     h.decoder_name = if cfg.hwdec {
                         "libmpv HW (D3D11VA)".to_string()
                     } else {
@@ -692,7 +875,7 @@ fn run_windows_hybrid_worker(
                 let mut start = Instant::now();
                 let mut last_position = None;
                 let mut started = false;
-                let mut last_telemetry = Instant::now();
+                let mut last_stats_tick = Instant::now();
                 while !stop.load(Ordering::Relaxed) {
                     thread::sleep(std::time::Duration::from_millis(100));
                     let Ok(slot) = mpv_slot.lock() else { break };
@@ -702,29 +885,68 @@ fn run_windows_hybrid_worker(
                     {
                         break;
                     }
+                    let pos = mpv
+                        .get_property("time-pos")
+                        .and_then(|p| p.parse::<f64>().ok());
+                    let dur = mpv
+                        .get_property("duration")
+                        .and_then(|d| d.parse::<f64>().ok());
                     if !started {
-                        let pos = mpv.get_property("time-pos").and_then(|p| p.parse::<f64>().ok());
                         if paused.load(Ordering::Relaxed) {
                             start = Instant::now();
                             last_position = None;
-                        } else if pos.is_some_and(|p| crate::native_player::clock_advanced(&mut last_position, p)) {
+                        } else if pos.is_some_and(|p| {
+                            crate::native_player::clock_advanced(&mut last_position, p)
+                        }) {
                             started = true;
                             let snap = mpv.read_telemetry();
                             if let Ok(mut h) = hud_arc.lock() {
                                 h.startup_ms = Some(start.elapsed().as_millis() as u64);
-                                apply_mpv_telemetry_to_hud(&mut h, &snap, subs_enabled.load(Ordering::Relaxed));
+                                if let Some(p) = pos.filter(|v| v.is_finite() && *v >= 0.0) {
+                                    h.position_ms = (p * 1000.0) as u64;
+                                }
+                                if let Some(d) = dur.filter(|v| v.is_finite() && *v > 0.0) {
+                                    h.duration_ms = (d * 1000.0) as u64;
+                                }
+                                apply_mpv_stats_to_hud(
+                                    &mut h,
+                                    &snap,
+                                    &audio_out,
+                                    subs_enabled.load(Ordering::Relaxed),
+                                );
                                 h.status_banner = None;
                             }
-                            last_telemetry = Instant::now();
+                            last_stats_tick = Instant::now();
                         } else if start.elapsed().as_secs() >= 15 {
                             break;
                         }
-                    } else if last_telemetry.elapsed().as_millis() >= 500 {
-                        last_telemetry = Instant::now();
+                    } else if last_stats_tick.elapsed().as_millis() >= 250 {
+                        last_stats_tick = Instant::now();
                         let snap = mpv.read_telemetry();
+                        let sp = native_controls
+                            .playback_rate
+                            .lock()
+                            .map(|s| *s as f32)
+                            .unwrap_or(1.0);
                         if let Ok(mut h) = hud_arc.lock() {
-                            h.rate = if paused.load(Ordering::Relaxed) { 0.0 } else { 1.0 };
-                            apply_mpv_telemetry_to_hud(&mut h, &snap, subs_enabled.load(Ordering::Relaxed));
+                            h.playback_speed = sp;
+                            h.rate = if paused.load(Ordering::Relaxed) {
+                                0.0
+                            } else {
+                                sp
+                            };
+                            if let Some(p) = pos.filter(|v| v.is_finite() && *v >= 0.0) {
+                                h.position_ms = (p * 1000.0) as u64;
+                            }
+                            if let Some(d) = dur.filter(|v| v.is_finite() && *v > 0.0) {
+                                h.duration_ms = (d * 1000.0) as u64;
+                            }
+                            apply_mpv_stats_to_hud(
+                                &mut h,
+                                &snap,
+                                &audio_out,
+                                subs_enabled.load(Ordering::Relaxed),
+                            );
                         }
                     }
                 }
@@ -788,11 +1010,14 @@ fn run_windows_hybrid_worker(
             &offscreen,
             &subs_enabled,
             &engine_pref_arc,
+            &audio_out_arc,
             &hdr_pref_arc,
             &dec_mode_arc,
+            &hls_max_height_arc,
             &sub_delay_arc,
             &pending_audio_track,
             &pending_subtitle_track,
+            &native_controls,
             &hud_arc,
         );
 
@@ -830,11 +1055,14 @@ fn run_windows_single_route(
     offscreen: &Arc<AtomicBool>,
     subs_enabled: &Arc<AtomicBool>,
     engine_pref_arc: &Arc<Mutex<String>>,
+    audio_out_arc: &Arc<Mutex<String>>,
     hdr_pref_arc: &Arc<Mutex<String>>,
     dec_mode_arc: &Arc<Mutex<String>>,
+    hls_max_height_arc: &Arc<Mutex<u32>>,
     sub_delay_arc: &Arc<Mutex<i32>>,
     pending_audio_track: &Arc<Mutex<Option<usize>>>,
     pending_subtitle_track: &Arc<Mutex<Option<Option<usize>>>>,
+    native_controls: &Arc<NativePlaybackControls>,
     hud_arc: &Arc<Mutex<WinPlaybackHud>>,
 ) -> bool {
     let start_instant = Instant::now();
@@ -842,6 +1070,15 @@ fn run_windows_single_route(
         .lock()
         .map(|s| s.clone())
         .unwrap_or_else(|_| "auto".to_string());
+    let audio_out = audio_out_arc
+        .lock()
+        .map(|s| s.clone())
+        .unwrap_or_else(|_| "auto".to_string());
+    let hdr_pref_code = hdr_pref_arc
+        .lock()
+        .map(|s| s.clone())
+        .unwrap_or_else(|_| "auto".to_string());
+    let max_hls_h = hls_max_height_arc.lock().map(|v| *v).unwrap_or(0);
     let decode_mode = dec_mode_arc
         .lock()
         .map(|s| s.clone())
@@ -859,11 +1096,31 @@ fn run_windows_single_route(
             && !via_proxy
             && policy.ip_stack == ferrite_core::IpStackMode::Auto);
     let play_native = || {
+        let resolved_url = if native_allowed && target_hwnd.is_some() {
+            pre_resolve_hls_url(
+                url,
+                user_agent,
+                referer,
+                max_hls_h,
+                &hdr_pref_code,
+                policy,
+                router,
+                hud_arc,
+            )
+        } else {
+            url.to_string()
+        };
+        let discovered_heights = hud_arc
+            .lock()
+            .map(|h| h.available_hls_heights.clone())
+            .unwrap_or_default();
         if let Ok(mut h) = hud_arc.lock() {
             *h = WinPlaybackHud {
                 engine_label: "MEDIA FOUNDATION".into(),
                 network_badge: net_badge.to_string(),
                 active_route_index: route_idx,
+                available_hls_heights: discovered_heights,
+                active_hls_max_height: max_hls_h,
                 status_banner: Some("Opening media…".into()),
                 ..Default::default()
             };
@@ -871,7 +1128,14 @@ fn run_windows_single_route(
         let error = match target_hwnd {
             _ if !native_allowed => "Native player cannot use this transport".into(),
             None => "No video window available".into(),
-            Some(hwnd) => match crate::native_player::play(url, hwnd, stop, paused, hud_arc) {
+            Some(hwnd) => match crate::native_player::play(
+                &resolved_url,
+                hwnd,
+                stop,
+                paused,
+                native_controls,
+                hud_arc,
+            ) {
                 Ok(()) => return true,
                 Err(e) => format!("Playback failed: {}", e.message()),
             },
@@ -884,7 +1148,9 @@ fn run_windows_single_route(
         }
         false
     };
-    if local || engine_pref == "native" || matches!(route, EngineRoute::NativePlayerFallback(_))
+    if local
+        || engine_pref == "native"
+        || matches!(route, EngineRoute::NativePlayerFallback(_))
         || (engine_pref == "auto" && native_allowed)
     {
         return play_native();
@@ -916,172 +1182,183 @@ fn run_windows_single_route(
     let mut last_tick = Instant::now();
     let mut last_bytes = 0u64;
 
-    let mut process_events = |events: &[PipelineEvent], sess: &mut TsMediaSession| -> Option<String> {
-        if let Ok(mut pending) = pending_audio_track.lock() {
-            if let Some(track_idx) = pending.take() {
-                let _ = sess.select_audio_track(track_idx);
+    let mut process_events =
+        |events: &[PipelineEvent], sess: &mut TsMediaSession| -> Option<String> {
+            if let Ok(mut pending) = pending_audio_track.lock() {
+                if let Some(track_idx) = pending.take() {
+                    let _ = sess.select_audio_track(track_idx);
+                }
             }
-        }
-        if let Ok(mut pending_sub) = pending_subtitle_track.lock() {
-            if let Some(sub_sel) = pending_sub.take() {
-                let _ = sess.select_subtitle_track(sub_sel);
-                subtitle_cues.clear();
+            if let Ok(mut pending_sub) = pending_subtitle_track.lock() {
+                if let Some(sub_sel) = pending_sub.take() {
+                    let _ = sess.select_subtitle_track(sub_sel);
+                    subtitle_cues.clear();
+                }
             }
-        }
 
-        let now_offscreen = offscreen.load(Ordering::Relaxed);
+            let now_offscreen = offscreen.load(Ordering::Relaxed);
 
-        for ev in events {
-            match ev {
-                PipelineEvent::VideoFrame(vf) => {
-                    let hw_supported = match vf.codec {
-                        VideoCodec::H264 => gpu_caps.hw_h264_mft || gpu_caps.d3d11_video_ready,
-                        VideoCodec::Hevc => gpu_caps.hw_hevc_mft,
-                        VideoCodec::Av1 => gpu_caps.hw_av1_mft,
-                    };
-                    let sw_supported = match vf.codec {
-                        VideoCodec::H264 => gpu_caps.sw_h264_mft,
-                        VideoCodec::Hevc => gpu_caps.sw_hevc_mft,
-                        VideoCodec::Av1 => gpu_caps.sw_av1_mft,
-                    };
-
-                    if force_hw && !hw_supported {
-                        return Some("no_hw_d3d11va_mft".to_string());
-                    }
-                    if force_sw && !sw_supported {
-                        return Some("no_sw_mf_mft".to_string());
-                    }
-                    if !force_sw && !hw_supported && !sw_supported {
-                        return Some("no_video_mft".to_string());
-                    }
-                    active_is_hw = !force_sw && hw_supported;
-
-                    if let Some(fmt) = &vf.new_format {
-                        let codec_str = match vf.codec {
-                            VideoCodec::H264 => "H.264",
-                            VideoCodec::Hevc => "HEVC",
-                            VideoCodec::Av1 => "AV1",
+            for ev in events {
+                match ev {
+                    PipelineEvent::VideoFrame(vf) => {
+                        let hw_supported = match vf.codec {
+                            VideoCodec::H264 => gpu_caps.hw_h264_mft || gpu_caps.d3d11_video_ready,
+                            VideoCodec::Hevc => gpu_caps.hw_hevc_mft,
+                            VideoCodec::Av1 => gpu_caps.hw_av1_mft,
                         };
-                        let scan = if fmt.is_interlaced { "i" } else { "p" };
-                        let badge = fmt.hdr_badge();
-                        let hdr_suffix = if badge != "SDR" {
-                            format!(" · {}", badge)
-                        } else if fmt.bit_depth > 8 {
-                            format!(" · {}b", fmt.bit_depth)
-                        } else {
-                            String::new()
+                        let sw_supported = match vf.codec {
+                            VideoCodec::H264 => gpu_caps.sw_h264_mft,
+                            VideoCodec::Hevc => gpu_caps.sw_hevc_mft,
+                            VideoCodec::Av1 => gpu_caps.sw_av1_mft,
                         };
-                        if let Ok(mut h) = hud_arc.lock() {
-                            h.hdr_format = badge;
-                            h.video_summary = format!(
-                                "{} · {}x{}{}{}",
-                                codec_str, fmt.width, fmt.height, scan, hdr_suffix
-                            );
+
+                        if force_hw && !hw_supported {
+                            return Some("no_hw_d3d11va_mft".to_string());
                         }
-                    }
-
-                    if base_pts_90k.is_none() {
-                        base_pts_90k = Some(vf.pts_90k);
-                    }
-                    highest_pts_90k =
-                        Some(highest_pts_90k.map_or(vf.pts_90k, |cur| cur.max(vf.pts_90k)));
-                }
-                PipelineEvent::AudioFrame(af) => {
-                    if let Some(fmt) = &af.new_format {
-                        if let Ok(mut h) = hud_arc.lock() {
-                            h.audio_codec_name = af.codec.display_name().to_string();
-                            h.audio_summary = format!(
-                                "{} · {} kHz · {}ch",
-                                af.codec.display_name(),
-                                fmt.sample_rate / 1000,
-                                fmt.channels
-                            );
+                        if force_sw && !sw_supported {
+                            return Some("no_sw_mf_mft".to_string());
                         }
+                        if !force_sw && !hw_supported && !sw_supported {
+                            return Some("no_video_mft".to_string());
+                        }
+                        active_is_hw = !force_sw && hw_supported;
+
+                        if let Some(fmt) = &vf.new_format {
+                            let codec_str = match vf.codec {
+                                VideoCodec::H264 => "H.264",
+                                VideoCodec::Hevc => "HEVC",
+                                VideoCodec::Av1 => "AV1",
+                            };
+                            let scan = if fmt.is_interlaced { "i" } else { "p" };
+                            let badge = fmt.hdr_badge();
+                            let hdr_suffix = if badge != "SDR" {
+                                format!(" · {}", badge)
+                            } else if fmt.bit_depth > 8 {
+                                format!(" · {}b", fmt.bit_depth)
+                            } else {
+                                String::new()
+                            };
+                            if let Ok(mut h) = hud_arc.lock() {
+                                h.hdr_format = badge;
+                                h.bit_depth = fmt.bit_depth;
+                                h.video_summary = format!(
+                                    "{} · {}x{}{}{}",
+                                    codec_str, fmt.width, fmt.height, scan, hdr_suffix
+                                );
+                            }
+                        }
+
+                        if base_pts_90k.is_none() {
+                            base_pts_90k = Some(vf.pts_90k);
+                        }
+                        highest_pts_90k =
+                            Some(highest_pts_90k.map_or(vf.pts_90k, |cur| cur.max(vf.pts_90k)));
                     }
-                    if base_pts_90k.is_none() {
-                        base_pts_90k = Some(af.pts_90k);
+                    PipelineEvent::AudioFrame(af) => {
+                        if let Some(fmt) = &af.new_format {
+                            if let Ok(mut h) = hud_arc.lock() {
+                                h.audio_codec_name = af.codec.display_name().to_string();
+                                h.audio_summary = format!(
+                                    "{} · {} kHz · {}ch",
+                                    af.codec.display_name(),
+                                    fmt.sample_rate / 1000,
+                                    fmt.channels
+                                );
+                            }
+                        }
+                        if base_pts_90k.is_none() {
+                            base_pts_90k = Some(af.pts_90k);
+                        }
+                        highest_pts_90k =
+                            Some(highest_pts_90k.map_or(af.pts_90k, |cur| cur.max(af.pts_90k)));
                     }
-                    highest_pts_90k =
-                        Some(highest_pts_90k.map_or(af.pts_90k, |cur| cur.max(af.pts_90k)));
-                }
-                PipelineEvent::FallbackToNativePlayer(reason) => {
-                    return Some(reason.as_code_str().to_string());
+                    PipelineEvent::FallbackToNativePlayer(reason) => {
+                        return Some(reason.as_code_str().to_string());
+                    }
                 }
             }
-        }
 
-        for mut cue in sess.drain_subtitles() {
-            if cue.end_pts_90k <= cue.start_pts_90k {
-                cue.end_pts_90k = cue.start_pts_90k.saturating_add(3 * 90_000);
-            }
-            if !cue.text.trim().is_empty() {
-                subtitle_cues.push(cue);
-                if subtitle_cues.len() > 160 {
-                    let drop_n = subtitle_cues.len() - 120;
-                    subtitle_cues.drain(0..drop_n);
+            for mut cue in sess.drain_subtitles() {
+                if cue.end_pts_90k <= cue.start_pts_90k {
+                    cue.end_pts_90k = cue.start_pts_90k.saturating_add(3 * 90_000);
+                }
+                if !cue.text.trim().is_empty() {
+                    subtitle_cues.push(cue);
+                    if subtitle_cues.len() > 160 {
+                        let drop_n = subtitle_cues.len() - 120;
+                        subtitle_cues.drain(0..drop_n);
+                    }
                 }
             }
-        }
 
-        let elapsed = last_tick.elapsed().as_secs_f64();
-        if elapsed >= 0.25 {
-            last_tick = Instant::now();
-            let rx = sess.bytes_received();
-            let delta = rx.saturating_sub(last_bytes);
-            last_bytes = rx;
-            let mbps = (delta as f64 * 8.0) / (elapsed * 1_000_000.0);
+            let elapsed = last_tick.elapsed().as_secs_f64();
+            if elapsed >= 0.25 {
+                last_tick = Instant::now();
+                let rx = sess.bytes_received();
+                let delta = rx.saturating_sub(last_bytes);
+                last_bytes = rx;
+                let mbps = (delta as f64 * 8.0) / (elapsed * 1_000_000.0);
 
-            let buffered_ms = match (base_pts_90k, highest_pts_90k) {
-                (Some(b), Some(hi)) => {
-                    let media_ms = ((hi - b) as f64 / 90.0).max(0.0);
-                    let wall_ms = start_instant.elapsed().as_secs_f64() * 1000.0;
-                    (media_ms - wall_ms).clamp(120.0, 4000.0)
-                }
-                _ => 0.0,
-            };
-            let rec_rate = sess.compute_recommended_rate(buffered_ms, elapsed);
-            let ds = sess.demux_stats();
-
-            let active_sub = if !subs_enabled.load(Ordering::Relaxed) {
-                String::new()
-            } else if let Some(hi) = highest_pts_90k {
-                let delay_90k = sub_delay_arc.lock().map(|d| *d as i64).unwrap_or(0).saturating_mul(90);
-                let query_pts = hi.saturating_sub(delay_90k);
-                subtitle_cues
-                    .iter()
-                    .rev()
-                    .find(|c| query_pts >= c.start_pts_90k && query_pts <= c.end_pts_90k)
-                    .map(|c| c.text.clone())
-                    .unwrap_or_default()
-            } else {
-                String::new()
-            };
-
-            if let Ok(mut h) = hud_arc.lock() {
-                h.rate = if paused.load(Ordering::Relaxed) {
-                    0.0
-                } else {
-                    rec_rate
+                let buffered_ms = match (base_pts_90k, highest_pts_90k) {
+                    (Some(b), Some(hi)) => {
+                        let media_ms = ((hi - b) as f64 / 90.0).max(0.0);
+                        let wall_ms = start_instant.elapsed().as_secs_f64() * 1000.0;
+                        (media_ms - wall_ms).clamp(120.0, 4000.0)
+                    }
+                    _ => 0.0,
                 };
-                h.buffered_ms = buffered_ms;
-                h.bitrate_mbps = mbps;
-                h.ts_packets = ds.packets_processed;
-                h.cc_errors = ds.cc_discontinuities;
-                h.audio_track_index = sess.selected_audio_track();
-                h.subtitle_track_index = sess.selected_subtitle_track();
-                h.subtitle_tracks_count = sess.subtitle_tracks().len();
-                h.active_subtitle = active_sub;
-                h.decode_badge = if now_offscreen {
-                    "OFFSCREEN".to_string()
-                } else if active_is_hw {
-                    "HW PROBE".to_string()
+                let rec_rate = sess.compute_recommended_rate(buffered_ms, elapsed);
+                let ds = sess.demux_stats();
+                let fmt_stats = sess.format_stats(&audio_out);
+
+                let active_sub = if !subs_enabled.load(Ordering::Relaxed) {
+                    String::new()
+                } else if let Some(hi) = highest_pts_90k {
+                    let delay_90k = sub_delay_arc
+                        .lock()
+                        .map(|d| *d as i64)
+                        .unwrap_or(0)
+                        .saturating_mul(90);
+                    let query_pts = hi.saturating_sub(delay_90k);
+                    subtitle_cues
+                        .iter()
+                        .rev()
+                        .find(|c| query_pts >= c.start_pts_90k && query_pts <= c.end_pts_90k)
+                        .map(|c| c.text.clone())
+                        .unwrap_or_default()
                 } else {
-                    "SW PROBE".to_string()
+                    String::new()
                 };
+
+                if let Ok(mut h) = hud_arc.lock() {
+                    h.rate = if paused.load(Ordering::Relaxed) {
+                        0.0
+                    } else {
+                        rec_rate
+                    };
+                    h.buffered_ms = buffered_ms;
+                    h.bitrate_mbps = mbps;
+                    h.ts_packets = ds.packets_processed;
+                    h.cc_errors = ds.cc_discontinuities;
+                    h.incoming_video_codec = fmt_stats.incoming_video_codec;
+                    h.incoming_audio_codec = fmt_stats.incoming_audio_codec;
+                    h.incoming_codec = fmt_stats.incoming_codec;
+                    h.playback_format = fmt_stats.playback_format;
+                    h.audio_track_index = sess.selected_audio_track();
+                    h.subtitle_track_index = sess.selected_subtitle_track();
+                    h.subtitle_tracks_count = sess.subtitle_tracks().len();
+                    h.active_subtitle = active_sub;
+                    h.decode_badge = if now_offscreen {
+                        "OFFSCREEN".to_string()
+                    } else if active_is_hw {
+                        "HW PROBE".to_string()
+                    } else {
+                        "SW PROBE".to_string()
+                    };
+                }
             }
-        }
-        None
-    };
+            None
+        };
 
     let mut fallback_reason: Option<String> = None;
     match route {
@@ -1162,9 +1439,20 @@ fn run_windows_single_route(
                                     .lock()
                                     .map(|s| s.clone())
                                     .unwrap_or_else(|_| "auto".to_string());
-                                if let Some(best) = select_best_variant_with_hdr(
+                                let cur_max_h =
+                                    hls_max_height_arc.lock().map(|v| *v).unwrap_or(0);
+                                let heights: Vec<u32> = list_hls_resolutions(&vars)
+                                    .into_iter()
+                                    .map(|o| o.height)
+                                    .collect();
+                                if let Ok(mut h) = hud_arc.lock() {
+                                    h.available_hls_heights = heights;
+                                    h.active_hls_max_height = cur_max_h;
+                                }
+                                if let Some(best) = select_best_variant_with_options(
                                     &vars,
                                     0,
+                                    cur_max_h,
                                     HdrPreference::from_code(&pref_code),
                                 ) {
                                     manifest_url = best.uri.clone();
@@ -1317,9 +1605,10 @@ fn run_windows_single_route(
     fallback_reason.is_some() && !stop.load(Ordering::Relaxed) && play_native()
 }
 
-fn apply_mpv_telemetry_to_hud(
+fn apply_mpv_stats_to_hud(
     h: &mut WinPlaybackHud,
     snap: &ferrite_media::MpvTelemetrySnapshot,
+    audio_out: &str,
     subs_enabled: bool,
 ) {
     let codec = if snap.video_codec.is_empty() {
@@ -1358,6 +1647,7 @@ fn apply_mpv_telemetry_to_hud(
     h.fps = snap.fps;
     h.bit_depth = snap.bit_depth;
     h.hdr_format = hdr.to_string();
+    h.incoming_video_codec = codec.to_uppercase();
 
     if !snap.audio_codec.is_empty() {
         let mut a_parts = vec![snap.audio_codec.to_uppercase()];
@@ -1369,9 +1659,37 @@ fn apply_mpv_telemetry_to_hud(
         }
         h.audio_summary = a_parts.join(" · ");
         h.audio_codec_name = snap.audio_codec.clone();
+        h.incoming_audio_codec = snap.audio_codec.to_uppercase();
         h.audio_channels = snap.audio_channels.clone();
         h.audio_sample_rate = snap.audio_sample_rate;
     }
+    h.incoming_codec = match (
+        h.incoming_video_codec.is_empty(),
+        h.incoming_audio_codec.is_empty(),
+    ) {
+        (false, false) => format!("{} + {}", h.incoming_video_codec, h.incoming_audio_codec),
+        (false, true) => h.incoming_video_codec.clone(),
+        (true, false) => h.incoming_audio_codec.clone(),
+        (true, true) => "Probing…".to_string(),
+    };
+    let pix_surface = if snap.bit_depth >= 10 {
+        format!("P010 {}-bit {}", snap.bit_depth, hdr)
+    } else {
+        format!("NV12 8-bit {}", hdr)
+    };
+    let audio_surface = if audio_out == "passthrough" {
+        "IEC 61937 HDMI Bitstream".to_string()
+    } else if snap.audio_sample_rate > 0 {
+        format!(
+            "WASAPI PCM {:.1}kHz {}",
+            snap.audio_sample_rate as f64 / 1000.0,
+            snap.audio_channels
+        )
+    } else {
+        "WASAPI PCM".to_string()
+    };
+    h.playback_format = format!("{} · {}", pix_surface, audio_surface);
+
     if !snap.decoder_name.is_empty() {
         h.decoder_name = snap.decoder_name.clone();
         h.decode_badge = if snap.decoder_name.starts_with("HW") {

@@ -49,6 +49,17 @@ pub struct McpPlayerSnapshot {
     pub hdr_format: Option<String>,
     pub audio_codec: Option<String>,
     pub audio_track_index: usize,
+    pub active_tab: String,
+    pub is_fullscreen: bool,
+    pub playback_speed: f32,
+    pub position_ms: i64,
+    pub duration_ms: i64,
+    pub hls_max_height: u32,
+    pub incoming_video_codec: Option<String>,
+    pub incoming_audio_codec: Option<String>,
+    pub incoming_codec: Option<String>,
+    pub playback_format: Option<String>,
+    pub current_media_item_id: Option<i64>,
 }
 
 impl Default for McpPlayerSnapshot {
@@ -75,6 +86,17 @@ impl Default for McpPlayerSnapshot {
             hdr_format: None,
             audio_codec: None,
             audio_track_index: 0,
+            active_tab: "live_tv".to_string(),
+            is_fullscreen: false,
+            playback_speed: 1.0,
+            position_ms: 0,
+            duration_ms: 0,
+            hls_max_height: 0,
+            incoming_video_codec: None,
+            incoming_audio_codec: None,
+            incoming_codec: None,
+            playback_format: None,
+            current_media_item_id: None,
         }
     }
 }
@@ -126,6 +148,31 @@ impl McpPlayerSnapshot {
         push_json_opt_str(out, self.audio_codec.as_deref());
         out.push_str(",\"audioTrackIndex\":");
         out.push_str(&self.audio_track_index.to_string());
+        out.push_str(",\"activeTab\":");
+        push_json_str(out, &self.active_tab);
+        out.push_str(",\"isFullscreen\":");
+        out.push_str(if self.is_fullscreen { "true" } else { "false" });
+        out.push_str(",\"playbackSpeed\":");
+        out.push_str(&format!("{:.2}", self.playback_speed.clamp(0.25, 4.0)));
+        out.push_str(",\"positionMs\":");
+        out.push_str(&self.position_ms.max(0).to_string());
+        out.push_str(",\"durationMs\":");
+        out.push_str(&self.duration_ms.max(0).to_string());
+        out.push_str(",\"hlsMaxHeight\":");
+        out.push_str(&self.hls_max_height.to_string());
+        out.push_str(",\"incomingVideoCodec\":");
+        push_json_opt_str(out, self.incoming_video_codec.as_deref());
+        out.push_str(",\"incomingAudioCodec\":");
+        push_json_opt_str(out, self.incoming_audio_codec.as_deref());
+        out.push_str(",\"incomingCodec\":");
+        push_json_opt_str(out, self.incoming_codec.as_deref());
+        out.push_str(",\"playbackFormat\":");
+        push_json_opt_str(out, self.playback_format.as_deref());
+        out.push_str(",\"currentMediaItemId\":");
+        match self.current_media_item_id {
+            Some(id) => out.push_str(&id.to_string()),
+            None => out.push_str("null"),
+        }
         out.push('}');
     }
 
@@ -198,6 +245,41 @@ impl McpPlayerSnapshot {
         }
         if let Some(v) = obj.get("audioTrackIndex").and_then(JsonValue::as_flexible_i64) {
             self.audio_track_index = v.max(0) as usize;
+        }
+        if let Some(v) = obj.get("activeTab").and_then(JsonValue::as_str) {
+            if !v.is_empty() {
+                self.active_tab = v.to_string();
+            }
+        }
+        if let Some(v) = obj.get("isFullscreen").and_then(JsonValue::as_bool) {
+            self.is_fullscreen = v;
+        }
+        if let Some(v) = obj.get("playbackSpeed").and_then(JsonValue::as_f64) {
+            self.playback_speed = (v as f32).clamp(0.25, 4.0);
+        }
+        if let Some(v) = obj.get("positionMs").and_then(JsonValue::as_flexible_i64) {
+            self.position_ms = v.max(0);
+        }
+        if let Some(v) = obj.get("durationMs").and_then(JsonValue::as_flexible_i64) {
+            self.duration_ms = v.max(0);
+        }
+        if let Some(v) = obj.get("hlsMaxHeight").and_then(JsonValue::as_flexible_i64) {
+            self.hls_max_height = if v <= 0 { 0 } else { (v as u32).clamp(144, 8640) };
+        }
+        if let Some(val) = obj.get("incomingVideoCodec") {
+            self.incoming_video_codec = val.as_str().filter(|s| !s.is_empty()).map(String::from);
+        }
+        if let Some(val) = obj.get("incomingAudioCodec") {
+            self.incoming_audio_codec = val.as_str().filter(|s| !s.is_empty()).map(String::from);
+        }
+        if let Some(val) = obj.get("incomingCodec") {
+            self.incoming_codec = val.as_str().filter(|s| !s.is_empty()).map(String::from);
+        }
+        if let Some(val) = obj.get("playbackFormat") {
+            self.playback_format = val.as_str().filter(|s| !s.is_empty()).map(String::from);
+        }
+        if let Some(val) = obj.get("currentMediaItemId") {
+            self.current_media_item_id = val.as_flexible_i64().filter(|&id| id > 0);
         }
     }
 }
@@ -1265,9 +1347,9 @@ fn build_tools_list_json() -> String {
         r#"{"tools":[
 {"name":"playback_status","description":"Get live playback status, current channel, active hardware/software decode engine, HDR/audio state, cast session, volume, Multi-View state, and stream diagnostics.","inputSchema":{"type":"object","properties":{}}},
 {"name":"playback_play_channel","description":"Start playing a channel by channel_id or fuzzy channel_name search, optionally targeting a backup stream route or Multi-View tile slot.","inputSchema":{"type":"object","properties":{"channel_id":{"type":"integer","description":"Exact channel ID"},"channel_name":{"type":"string","description":"Channel name search query if channel_id is omitted"},"route_index":{"type":"integer","description":"Optional backup stream line index (0-based)"},"slot":{"type":"integer","description":"Optional Multi-View slot index (0..3)"}}}},
-{"name":"playback_control","description":"Control live playback transport: play, pause, toggle_play_pause, stop, next_channel, previous_channel, return_to_live, or toggle_pip.","inputSchema":{"type":"object","properties":{"action":{"type":"string","enum":["play","pause","toggle_play_pause","stop","next_channel","previous_channel","return_to_live","toggle_pip"]}},"required":["action"]}},
+{"name":"playback_control","description":"Control live or VOD video playback transport: play, pause, toggle_play_pause, stop, next_channel, previous_channel, return_to_live, toggle_pip, enter_fullscreen, exit_fullscreen, toggle_fullscreen, skip_forward, skip_backward, seek, or set_speed.","inputSchema":{"type":"object","properties":{"action":{"type":"string","enum":["play","pause","toggle_play_pause","stop","next_channel","previous_channel","return_to_live","toggle_pip","enter_fullscreen","exit_fullscreen","toggle_fullscreen","skip_forward","skip_backward","seek","set_speed"]},"position_ms":{"type":"integer","description":"Target seek position in milliseconds when action=seek"},"delta_ms":{"type":"integer","description":"Skip delta in milliseconds for skip_forward/skip_backward (default 10000)"},"speed":{"type":"number","description":"Playback rate (0.5 to 2.0) when action=set_speed"}},"required":["action"]}},
 {"name":"playback_set_audio","description":"Set player audio volume (0.0 to 1.0) and/or mute state.","inputSchema":{"type":"object","properties":{"volume":{"type":"number","description":"Volume level from 0.0 to 1.0"},"muted":{"type":"boolean","description":"Mute or unmute audio"}}}},
-{"name":"playback_set_options","description":"Change play options including engine_preference (auto, rust, native_fallback), decode_mode (auto, hardware, software), hdr_preference (auto, dolby_vision, hdr10, hlg, sdr), audio_track_index, subtitles_enabled, subtitle_track_index (-1=off), subtitle_delay_ms, subtitle_scale, background_play_offscreen, backup route_index, multi_view_enabled, focused_slot, show_diagnostics_hud, or show_epg.","inputSchema":{"type":"object","properties":{"engine_preference":{"type":"string","enum":["auto","rust","native_fallback"]},"decode_mode":{"type":"string","enum":["auto","hardware","software"]},"hdr_preference":{"type":"string","enum":["auto","dolby_vision","hdr10","hlg","sdr"]},"audio_track_index":{"type":"integer"},"subtitles_enabled":{"type":"boolean"},"subtitle_track_index":{"type":"integer","description":"0-based subtitle track index, or -1 to disable subtitles"},"subtitle_delay_ms":{"type":"integer"},"subtitle_scale":{"type":"number"},"background_play_offscreen":{"type":"boolean"},"route_index":{"type":"integer"},"multi_view_enabled":{"type":"boolean"},"focused_slot":{"type":"integer"},"show_diagnostics_hud":{"type":"boolean"},"show_epg":{"type":"boolean"}}}},
+{"name":"playback_set_options","description":"Change play options including engine_preference (auto, rust, native_fallback), decode_mode (auto, hardware, software), hdr_preference (auto, dolby_vision, hdr10, hlg, sdr), hls_max_height (0=Auto, 360, 480, 720, 1080, 1440, 2160), playback_speed, audio_track_index, subtitles_enabled, subtitle_track_index (-1=off), subtitle_delay_ms, subtitle_scale, background_play_offscreen, backup route_index, multi_view_enabled, focused_slot, show_diagnostics_hud, or show_epg.","inputSchema":{"type":"object","properties":{"engine_preference":{"type":"string","enum":["auto","rust","native_fallback"]},"decode_mode":{"type":"string","enum":["auto","hardware","software"]},"hdr_preference":{"type":"string","enum":["auto","dolby_vision","hdr10","hlg","sdr"]},"hls_max_height":{"type":"integer","description":"Maximum HLS M3U8 variant vertical resolution (0 for Auto)"},"playback_speed":{"type":"number"},"audio_track_index":{"type":"integer"},"subtitles_enabled":{"type":"boolean"},"subtitle_track_index":{"type":"integer","description":"0-based subtitle track index, or -1 to disable subtitles"},"subtitle_delay_ms":{"type":"integer"},"subtitle_scale":{"type":"number"},"background_play_offscreen":{"type":"boolean"},"route_index":{"type":"integer"},"multi_view_enabled":{"type":"boolean"},"focused_slot":{"type":"integer"},"show_diagnostics_hud":{"type":"boolean"},"show_epg":{"type":"boolean"}}}},
 {"name":"playback_play_catchup","description":"Play an archived catch-up TV programme on a channel by programme_id or [start_ts, stop_ts] Unix timestamps.","inputSchema":{"type":"object","properties":{"channel_id":{"type":"integer"},"programme_id":{"type":"integer"},"start_ts":{"type":"integer"},"stop_ts":{"type":"integer"}},"required":["channel_id"]}},
 {"name":"cast_discover_and_list","description":"Discover DLNA/UPnP MediaRenderers, AirPlay receivers, and Google Cast devices on the IPv4/IPv6 LAN, or register a manual cast receiver endpoint.","inputSchema":{"type":"object","properties":{"timeout_ms":{"type":"integer","description":"Discovery scan window in milliseconds (default 900)"},"add_manual_name":{"type":"string"},"add_manual_protocol":{"type":"string","enum":["dlna","airplay","google_cast"]},"add_manual_endpoint":{"type":"string","description":"Host:port or DLNA UPnP XML description URL"}}}},
 {"name":"cast_control","description":"Start casting the current or specified stream to a DLNA, AirPlay, or Google Cast device (action=cast), or control active remote casting (play, pause, stop, set_volume, mute, unmute).","inputSchema":{"type":"object","properties":{"action":{"type":"string","enum":["cast","play","pause","stop","set_volume","mute","unmute","status"]},"device_id":{"type":"string","description":"Target cast device ID when action=cast"},"channel_id":{"type":"integer","description":"Optional channel_id to cast (defaults to currently playing channel)"},"stream_url":{"type":"string","description":"Optional explicit stream URL override"},"title":{"type":"string"},"volume":{"type":"number"}},"required":["action"]}},
@@ -1277,7 +1359,7 @@ fn build_tools_list_json() -> String {
 {"name":"sources_update","description":"Modify an existing IPTV source's name, source_url, epg_url, max_connections, or trigger a live refresh.","inputSchema":{"type":"object","properties":{"playlist_id":{"type":"integer"},"name":{"type":"string"},"source_url":{"type":"string"},"epg_url":{"type":"string"},"max_connections":{"type":"integer"},"refresh":{"type":"boolean"}},"required":["playlist_id"]}},
 {"name":"sources_remove","description":"Remove an IPTV source/playlist and all its channels.","inputSchema":{"type":"object","properties":{"playlist_id":{"type":"integer"}},"required":["playlist_id"]}},
 {"name":"epg_query_and_sync","description":"Query live Now Playing (mode=now_playing), a channel schedule (mode=schedule), search programmes via FTS5 (mode=search), or sync an XMLTV URL (mode=sync).","inputSchema":{"type":"object","properties":{"mode":{"type":"string","enum":["now_playing","schedule","search","sync"]},"channel_id":{"type":"integer"},"playlist_id":{"type":"integer"},"query":{"type":"string"},"epg_url":{"type":"string"},"limit":{"type":"integer"}},"required":["mode"]}},
-{"name":"channels_list","description":"List or search IPTV channels via FTS5, filter by playlist_id, group_name, favorites_only, include_hidden, or list channel groups (groups_only=true).","inputSchema":{"type":"object","properties":{"query":{"type":"string"},"playlist_id":{"type":"integer"},"group_name":{"type":"string"},"favorites_only":{"type":"boolean"},"include_hidden":{"type":"boolean"},"groups_only":{"type":"boolean"},"limit":{"type":"integer"}}}},
+{"name":"channels_list","description":"List or search IPTV channels via FTS5, filter by playlist_id, group_name, favorites_only, stream_filter (all, m3u8, ts, udp_rtp, flv, catchup, multi_route), include_hidden, or list channel groups (groups_only=true).","inputSchema":{"type":"object","properties":{"query":{"type":"string"},"playlist_id":{"type":"integer"},"group_name":{"type":"string"},"favorites_only":{"type":"boolean"},"stream_filter":{"type":"string","enum":["all","m3u8","ts","udp_rtp","flv","catchup","multi_route","favorites"]},"include_hidden":{"type":"boolean"},"groups_only":{"type":"boolean"},"limit":{"type":"integer"}}}},
 {"name":"channels_get_details","description":"Get full metadata and all backup stream lines for a specific channel_id.","inputSchema":{"type":"object","properties":{"channel_id":{"type":"integer"}},"required":["channel_id"]}},
 {"name":"channels_add","description":"Add a new channel to an existing playlist_id (or automatically into 'Custom Channels').","inputSchema":{"type":"object","properties":{"playlist_id":{"type":"integer"},"name":{"type":"string"},"group_name":{"type":"string"},"stream_url":{"type":"string"},"logo_url":{"type":"string"},"tvg_id":{"type":"string"},"user_agent":{"type":"string"},"referer":{"type":"string"}},"required":["name","stream_url"]}},
 {"name":"channels_update","description":"Modify a channel's name, group_name, stream_url, logo_url, tvg_id, is_favorite, is_hidden, or preferred_stream_idx.","inputSchema":{"type":"object","properties":{"channel_id":{"type":"integer"},"name":{"type":"string"},"group_name":{"type":"string"},"stream_url":{"type":"string"},"logo_url":{"type":"string"},"tvg_id":{"type":"string"},"is_favorite":{"type":"boolean"},"is_hidden":{"type":"boolean"},"preferred_stream_idx":{"type":"integer"}},"required":["channel_id"]}},
@@ -1287,7 +1369,9 @@ fn build_tools_list_json() -> String {
 {"name":"library_list_shares","description":"List all connected local, SMB/NFS/WebDAV, Plex/Jellyfin/Emby, DLNA, FTP, and cloud media shares.","inputSchema":{"type":"object","properties":{}}},
 {"name":"library_scan_share","description":"Scan a connected media share by share_id into the Ferrite library.","inputSchema":{"type":"object","properties":{"share_id":{"type":"integer"}},"required":["share_id"]}},
 {"name":"library_list_items","description":"List or search universal media items (movies, TV episodes, home videos, trailers).","inputSchema":{"type":"object","properties":{"query":{"type":"string"},"media_kind":{"type":"string"},"continue_watching":{"type":"boolean"},"limit":{"type":"integer"}}}},
+{"name":"library_delete_item","description":"Delete a single media item from the library by item_id, or bulk-clear items (clear_all=true or share_id).","inputSchema":{"type":"object","properties":{"item_id":{"type":"integer"},"share_id":{"type":"integer"},"clear_all":{"type":"boolean"}}}},
 {"name":"collections_list","description":"List custom collections and playlists including shuffle and loop settings.","inputSchema":{"type":"object","properties":{}}},
+{"name":"collections_delete","description":"Delete a custom collection by collection_id, or remove a specific item from it when target_id is provided.","inputSchema":{"type":"object","properties":{"collection_id":{"type":"integer"},"item_kind":{"type":"string"},"target_id":{"type":"integer"}},"required":["collection_id"]}},
 {"name":"epg_tv_guide_grid","description":"Return the 2D multi-channel TV Guide grid (channels x timeline programmes).","inputSchema":{"type":"object","properties":{"playlist_id":{"type":"integer"},"group_name":{"type":"string"},"hours_ahead":{"type":"integer"},"max_channels":{"type":"integer"}}}},
 {"name":"backup_export","description":"Export the complete Ferrite backup JSON bundle (settings, sources, library, collections, plugins).","inputSchema":{"type":"object","properties":{}}},
 {"name":"send_to_tv_discover","description":"Discover Ferrite TV and desktop receivers on the LAN for Send to TV handoff.","inputSchema":{"type":"object","properties":{"timeout_ms":{"type":"integer"}}}},
@@ -1414,20 +1498,49 @@ fn handle_tool_impl(
                 .ok_or_else(|| "Missing `action`".to_string())?;
             match action {
                 "play" | "pause" | "toggle_play_pause" | "stop" | "next_channel"
-                | "previous_channel" | "return_to_live" | "toggle_pip" => {}
+                | "previous_channel" | "return_to_live" | "toggle_pip"
+                | "enter_fullscreen" | "exit_fullscreen" | "toggle_fullscreen"
+                | "skip_forward" | "skip_backward" | "seek" | "set_speed" => {}
                 other => return Err(format!("Unsupported playback action: {}", other)),
             }
+            let pos_ms = args.get("position_ms").and_then(JsonValue::as_flexible_i64);
+            let delta_ms = args.get("delta_ms").and_then(JsonValue::as_flexible_i64).unwrap_or(10_000);
+            let speed = args.get("speed").and_then(JsonValue::as_f64);
             if let Ok(mut p) = ctx.player.lock() {
                 match action {
                     "play" => p.is_playing = true,
                     "pause" | "stop" => p.is_playing = false,
                     "toggle_play_pause" => p.is_playing = !p.is_playing,
                     "return_to_live" => p.catchup_title = None,
+                    "enter_fullscreen" => p.is_fullscreen = true,
+                    "exit_fullscreen" => p.is_fullscreen = false,
+                    "toggle_fullscreen" => p.is_fullscreen = !p.is_fullscreen,
+                    "seek" => {
+                        if let Some(ms) = pos_ms {
+                            p.position_ms = ms.max(0);
+                        }
+                    }
+                    "skip_forward" => p.position_ms = p.position_ms.saturating_add(delta_ms.max(0)),
+                    "skip_backward" => p.position_ms = (p.position_ms - delta_ms.max(0)).max(0),
+                    "set_speed" => {
+                        if let Some(sp) = speed {
+                            p.playback_speed = (sp as f32).clamp(0.25, 4.0);
+                        }
+                    }
                     _ => {}
                 }
             }
             let mut cmd = String::from("{\"cmd\":\"playback_control\",\"action\":");
             push_json_str(&mut cmd, action);
+            if let Some(ms) = pos_ms {
+                cmd.push_str(&format!(",\"positionMs\":{}", ms.max(0)));
+            }
+            if matches!(action, "skip_forward" | "skip_backward") {
+                cmd.push_str(&format!(",\"deltaMs\":{}", delta_ms.max(0)));
+            }
+            if let Some(sp) = speed {
+                cmd.push_str(&format!(",\"speed\":{:.2}", sp.clamp(0.25, 4.0)));
+            }
             cmd.push('}');
             ctx.push_command_json(cmd);
             Ok(format!("{{\"status\":\"ok\",\"action\":\"{}\"}}", action))
@@ -1463,6 +1576,8 @@ fn handle_tool_impl(
             let eng = args.get("engine_preference").and_then(JsonValue::as_str);
             let dec_mode = args.get("decode_mode").and_then(JsonValue::as_str);
             let hdr_pref = args.get("hdr_preference").and_then(JsonValue::as_str);
+            let hls_max_h = args.get("hls_max_height").and_then(JsonValue::as_flexible_i64);
+            let pb_speed = args.get("playback_speed").and_then(JsonValue::as_f64);
             let audio_trk = args
                 .get("audio_track_index")
                 .and_then(JsonValue::as_flexible_i64);
@@ -1489,6 +1604,10 @@ fn handle_tool_impl(
                 let mut s = String::from("\"hdrPreference\":");
                 push_json_str(&mut s, hp);
                 patch_fields.push(s);
+            }
+            if let Some(mh) = hls_max_h {
+                let clamped = if mh <= 0 { 0 } else { mh.clamp(144, 8640) };
+                patch_fields.push(format!("\"hlsMaxHeight\":{}", clamped));
             }
             if let Some(dm) = dec_mode {
                 let mut s = String::from("\"decodeMode\":");
@@ -1542,6 +1661,12 @@ fn handle_tool_impl(
                 if let Some(hp) = hdr_pref {
                     p.hdr_preference = hp.to_string();
                 }
+                if let Some(mh) = hls_max_h {
+                    p.hls_max_height = if mh <= 0 { 0 } else { (mh as u32).clamp(144, 8640) };
+                }
+                if let Some(sp) = pb_speed {
+                    p.playback_speed = (sp as f32).clamp(0.25, 4.0);
+                }
                 if let Some(at) = audio_trk {
                     p.audio_track_index = at.max(0) as usize;
                 }
@@ -1574,6 +1699,13 @@ fn handle_tool_impl(
             if let Some(hp) = hdr_pref {
                 cmd.push_str(",\"hdrPreference\":");
                 push_json_str(&mut cmd, hp);
+            }
+            if let Some(mh) = hls_max_h {
+                let clamped = if mh <= 0 { 0 } else { mh.clamp(144, 8640) };
+                cmd.push_str(&format!(",\"hlsMaxHeight\":{}", clamped));
+            }
+            if let Some(sp) = pb_speed {
+                cmd.push_str(&format!(",\"playbackSpeed\":{:.2}", sp.clamp(0.25, 4.0)));
             }
             if let Some(at) = audio_trk {
                 cmd.push_str(&format!(",\"audioTrackIndex\":{}", at.max(0)));
@@ -2081,31 +2213,30 @@ fn handle_tool_impl(
                     return Ok(out);
                 }
 
-                let channels = if let Some(q) = args
+                let grp = args
+                    .get("group_name")
+                    .and_then(JsonValue::as_str)
+                    .filter(|s| !s.trim().is_empty());
+                let fav = args
+                    .get("favorites_only")
+                    .and_then(JsonValue::as_bool)
+                    .unwrap_or(false);
+                let hid = args
+                    .get("include_hidden")
+                    .and_then(JsonValue::as_bool)
+                    .unwrap_or(false);
+                let sfilt = args
+                    .get("stream_filter")
+                    .and_then(JsonValue::as_str)
+                    .filter(|s| !s.trim().is_empty());
+                let q = args
                     .get("query")
                     .and_then(JsonValue::as_str)
-                    .filter(|s| !s.trim().is_empty())
-                {
-                    store.search_channels(q, limit).map_err(|e| e.to_string())?
-                } else {
-                    let grp = args
-                        .get("group_name")
-                        .and_then(JsonValue::as_str)
-                        .filter(|s| !s.trim().is_empty());
-                    let fav = args
-                        .get("favorites_only")
-                        .and_then(JsonValue::as_bool)
-                        .unwrap_or(false);
-                    let hid = args
-                        .get("include_hidden")
-                        .and_then(JsonValue::as_bool)
-                        .unwrap_or(false);
-                    let mut list = store
-                        .list_channels_with_visibility(pid, grp, fav, hid)
-                        .map_err(|e| e.to_string())?;
-                    list.truncate(limit);
-                    list
-                };
+                    .filter(|s| !s.trim().is_empty());
+                let mut channels = store
+                    .list_channels_filtered(pid, grp, fav, sfilt, q, hid)
+                    .map_err(|e| e.to_string())?;
+                channels.truncate(limit);
 
                 let mut out = String::from("[");
                 for (i, ch) in channels.iter().enumerate() {
@@ -2275,6 +2406,8 @@ fn handle_tool_impl(
                 "skipIntroMode",
                 "skipCreditsMode",
                 "metadataAutoFetch",
+                "hlsMaxHeight",
+                "sidebarWidth",
             ];
             let mut filtered = HashMap::new();
             for (k, v) in args {
@@ -2331,6 +2464,48 @@ fn handle_tool_impl(
                 out.push(']');
                 Ok(out)
             })
+        }
+
+        "library_delete_item" => {
+            if let Some(item_id) = args.get("item_id").and_then(|v| v.as_flexible_i64()).filter(|&x| x > 0) {
+                let deleted = ctx.backend.with_store(|store| {
+                    store.delete_media_item(item_id).map_err(|e| e.to_string())
+                })?;
+                if !deleted {
+                    return Err(format!("Media item {} not found", item_id));
+                }
+                ctx.push_command_json("{\"cmd\":\"reload_catalog\"}".to_string());
+                Ok(format!("{{\"deleted\":true,\"itemId\":{}}}", item_id))
+            } else {
+                let clear_all = args.get("clear_all").and_then(|v| v.as_bool()).unwrap_or(false);
+                let sid = args.get("share_id").and_then(|v| v.as_flexible_i64()).filter(|&x| x > 0);
+                if !clear_all && sid.is_none() {
+                    return Err("Provide `item_id`, `share_id`, or `clear_all: true`".to_string());
+                }
+                let removed = ctx.backend.with_store(|store| {
+                    store.clear_media_items(sid).map_err(|e| e.to_string())
+                })?;
+                ctx.push_command_json("{\"cmd\":\"reload_catalog\"}".to_string());
+                Ok(format!("{{\"deletedCount\":{}}}", removed))
+            }
+        }
+
+        "collections_delete" => {
+            let cid = args.get("collection_id").and_then(|v| v.as_flexible_i64()).ok_or("Missing collection_id")?;
+            if let Some(tid) = args.get("target_id").and_then(|v| v.as_flexible_i64()).filter(|&x| x > 0) {
+                let ik = args.get("item_kind").and_then(|v| v.as_str()).unwrap_or("media");
+                let removed = ctx.backend.with_store(|store| {
+                    store.remove_collection_item(cid, ik, tid).map_err(|e| e.to_string())
+                })?;
+                ctx.push_command_json("{\"cmd\":\"reload_catalog\"}".to_string());
+                Ok(format!("{{\"removedItem\":{},\"collectionId\":{},\"targetId\":{}}}", if removed { "true" } else { "false" }, cid, tid))
+            } else {
+                ctx.backend.with_store(|store| {
+                    store.delete_collection(cid).map_err(|e| e.to_string())
+                })?;
+                ctx.push_command_json("{\"cmd\":\"reload_catalog\"}".to_string());
+                Ok(format!("{{\"deleted\":true,\"collectionId\":{}}}", cid))
+            }
         }
 
         "collections_list" => ctx.backend.with_store(|store| {

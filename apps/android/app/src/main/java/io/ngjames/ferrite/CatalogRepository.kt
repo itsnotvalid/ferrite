@@ -129,6 +129,8 @@ data class AppSettingsRecord(
     val enginePreference: String,
     val hdrPreference: String,
     val decodeMode: String,
+    val hlsMaxHeight: Int,
+    val sidebarWidth: Int,
     val backgroundPlayOffscreen: Boolean,
     val subtitlesEnabled: Boolean,
     val preferredSubtitleLanguage: String,
@@ -269,6 +271,28 @@ class CatalogRepository(context: Context) : Closeable {
     ): List<ChannelRecord> {
         val arr = JSONArray(
             NativeBridge.nativeStoreListChannelsJson(handle, playlistId, groupName, favoritesOnly)
+        )
+        return (0 until arr.length()).map { parseChannel(arr.getJSONObject(it)) }
+    }
+
+    fun listChannelsFiltered(
+        playlistId: Long = 0L,
+        groupName: String? = null,
+        favoritesOnly: Boolean = false,
+        streamFilter: String? = null,
+        searchQuery: String? = null
+    ): List<ChannelRecord> {
+        val effFilter = streamFilter?.takeIf { it.isNotBlank() && !it.equals("all", ignoreCase = true) }
+        val effSearch = searchQuery?.trim()?.takeIf { it.isNotEmpty() }
+        val arr = JSONArray(
+            NativeBridge.nativeStoreListChannelsFilteredJson(
+                handle,
+                playlistId,
+                groupName,
+                favoritesOnly,
+                effFilter,
+                effSearch
+            )
         )
         return (0 until arr.length()).map { parseChannel(arr.getJSONObject(it)) }
     }
@@ -470,12 +494,29 @@ class CatalogRepository(context: Context) : Closeable {
     fun listMediaShares(): JSONArray = JSONArray(NativeBridge.nativeLibraryListSharesJson(handle))
     fun upsertMediaShare(shareJson: String): JSONObject =
         JSONObject(NativeBridge.nativeLibraryUpsertShareJson(handle, shareJson))
+    fun deleteMediaShare(shareId: Long): Boolean =
+        NativeBridge.nativeLibraryDeleteShare(handle, shareId) == 0
     fun scanMediaShare(shareId: Long): JSONObject =
         JSONObject(NativeBridge.nativeLibraryScanShareJson(handle, shareId))
     fun importLocalMediaPath(pathOrUrl: String, titleHint: String? = null): JSONObject =
         JSONObject(NativeBridge.nativeLibraryImportLocalPathJson(handle, pathOrUrl, titleHint))
-    fun listMediaItems(mediaKind: String? = null, continueWatching: Boolean = false, limit: Int = 100): JSONArray =
-        JSONArray(NativeBridge.nativeLibraryListItemsJson(handle, mediaKind, 0L, continueWatching, false, limit))
+    fun listMediaItems(
+        mediaKind: String? = null,
+        continueWatching: Boolean = false,
+        favoritesOnly: Boolean = false,
+        limit: Int = 150
+    ): JSONArray =
+        JSONArray(NativeBridge.nativeLibraryListItemsJson(handle, mediaKind, 0L, continueWatching, favoritesOnly, limit))
+    fun searchMediaItems(query: String, limit: Int = 150): JSONArray =
+        JSONArray(NativeBridge.nativeLibrarySearchItemsJson(handle, query, limit))
+    fun setMediaItemFavorite(itemId: Long, isFavorite: Boolean): Boolean =
+        NativeBridge.nativeLibrarySetFavorite(handle, itemId, isFavorite) == 0
+    fun deleteMediaItem(itemId: Long): Boolean =
+        NativeBridge.nativeLibraryDeleteItem(handle, itemId) == 0
+    fun clearMediaItems(shareId: Long = 0L): Int =
+        NativeBridge.nativeLibraryClearItems(handle, shareId).coerceAtLeast(0)
+    fun updateMediaProgress(itemId: Long, positionMs: Long, durationMs: Long, markWatched: Int = -1): Boolean =
+        NativeBridge.nativeLibraryUpdateProgress(handle, itemId, positionMs, durationMs, markWatched) == 0
     fun enrichMediaItem(itemId: Long): JSONObject =
         JSONObject(NativeBridge.nativeLibraryEnrichItemJson(handle, itemId))
     fun searchOpenSubtitles(query: String, language: String = "en"): JSONArray =
@@ -486,6 +527,10 @@ class CatalogRepository(context: Context) : Closeable {
         JSONObject(NativeBridge.nativeLibraryResolveSkipSegmentsJson(handle, itemId))
     fun listCollections(): JSONArray = JSONArray(NativeBridge.nativeCollectionsListJson(handle))
     fun upsertCollection(json: String): JSONObject = JSONObject(NativeBridge.nativeCollectionsUpsertJson(handle, json))
+    fun removeCollectionItem(collectionId: Long, itemKind: String, targetId: Long): Boolean =
+        NativeBridge.nativeCollectionsRemoveItem(handle, collectionId, itemKind, targetId) == 0
+    fun deleteCollection(collectionId: Long): Boolean =
+        NativeBridge.nativeCollectionsDelete(handle, collectionId) == 0
     fun setParentalPin(pin: String): Int = NativeBridge.nativeParentalSetPin(handle, pin)
     fun verifyParentalPin(pin: String): Boolean = NativeBridge.nativeParentalVerifyPin(handle, pin)
     fun discoverSendToTvPeers(timeoutMs: Int = 900): JSONArray =
@@ -507,6 +552,8 @@ class CatalogRepository(context: Context) : Closeable {
         enginePreference = o.optString("enginePreference", "auto"),
         hdrPreference = o.optString("hdrPreference", "auto"),
         decodeMode = o.optString("decodeMode", "auto"),
+        hlsMaxHeight = o.optInt("hlsMaxHeight", 0).coerceAtLeast(0),
+        sidebarWidth = o.optInt("sidebarWidth", 240).coerceIn(160, 520),
         backgroundPlayOffscreen = o.optBoolean("backgroundPlayOffscreen", false),
         subtitlesEnabled = o.optBoolean("subtitlesEnabled", false),
         preferredSubtitleLanguage = o.optString("preferredSubtitleLanguage", ""),
@@ -558,6 +605,18 @@ class CatalogRepository(context: Context) : Closeable {
 
     companion object {
         const val DEFAULT_USER_AGENT = "Ferrite/0.3 (Android)"
+
+        fun classifyStreamProtocol(url: String): String {
+            val lower = url.trim().lowercase()
+            val pathPart = lower.substringBefore('?')
+            return when {
+                lower.startsWith("udp://") || lower.startsWith("rtp://") -> "udp"
+                pathPart.endsWith(".m3u8") || pathPart.endsWith(".m3u") || lower.contains(".m3u8?") -> "m3u8"
+                pathPart.endsWith(".ts") || pathPart.endsWith(".mts") || pathPart.endsWith(".m2ts") -> "ts"
+                pathPart.endsWith(".mpd") -> "dash"
+                else -> "http"
+            }
+        }
 
         private fun isNoProxyHost(host: String, noProxy: String): Boolean {
             val h = host.trim().lowercase()
@@ -630,7 +689,6 @@ class CatalogRepository(context: Context) : Closeable {
                     }
                 }
             } else if (trimmedUrl.startsWith("http://") && !ipStackMode.equals("auto", ignoreCase = true)) {
-                // Direct plain-HTTP IPv4/IPv6 family enforcement via explicit DNS record selection
                 runCatching {
                     val host = parsedOrig.host
                     if (!host.isNullOrBlank() && !host.startsWith("[")) {
@@ -684,19 +742,19 @@ class CatalogRepository(context: Context) : Closeable {
                     throw IllegalStateException("HTTP $code from $urlStr")
                 }
                 return conn.inputStream.use { inp ->
-                val maxBytes = 32 * 1024 * 1024
-                val out = java.io.ByteArrayOutputStream()
-                val buf = ByteArray(16_384)
-                var total = 0
-                while (true) {
-                    val n = inp.read(buf)
-                    if (n <= 0) break
-                    total += n
-                    if (total > maxBytes) throw java.io.IOException("HTTP response exceeded 32 MiB limit")
-                    out.write(buf, 0, n)
+                    val maxBytes = 32 * 1024 * 1024
+                    val out = java.io.ByteArrayOutputStream()
+                    val buf = ByteArray(16_384)
+                    var total = 0
+                    while (true) {
+                        val n = inp.read(buf)
+                        if (n <= 0) break
+                        total += n
+                        if (total > maxBytes) throw java.io.IOException("HTTP response exceeded 32 MiB limit")
+                        out.write(buf, 0, n)
+                    }
+                    out.toByteArray()
                 }
-                out.toByteArray()
-            }
             } finally {
                 conn.disconnect()
             }

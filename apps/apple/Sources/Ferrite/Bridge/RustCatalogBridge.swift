@@ -242,6 +242,43 @@ public final class RustCatalogBridge: @unchecked Sendable {
         }
     }
 
+    public func listChannelsFiltered(
+        playlistId: Int64? = nil,
+        groupName: String? = nil,
+        favoritesOnly: Bool = false,
+        streamFilter: String? = nil,
+        searchQuery: String? = nil
+    ) throws -> [ChannelRecord] {
+        try withHandle { h in
+            let grp = (groupName?.isEmpty == false) ? groupName : nil
+            let sfilt = (streamFilter?.isEmpty == false) ? streamFilter : nil
+            let sq = (searchQuery?.isEmpty == false) ? searchQuery : nil
+            return try withOptionalCString(grp) { gPtr in
+                try withOptionalCString(sfilt) { fPtr in
+                    try withOptionalCString(sq) { qPtr in
+                        let ptr = ferrite_store_list_channels_filtered_json(
+                            h,
+                            playlistId ?? 0,
+                            gPtr,
+                            favoritesOnly,
+                            fPtr,
+                            qPtr
+                        )
+                        return try decodeFFIJSON(ptr)
+                    }
+                }
+            }
+        }
+    }
+
+    private func withOptionalCString<R>(_ value: String?, _ body: (UnsafePointer<CChar>?) throws -> R) rethrows -> R {
+        if let value {
+            return try value.withCString { try body($0) }
+        } else {
+            return try body(nil)
+        }
+    }
+
     public func searchChannels(query: String, limit: Int = 200) throws -> [ChannelRecord] {
         try withHandle { h in
             let ptr = query.withCString { qCStr in

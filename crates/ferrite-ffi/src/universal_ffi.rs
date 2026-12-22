@@ -467,6 +467,44 @@ pub unsafe extern "C" fn ferrite_library_set_rating(
     .unwrap_or(-2)
 }
 
+#[no_mangle]
+pub unsafe extern "C" fn ferrite_library_delete_item(
+    store: *mut FerriteStoreHandle,
+    item_id: i64,
+) -> i32 {
+    if store.is_null() {
+        return -1;
+    }
+    catch_unwind(AssertUnwindSafe(|| {
+        let Ok(guard) = (*store).store.lock() else { return -2; };
+        match guard.delete_media_item(item_id) {
+            Ok(true) => 0,
+            Ok(false) => -1,
+            Err(_) => -2,
+        }
+    }))
+    .unwrap_or(-2)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn ferrite_library_clear_items(
+    store: *mut FerriteStoreHandle,
+    share_id: i64,
+) -> i32 {
+    if store.is_null() {
+        return -1;
+    }
+    catch_unwind(AssertUnwindSafe(|| {
+        let Ok(guard) = (*store).store.lock() else { return -2; };
+        let sid = if share_id > 0 { Some(share_id) } else { None };
+        match guard.clear_media_items(sid) {
+            Ok(count) => count.min(i32::MAX as usize) as i32,
+            Err(_) => -2,
+        }
+    }))
+    .unwrap_or(-2)
+}
+
 // ---------------------------------------------------------------------------
 // Collections & Playlists (Shuffle / Loop)
 // ---------------------------------------------------------------------------
@@ -540,6 +578,28 @@ pub unsafe extern "C" fn ferrite_collections_add_item(
         let kind = cstr(item_kind).unwrap_or("media");
         let Ok(guard) = (*store).store.lock() else { return -2; };
         if guard.add_collection_item(collection_id, kind, target_id).is_ok() { 0 } else { -1 }
+    }))
+    .unwrap_or(-2)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn ferrite_collections_remove_item(
+    store: *mut FerriteStoreHandle,
+    collection_id: i64,
+    item_kind: *const c_char,
+    target_id: i64,
+) -> i32 {
+    if store.is_null() {
+        return -1;
+    }
+    catch_unwind(AssertUnwindSafe(|| {
+        let kind = cstr(item_kind).unwrap_or("media");
+        let Ok(guard) = (*store).store.lock() else { return -2; };
+        match guard.remove_collection_item(collection_id, kind, target_id) {
+            Ok(true) => 0,
+            Ok(false) => -1,
+            Err(_) => -2,
+        }
     }))
     .unwrap_or(-2)
 }

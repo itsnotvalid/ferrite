@@ -25,10 +25,17 @@ import java.nio.ByteOrder
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.abs
 
-data class PlaybackTelemetry(
+/**
+ * Purely local in-memory stream and decoder statistics snapshot (zero user data collection).
+ */
+data class PlaybackStats(
     val engineName: String = "IDLE",
     val fallbackReason: String? = null,
     val videoCodec: String = "—",
+    val incomingVideoCodec: String = "",
+    val incomingAudioCodec: String = "",
+    val incomingCodec: String = "",
+    val playbackFormat: String = "",
     val width: Int = 0,
     val height: Int = 0,
     val fps: Float = 0f,
@@ -41,6 +48,10 @@ data class PlaybackTelemetry(
     val activeSubtitle: String = "",
     val audioSummary: String = "—",
     val playbackRate: Float = 1.0f,
+    val positionMs: Long = 0L,
+    val durationMs: Long = 0L,
+    val availableHlsHeights: List<Int> = emptyList(),
+    val activeHlsMaxHeight: Int = 0,
     val bufferedMs: Double = 0.0,
     val bitrateMbps: Double = 0.0,
     val tsPackets: Long = 0L,
@@ -54,18 +65,17 @@ data class PlaybackTelemetry(
 
 /**
  * Custom Android playback engine powered by `ferrite-media` over zero-GC DirectByteBuffer JNI:
- * - Supports raw HTTP-TS, HLS-TS, HTTP-FLV (`AVC`, `HEVC`, `AV1`, `Dolby Vision`), and IPv4/IPv6 `udp://` / `rtp://` multicast
+ * - Supports raw HTTP-TS, HLS-TS (with resolution cap & variant discovery), HTTP-FLV, and IPv4/IPv6 `udp://` / `rtp://`
  * - Configures `BT.2020`, `SMPTE ST 2084 PQ`, `ITU-R BT.2100 HLG`, and 25-byte `CTA-861.3` `KEY_HDR_STATIC_INFO`
  * - Supports explicit Hardware / Software `MediaCodec` decoder switching (`auto`, `hardware`, `software`)
  * - Supports off-screen audio-only background continuation (`updateSurface(null)` suspends video decode/render cleanly)
- * - Supports live CEA-608, DVB Teletext, WebVTT, SRT, and HLS `#EXT-X-MEDIA:TYPE=SUBTITLES` cues synchronized to PTS
- * - Supports IPv4/IPv6 network policy and HTTP/HTTPS/SOCKS5 proxy routing
+ * - Reports local Incoming Codec & Playback Format statistics for the on-screen Statistics pane
  */
 class FerriteCodecEngine(private val appContext: Context) {
 
     interface Listener {
         fun onFirstVideoFrame(startupMs: Long)
-        fun onTelemetryUpdated(telemetry: PlaybackTelemetry)
+        fun onStatsUpdated(stats: PlaybackStats)
         fun onFallbackRequired(reason: String)
         fun onStreamError(message: String)
     }
@@ -107,7 +117,10 @@ class FerriteCodecEngine(private val appContext: Context) {
     @Volatile private var volume: Float = 1.0f
     @Volatile private var activeHdrPreference: String = "auto"
     @Volatile private var activeDecodeMode: String = "auto"
+    @Volatile private var activeHlsMaxHeight: Int = 0
+    @Volatile private var discoveredHlsHeights: List<Int> = emptyList()
     @Volatile private var activeDecoderIsSoftware: Boolean = false
+    @Volatile private var activeDecoderCodecName: String = ""
     @Volatile private var activeIpStackMode: String = "auto"
     @Volatile private var activeProxyMode: String = "off"
     @Volatile private var activeProxyUrl: String = ""
@@ -144,6 +157,7 @@ class FerriteCodecEngine(private val appContext: Context) {
         referer: String? = null,
         hdrPreference: String = "auto",
         decodeMode: String = "auto",
+        hlsMaxHeight: Int = 0,
         ipStackMode: String = "auto",
         proxyMode: String = "off",
         proxyUrl: String = "",
@@ -155,7 +169,10 @@ class FerriteCodecEngine(private val appContext: Context) {
         stop()
         activeHdrPreference = hdrPreference
         activeDecodeMode = decodeMode.lowercase()
+        activeHlsMaxHeight = hlsMaxHeight.coerceAtLeast(0)
+        discoveredHlsHeights = emptyList()
         activeDecoderIsSoftware = activeDecodeMode == "software"
+        activeDecoderCodecName = ""
         activeIpStackMode = ipStackMode.lowercase()
         activeProxyMode = proxyMode.lowercase()
         activeProxyUrl = proxyUrl
@@ -200,10 +217,6 @@ class FerriteCodecEngine(private val appContext: Context) {
         }, "ferrite-mediacodec").also { it.start() }
     }
 
-    /**
-     * Dynamically binds or detaches the output `Surface` for off-screen background audio continuation.
-     * Passing `null` suspends video frame queueing/rendering while keeping `AudioTrack` uninterrupted.
-     */
     fun updateSurface(newSurface: Surface?) {
         currentSurface = newSurface
         if (newSurface == null) {
@@ -302,7 +315,6 @@ class FerriteCodecEngine(private val appContext: Context) {
                 NativeBridge.nativeSessionDestroy(h)
             }
         } else {
-            // Defer native teardown until blocked worker threads finish to prevent UAF
             Thread({
                 try { netT?.join(10_000) } catch (_: InterruptedException) {}
                 try { decT?.join(10_000) } catch (_: InterruptedException) {}
@@ -385,6 +397,23 @@ class FerriteCodecEngine(private val appContext: Context) {
             while (running.get() && !Thread.currentThread().isInterrupted) {
                 val mText = String(fetchWithHeaders(manifestUrl, userAgent, referer), Charsets.UTF_8)
 
+                // Discover available HLS variant resolutions on master playlist
+                if (discoveredHlsHeights.isEmpty() && mText.contains("#EXT-X-STREAM-INF")) {
+                    runCatching {
+                        val varsArr = JSONArray(NativeBridge.nativeHlsParseVariantsJson(manifestUrl, mText))
+                        val heights = ArrayList<Int>(varsArr.length())
+                        for (i in 0 until varsArr.length()) {
+                            val hVal = varsArr.getJSONObject(i).optInt("height", 0)
+                            if (hVal > 0 && !heights.contains(hVal)) {
+                                heights.add(hVal)
+                            }
+                        }
+                        if (heights.isNotEmpty()) {
+                            discoveredHlsHeights = heights.sortedDescending()
+                        }
+                    }
+                }
+
                 // Discover `#EXT-X-MEDIA:TYPE=SUBTITLES` renditions on master HLS playlists
                 if (hlsSubtitleRenditions.isEmpty() && mText.contains("#EXT-X-MEDIA")) {
                     runCatching {
@@ -410,11 +439,12 @@ class FerriteCodecEngine(private val appContext: Context) {
                 }
 
                 val action = JSONObject(
-                    NativeBridge.nativeHlsIngestWithHdrJson(
+                    NativeBridge.nativeHlsIngestWithOptionsJson(
                         hlsHandle,
                         manifestUrl,
                         mText,
                         0L,
+                        activeHlsMaxHeight,
                         activeHdrPreference
                     )
                 )
@@ -543,7 +573,7 @@ class FerriteCodecEngine(private val appContext: Context) {
         var aSummary = "—"
         var activeRate = 1.0f
 
-        var lastTelemetryNs = System.nanoTime()
+        var lastStatsNs = System.nanoTime()
         var lastBytes = 0L
 
         while (running.get() && !Thread.currentThread().isInterrupted) {
@@ -555,7 +585,6 @@ class FerriteCodecEngine(private val appContext: Context) {
             val h = sessionHandle
             if (h == 0L) break
 
-            // Handle dynamic Surface re-attachment after returning from off-screen background play
             if (surfaceDirtyForRebind.getAndSet(false)) {
                 val surf = currentSurface
                 if (surf != null && surf.isValid) {
@@ -884,11 +913,11 @@ class FerriteCodecEngine(private val appContext: Context) {
                 Thread.sleep(3)
             }
 
-            // 250 ms PI Live-Edge Rate, Subtitle PTS Evaluation & Telemetry Tick
+            // 250 ms PI Live-Edge Rate, Subtitle PTS Evaluation & Local Stream Statistics Tick
             val nowNs = System.nanoTime()
-            if (nowNs - lastTelemetryNs >= 250_000_000L) {
-                val dtSecs = (nowNs - lastTelemetryNs) / 1_000_000_000.0
-                lastTelemetryNs = nowNs
+            if (nowNs - lastStatsNs >= 250_000_000L) {
+                val dtSecs = (nowNs - lastStatsNs) / 1_000_000_000.0
+                lastStatsNs = nowNs
 
                 val bufferedMs = if (highestInputPtsUs != Long.MIN_VALUE && currentPlayedPtsUs != Long.MIN_VALUE) {
                     ((highestInputPtsUs - currentPlayedPtsUs) / 1000.0).coerceAtLeast(0.0)
@@ -903,6 +932,9 @@ class FerriteCodecEngine(private val appContext: Context) {
                 }
 
                 val st = JSONObject(NativeBridge.nativeSessionStatsJson(h))
+                val fmtObj = runCatching {
+                    JSONObject(NativeBridge.nativeSessionFormatStatsJson(h, activeAudioOutputMode))
+                }.getOrNull()
                 val rxBytes = st.optLong("bytesReceived")
                 val deltaBytes = (rxBytes - lastBytes).coerceAtLeast(0L)
                 lastBytes = rxBytes
@@ -929,21 +961,32 @@ class FerriteCodecEngine(private val appContext: Context) {
                         append(" · PROXY")
                     }
                 }
+                val posMs = if (currentPlayedPtsUs != Long.MIN_VALUE && baseMediaPtsUs != Long.MIN_VALUE) {
+                    ((currentPlayedPtsUs - baseMediaPtsUs) / 1000L).coerceAtLeast(0L)
+                } else 0L
 
-                listener?.onTelemetryUpdated(
-                    PlaybackTelemetry(
+                listener?.onStatsUpdated(
+                    PlaybackStats(
                         engineName = engName,
                         videoCodec = vCodecLabel,
+                        incomingVideoCodec = fmtObj?.optString("incomingVideoCodec", "") ?: "",
+                        incomingAudioCodec = fmtObj?.optString("incomingAudioCodec", "") ?: "",
+                        incomingCodec = fmtObj?.optString("incomingCodec", "") ?: "",
+                        playbackFormat = fmtObj?.optString("playbackFormat", "") ?: "",
                         width = vWidth,
                         height = vHeight,
                         bitDepth = vDepth,
                         isInterlaced = vInterlaced,
                         hdrBadge = vHdrBadge,
                         decodeBadge = decTag,
+                        decoderName = activeDecoderCodecName,
                         networkBadge = netBadge,
                         activeSubtitle = activeSub,
                         audioSummary = aSummary,
                         playbackRate = activeRate,
+                        positionMs = posMs,
+                        availableHlsHeights = discoveredHlsHeights,
+                        activeHlsMaxHeight = activeHlsMaxHeight,
                         bufferedMs = bufferedMs,
                         bitrateMbps = mbps,
                         tsPackets = st.optLong("tsPackets"),
@@ -1047,15 +1090,13 @@ class FerriteCodecEngine(private val appContext: Context) {
             codec.start()
             videoCodec = codec
             activeDecoderIsSoftware = selected.isSoftware
+            activeDecoderCodecName = selected.name
             true
         } catch (_: Throwable) {
             false
         }
     }
 
-    /**
-     * Selects a hardware or software `MediaCodec` according to `decodeMode` (`auto`, `hardware`, `software`).
-     */
     private fun findVideoDecoder(mime: String, decodeMode: String): SelectedDecoder? {
         val list = MediaCodecList(MediaCodecList.REGULAR_CODECS)
         val hw = ArrayList<String>()
@@ -1102,7 +1143,6 @@ class FerriteCodecEngine(private val appContext: Context) {
         }
         directLpcmMode = false
 
-        // 1. Direct HDMI / eARC compressed bitstream passthrough for surround/object/AC-4 audio
         if (activeAudioOutputMode == "passthrough") {
             val ptEnc = when (codecId) {
                 NativeBridge.AUDIO_CODEC_AC3 -> AudioFormat.ENCODING_AC3 to "AC-3 Passthrough"
@@ -1123,13 +1163,10 @@ class FerriteCodecEngine(private val appContext: Context) {
             }
         }
 
-        // 2. Cut AC-4 from software decoding (no complete open-source software decoder exists)
         if (codecId == NativeBridge.AUDIO_CODEC_AC4) {
             return "AC-4 (Enable HDMI Passthrough)"
         }
 
-        // 3. Software / OS bed-channel decode (Atmos decodes strictly as 5.1/7.1 E-AC-3 bed;
-        //    TrueHD / DTS-HD MA decode core 7.1 bed channels cleanly when supported by device).
         val (primaryMime, fallbackMime, label) = when (codecId) {
             NativeBridge.AUDIO_CODEC_AAC_LC -> Triple(MediaFormat.MIMETYPE_AUDIO_AAC, null, "AAC-LC")
             NativeBridge.AUDIO_CODEC_HE_AAC_V1 -> Triple(MediaFormat.MIMETYPE_AUDIO_AAC, null, "HE-AAC v1")

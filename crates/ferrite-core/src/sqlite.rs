@@ -47,6 +47,7 @@ extern "C" {
     ) -> c_int;
     fn sqlite3_free(ptr: *mut c_void);
     fn sqlite3_last_insert_rowid(db: *mut sqlite3) -> i64;
+    fn sqlite3_changes(db: *mut sqlite3) -> c_int;
     fn sqlite3_prepare_v2(
         db: *mut sqlite3,
         z_sql: *const c_char,
@@ -209,6 +210,10 @@ impl Connection {
         unsafe { sqlite3_last_insert_rowid(self.raw) }
     }
 
+    pub fn changes(&self) -> i32 {
+        unsafe { sqlite3_changes(self.raw) }
+    }
+
     pub fn transaction<'a>(&'a mut self) -> Result<Transaction<'a>> {
         self.execute_batch("BEGIN IMMEDIATE;")?;
         Ok(Transaction {
@@ -321,6 +326,10 @@ impl<'a> Statement<'a> {
             SQLITE_DONE => Ok(false),
             other => Err(self.conn.last_error(other)),
         }
+    }
+
+    pub fn column_is_null(&self, col: i32) -> bool {
+        unsafe { sqlite3_column_type(self.stmt, col) == SQLITE_NULL }
     }
 
     pub fn column_int64(&self, col: i32) -> i64 {

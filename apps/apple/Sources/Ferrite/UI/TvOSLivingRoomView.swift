@@ -4,10 +4,10 @@
 import SwiftUI
 
 #if os(tvOS)
-/// 10-foot Apple TV (`tvOS 17+`) living-room experience designed specifically for the Siri Remote focus engine:
+/// 10-foot Apple TV (`tvOS 17+`) Liquid Glass living-room experience designed for Siri Remote focus:
 /// - Full-bleed hardware `AVSampleBufferDisplayLayer` / Metal 1080i / `AVPlayer` stage or 4-stream Multi-View wall
-/// - Translucent focus-navigable Live Guide drawer (`Menu`/`Back` toggles guide overlay while live TV keeps playing)
-/// - Siri Remote `Play/Pause` button binding & one-click LAN Web Drop playlist importer
+/// - Separate `Video` VOD sheet/tab + M3U8 filter chips + M3U8 resolution selector (`Auto` default)
+/// - Translucent Liquid Glass Live Guide drawer (`Menu`/`Back` toggles guide overlay)
 public struct TvOSLivingRoomView: View {
     @Bindable public var viewModel: AppViewModel
     @Environment(\.scenePhase) private var scenePhase
@@ -21,7 +21,6 @@ public struct TvOSLivingRoomView: View {
         ZStack {
             Color.black.ignoresSafeArea()
 
-            // Full-screen Video or 4-Stream Multi-View Hardware Stage
             if viewModel.isMultiViewEnabled {
                 MultiViewGridStage(viewModel: viewModel)
                     .ignoresSafeArea()
@@ -51,7 +50,7 @@ public struct TvOSLivingRoomView: View {
                 }
             }
 
-            // Top-right Diagnostics HUD
+            // Top-right Compact Liquid Glass Statistics HUD
             if viewModel.player.showDiagnosticsHUD && viewModel.player.diagnostics.activeEngine != .idle {
                 VStack {
                     HStack {
@@ -63,11 +62,9 @@ public struct TvOSLivingRoomView: View {
                 .padding(44)
             }
 
-            // Translucent 10-foot Siri Remote Guide & Controls Overlay
             if isGuideOverlayVisible || viewModel.player.currentChannel == nil {
                 guideDrawerOverlay
             } else if let current = viewModel.player.currentChannel {
-                // Minimal OSD hint when fullscreen
                 VStack {
                     Spacer()
                     HStack {
@@ -84,12 +81,11 @@ public struct TvOSLivingRoomView: View {
                     }
                     .padding(.horizontal, 28)
                     .padding(.vertical, 16)
-                    .background(.ultraThinMaterial, in: Capsule())
+                    .liquidGlassCapsule()
                     .padding(40)
                 }
             }
 
-            // Top-left Quick Universal Tab Pills on Apple TV (hidden during unobstructed fullscreen playback)
             if isGuideOverlayVisible || viewModel.player.currentChannel == nil {
                 VStack {
                     HStack(spacing: 14) {
@@ -133,6 +129,7 @@ public struct TvOSLivingRoomView: View {
         )) {
             switch viewModel.universal.activeTab {
             case .library: MediaLibraryView(viewModel: viewModel)
+            case .video: VideoPlayerTabView(viewModel: viewModel)
             case .tvGuide: TVGuideGridView(viewModel: viewModel)
             case .shares: FilesAndSharesView(viewModel: viewModel)
             case .plugins: PluginsManagerView(viewModel: viewModel)
@@ -175,7 +172,6 @@ public struct TvOSLivingRoomView: View {
 
     private var guideDrawerOverlay: some View {
         HStack(spacing: 24) {
-            // Left Rail: Groups & Quick Actions
             VStack(alignment: .leading, spacing: 12) {
                 Text("Ferrite TV")
                     .font(.title2.bold())
@@ -199,6 +195,16 @@ public struct TvOSLivingRoomView: View {
                     viewModel.isShowingEPGInspector = true
                 } label: {
                     Label("EPG & Catch-up", systemImage: "calendar.day.timeline.leading")
+                }
+
+                Button {
+                    let tiers = [0, 2160, 1080, 720, 480]
+                    let idx = tiers.firstIndex(of: viewModel.player.hlsMaxHeight) ?? 0
+                    let next = tiers[(idx + 1) % tiers.count]
+                    viewModel.player.setHlsMaxHeight(next, persistIn: viewModel.catalog)
+                } label: {
+                    let label = viewModel.player.hlsMaxHeight <= 0 ? "Auto" : "\(viewModel.player.hlsMaxHeight)p"
+                    Label("M3U8 Res: \(label)", systemImage: "sparkles.tv")
                 }
 
                 Button {
@@ -245,7 +251,7 @@ public struct TvOSLivingRoomView: View {
                     Button {
                         isGuideOverlayVisible = false
                     } label: {
-                        Label("Fullscreen TV", systemImage: "arrow.up.left.and.arrow.down.right")
+                        Label("Full Screen TV", systemImage: "arrow.up.left.and.arrow.down.right")
                     }
                 }
 
@@ -263,9 +269,8 @@ public struct TvOSLivingRoomView: View {
             }
             .frame(width: 340)
             .padding(28)
-            .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 24, style: .continuous))
+            .liquidGlassCard(cornerRadius: 28)
 
-            // Middle Column: Focusable Channel Cards with Live EPG Progress
             VStack(alignment: .leading, spacing: 14) {
                 TextField(
                     "Search channels (FTS5)…",
@@ -278,11 +283,26 @@ public struct TvOSLivingRoomView: View {
                     )
                 )
 
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 10) {
+                        ForEach(StreamProtocolFilter.allCases) { f in
+                            Button {
+                                viewModel.streamFilter = f
+                                viewModel.reloadChannels()
+                            } label: {
+                                Text(viewModel.streamFilter == f ? "✓ \(f.rawValue)" : f.rawValue)
+                                    .font(.caption.weight(.semibold))
+                            }
+                            .buttonStyle(.bordered)
+                        }
+                    }
+                }
+
                 if viewModel.channels.isEmpty {
                     ContentUnavailableView(
                         viewModel.playlists.isEmpty ? "Welcome to Ferrite for Apple TV" : "No Channels Found",
                         systemImage: "appletv.fill",
-                        description: Text("Choose 'Add / LAN Drop' to beam an M3U playlist or Xtream account from your phone.")
+                        description: Text("Choose 'Add / LAN Drop' to beam an M3U8 playlist or Xtream account from your phone.")
                     )
                 } else {
                     ScrollView {
@@ -328,9 +348,9 @@ public struct TvOSLivingRoomView: View {
                     }
                 }
             }
-            .frame(width: 580)
+            .frame(width: 600)
             .padding(28)
-            .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 24, style: .continuous))
+            .liquidGlassCard(cornerRadius: 28)
 
             Spacer()
         }

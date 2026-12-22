@@ -37,6 +37,10 @@ public final class NativeBridge {
     public static native String nativeStoreListChannelsJson(
         long storeHandle, long playlistId, String groupName, boolean favoritesOnly
     );
+    public static native String nativeStoreListChannelsFilteredJson(
+        long storeHandle, long playlistId, String groupName, boolean favoritesOnly,
+        String streamFilter, String searchQuery
+    );
     public static native String nativeStoreSearchChannelsJson(long storeHandle, String query, int limit);
     public static native String nativeStoreGetStreamsJson(long storeHandle, long channelId);
     public static native String nativeStoreListNowPlayingJson(long storeHandle, long playlistId, long nowTs);
@@ -60,6 +64,11 @@ public final class NativeBridge {
     public static native String nativeHlsIngestWithHdrJson(
         long hlsHandle, String manifestUrl, String manifestText, long maxBandwidthBps, String hdrPreference
     );
+    public static native String nativeHlsIngestWithOptionsJson(
+        long hlsHandle, String manifestUrl, String manifestText, long maxBandwidthBps,
+        int maxHeight, String hdrPreference
+    );
+    public static native String nativeHlsParseVariantsJson(String manifestUrl, String manifestText);
     public static native String nativeHlsParseSubtitlesJson(String manifestUrl, String manifestText);
     public static native void nativeHlsDestroy(long hlsHandle);
 
@@ -76,6 +85,7 @@ public final class NativeBridge {
         long sessionHandle, double bufferedMs, double dtSecs
     );
     public static native String nativeSessionStatsJson(long sessionHandle);
+    public static native String nativeSessionFormatStatsJson(long sessionHandle, String audioOutputMode);
     public static native String nativeSessionGetAudioTracksJson(long sessionHandle);
     public static native int nativeSessionSelectAudioTrack(long sessionHandle, int trackIndex);
     public static native String nativeSessionGetSubtitleTracksJson(long sessionHandle);
@@ -133,6 +143,18 @@ public final class NativeBridge {
     public static native String nativeLibraryListItemsJson(
         long storeHandle, String mediaKind, long shareId, boolean continueWatching, boolean favoritesOnly, int limit
     );
+    public static native String nativeLibrarySearchItemsJson(
+        long storeHandle, String query, int limit
+    );
+    public static native int nativeLibrarySetFavorite(
+        long storeHandle, long itemId, boolean isFavorite
+    );
+    public static native int nativeLibraryDeleteItem(
+        long storeHandle, long itemId
+    );
+    public static native int nativeLibraryClearItems(
+        long storeHandle, long shareId
+    );
     public static native int nativeLibraryUpdateProgress(
         long storeHandle, long itemId, long positionMs, long durationMs, int markWatched
     );
@@ -147,6 +169,18 @@ public final class NativeBridge {
     );
     public static native String nativeCollectionsListJson(long storeHandle);
     public static native String nativeCollectionsUpsertJson(long storeHandle, String collectionJson);
+    public static native int nativeCollectionsAddItem(
+        long storeHandle, long collectionId, String itemKind, long targetId
+    );
+    public static native int nativeCollectionsRemoveItem(
+        long storeHandle, long collectionId, String itemKind, long targetId
+    );
+    public static native String nativeCollectionsListItemsJson(
+        long storeHandle, long collectionId
+    );
+    public static native int nativeCollectionsDelete(
+        long storeHandle, long collectionId
+    );
     public static native int nativeParentalSetPin(long storeHandle, String pin);
     public static native boolean nativeParentalVerifyPin(long storeHandle, String pin);
     public static native String nativeSendToTvDiscoverPeersJson(int timeoutMs);
@@ -160,7 +194,7 @@ public final class NativeBridge {
     public static native String nativeEngineCapabilitiesJson();
 
     public static void main(String[] args) throws Exception {
-        // 1. Probe routing verification + HLS HDR variant & Subtitle Rendition selection
+        // 1. Probe routing + HLS Variant Discovery, Resolution Cap (Auto=0 vs 1080p vs 720p), HDR & Subtitles
         assert nativeProbeStream("http://x.test/live.ts", null, null) == 1;
         assert nativeProbeStream("https://x.test/index.m3u8", null, null) == 2;
         assert nativeProbeStream("https://x.test/live.flv", null, null) == 3;
@@ -170,21 +204,40 @@ public final class NativeBridge {
         assert hls != 0L;
         String masterHls = "#EXTM3U\n"
             + "#EXT-X-MEDIA:TYPE=SUBTITLES,GROUP-ID=\"subs\",NAME=\"Traditional Chinese\",LANGUAGE=\"zh\",DEFAULT=YES,URI=\"zh.m3u8\"\n"
+            + "#EXT-X-STREAM-INF:BANDWIDTH=2800000,RESOLUTION=1280x720,VIDEO-RANGE=SDR,CODECS=\"avc1.64001f,mp4a.40.2\",SUBTITLES=\"subs\"\n"
+            + "720p.m3u8\n"
+            + "#EXT-X-STREAM-INF:BANDWIDTH=5200000,RESOLUTION=1920x1080,VIDEO-RANGE=SDR,CODECS=\"avc1.640028,mp4a.40.2\",SUBTITLES=\"subs\"\n"
+            + "1080p.m3u8\n"
             + "#EXT-X-STREAM-INF:BANDWIDTH=6000000,RESOLUTION=3840x2160,VIDEO-RANGE=SDR,CODECS=\"hvc1.1.6.L150.B0,mp4a.40.2\",SUBTITLES=\"subs\"\n"
             + "sdr.m3u8\n"
             + "#EXT-X-STREAM-INF:BANDWIDTH=12000000,RESOLUTION=3840x2160,VIDEO-RANGE=PQ,CODECS=\"hvc1.2.4.L153.B0,ec-3\",SUBTITLES=\"subs\"\n"
             + "hdr10.m3u8\n";
-        String hdrVar = nativeHlsIngestWithHdrJson(hls, "https://x.test/master.m3u8", masterHls, 0L, "hdr10");
-        assert hdrVar.contains("hdr10.m3u8") && hdrVar.contains("\"videoRange\":\"PQ\"") : "Unexpected HLS HDR variant: " + hdrVar;
+
+        String variants = nativeHlsParseVariantsJson("https://x.test/master.m3u8", masterHls);
+        assert variants.contains("\"height\":2160") && variants.contains("\"height\":1080") && variants.contains("\"height\":720")
+            : "Unexpected HLS variants: " + variants;
+
+        String autoHdr = nativeHlsIngestWithOptionsJson(hls, "https://x.test/master.m3u8", masterHls, 0L, 0, "hdr10");
+        assert autoHdr.contains("hdr10.m3u8") && autoHdr.contains("\"videoRange\":\"PQ\"") : "Unexpected Auto HLS variant: " + autoHdr;
+
+        String cap1080 = nativeHlsIngestWithOptionsJson(hls, "https://x.test/master.m3u8", masterHls, 0L, 1080, "auto");
+        assert cap1080.contains("1080p.m3u8") && cap1080.contains("\"height\":1080") : "Unexpected 1080p capped variant: " + cap1080;
+
+        String cap720 = nativeHlsIngestWithOptionsJson(hls, "https://x.test/master.m3u8", masterHls, 0L, 720, "auto");
+        assert cap720.contains("720p.m3u8") && cap720.contains("\"height\":720") : "Unexpected 720p capped variant: " + cap720;
+
         String sdrVar = nativeHlsIngestWithHdrJson(hls, "https://x.test/master.m3u8", masterHls, 0L, "sdr");
         assert sdrVar.contains("sdr.m3u8") : "Unexpected HLS SDR variant: " + sdrVar;
         String subRends = nativeHlsParseSubtitlesJson("https://x.test/master.m3u8", masterHls);
         assert subRends.contains("https://x.test/zh.m3u8") : "Unexpected HLS subtitle renditions: " + subRends;
         nativeHlsDestroy(hls);
 
-        // 2. SQLite + FTS5 + Xtream + XMLTV EPG + Catch-up + Smart Route + Cast + MCP Server JNI roundtrip
+        // 2. SQLite + FTS5 + M3U8 Protocol Filter + Xtream + XMLTV EPG + Catch-up + Library Delete + MCP JNI roundtrip
         long store = nativeStoreOpenInMemory();
         assert store != 0L;
+
+        String defSt = nativeStoreGetSettingsJson(store);
+        assert defSt.contains("\"hlsMaxHeight\":0") && defSt.contains("\"sidebarWidth\":240") : "Unexpected defaults: " + defSt;
 
         String xtUrls = nativeXtreamApiUrlsJson("panel.hk:8080", "alice", "pw123");
         assert xtUrls.contains("player_api.php");
@@ -198,6 +251,15 @@ public final class NativeBridge {
             store, 0L, "HK Panel", "http://panel.hk:8080", "alice", "pw123", auth, cats, streams
         );
         assert imp.contains("\"maxConnections\":3") : "Unexpected import JSON: " + imp;
+
+        String m3u8Playlist = "#EXTM3U\n"
+            + "#EXTINF:-1 group-title=\"HK Free\",RTHK 32 HLS\n"
+            + "https://rthk.example.hk/live/32.m3u8\n";
+        nativeStoreImportPlaylistJson(store, 0L, "HK Free HLS", null, m3u8Playlist);
+
+        String filteredM3u8 = nativeStoreListChannelsFilteredJson(store, 0L, null, false, "m3u8", "RTHK");
+        assert filteredM3u8.contains("RTHK 32 HLS") && !filteredM3u8.contains("TVB News HD")
+            : "Unexpected filtered M3U8 channels: " + filteredM3u8;
 
         String ftsHits = nativeStoreSearchChannelsJson(store, "TVB", 20);
         assert ftsHits.contains("TVB News HD") : "Unexpected FTS5 hits: " + ftsHits;
@@ -216,14 +278,17 @@ public final class NativeBridge {
         String cu = nativeStoreResolveCatchupUrl(store, 1L, nowTs - 7200, nowTs - 3600, nowTs);
         assert cu != null && cu.contains("/timeshift/alice/pw123/60/") : "Unexpected catchup: " + cu;
 
-        // Verify persistent settings (decodeMode, backgroundPlayOffscreen, subtitles, IPv6/Proxy) & Smart Routing + Cast!
         String settings = nativeStoreUpdateSettingsJson(
             store,
             "{\"mcpEnabled\":true,\"defaultVolume\":0.65,\"hdrPreference\":\"hdr10\","
-            + "\"decodeMode\":\"software\",\"backgroundPlayOffscreen\":true,"
+            + "\"decodeMode\":\"software\",\"hlsMaxHeight\":720,\"sidebarWidth\":280,"
+            + "\"backgroundPlayOffscreen\":true,"
             + "\"subtitlesEnabled\":true,\"ipStackMode\":\"auto\",\"proxyMode\":\"smart\",\"proxyUrl\":\"http://127.0.0.1:8888\"}"
         );
-        assert settings.contains("\"mcpEnabled\":true") && settings.contains("\"decodeMode\":\"software\"")
+        assert settings.contains("\"mcpEnabled\":true")
+            && settings.contains("\"decodeMode\":\"software\"")
+            && settings.contains("\"hlsMaxHeight\":720")
+            && settings.contains("\"sidebarWidth\":280")
             && settings.contains("\"backgroundPlayOffscreen\":true") : "Bad settings: " + settings;
 
         String srSel = nativeSmartRouteSelectJson(store, 1L, 0, 0);
@@ -242,7 +307,11 @@ public final class NativeBridge {
         assert mcpPort > 0;
         String endpoint = nativeMcpEndpointUrl(mcp);
         assert endpoint.equals("http://127.0.0.1:" + mcpPort + "/mcp") : "Bad endpoint: " + endpoint;
-        nativeMcpUpdateStatusJson(mcp, "{\"isPlaying\":true,\"currentChannelName\":\"TVB News HD\",\"hdrFormat\":\"HDR10 · 1000 nits\"}");
+        nativeMcpUpdateStatusJson(
+            mcp,
+            "{\"isPlaying\":true,\"activeTab\":\"video\",\"currentChannelName\":\"TVB News HD\","
+            + "\"incomingCodec\":\"HEVC + AAC\",\"playbackFormat\":\"MediaCodec Surface 10-bit HDR10\"}"
+        );
 
         String stAfterMcp = nativeStoreGetSettingsJson(store);
         String mcpToken = "";
@@ -279,16 +348,38 @@ public final class NativeBridge {
             store, "{\"name\":\"NAS\",\"protocol\":\"webdav\",\"endpointUrl\":\"http://nas.local/dav\"}"
         );
         assert share.contains("\"protocol\":\"webdav\"") : "Bad share: " + share;
-        String mitem = nativeLibraryImportLocalPathJson(
+
+        String mitem1 = nativeLibraryImportLocalPathJson(
             store, "/nas/Blade.Runner.2049.2017.2160p.HDR10.TrueHD.mkv", null
         );
-        assert mitem.contains("Blade Runner 2049") : "Bad media item: " + mitem;
-        String mlist = nativeLibraryListItemsJson(store, null, 0L, false, false, 50);
-        assert mlist.contains("HDR10") : "Bad media list: " + mlist;
+        assert mitem1.contains("Blade Runner 2049") : "Bad media item: " + mitem1;
+        String mitem2 = nativeLibraryImportLocalPathJson(
+            store, "https://vod.example.com/Concert.2026.1080p.m3u8", "Concert HLS"
+        );
+        assert mitem2.contains("Concert HLS") : "Bad m3u8 media item: " + mitem2;
+
+        String searchItems = nativeLibrarySearchItemsJson(store, "Blade", 20);
+        assert searchItems.contains("Blade Runner 2049") : "Bad library search: " + searchItems;
+        assert nativeLibrarySetFavorite(store, 1L, true) == 0;
+
         String col = nativeCollectionsUpsertJson(
             store, "{\"name\":\"HDR Demos\",\"kind\":\"playlist\",\"shuffleEnabled\":true,\"loopMode\":\"all\"}"
         );
         assert col.contains("\"shuffleEnabled\":true") : "Bad collection: " + col;
+        assert nativeCollectionsAddItem(store, 1L, "media", 1L) == 0;
+        String colItems = nativeCollectionsListItemsJson(store, 1L);
+        assert colItems.contains("\"targetId\":1") : "Bad collection items: " + colItems;
+        assert nativeCollectionsRemoveItem(store, 1L, "media", 1L) == 0;
+
+        assert nativeLibraryDeleteItem(store, 1L) == 0;
+        String searchAfterDelete = nativeLibrarySearchItemsJson(store, "Blade", 20);
+        assert searchAfterDelete.equals("[]") : "Deleted item leaked in FTS5: " + searchAfterDelete;
+
+        assert nativeLibraryClearItems(store, 0L) == 1;
+        String listAfterClear = nativeLibraryListItemsJson(store, null, 0L, false, false, 50);
+        assert listAfterClear.equals("[]") : "Expected empty library after clear: " + listAfterClear;
+        assert nativeCollectionsDelete(store, 1L) == 0;
+
         assert nativeParentalSetPin(store, "2580") == 0;
         assert nativeParentalVerifyPin(store, "2580");
         assert !nativeParentalVerifyPin(store, "0000");
@@ -301,7 +392,7 @@ public final class NativeBridge {
 
         nativeStoreClose(store);
 
-        // 3. HTTP-FLV Push Session + Subtitle DirectByteBuffer Drain Verification
+        // 3. HTTP-FLV Push Session + Format Stats + Subtitle DirectByteBuffer Drain Verification
         long session = nativeSessionCreate("https://x.test/live.flv", 500.0);
         assert session != 0L;
 
@@ -316,6 +407,10 @@ public final class NativeBridge {
             0, 0, 0, 17
         };
         assert nativeSessionPush(session, flvBytes, 0, flvBytes.length) == 0;
+
+        String fmtStats = nativeSessionFormatStatsJson(session, "auto");
+        assert fmtStats.contains("\"incomingAudioCodec\":\"AAC-LC\"") && fmtStats.contains("\"playbackFormat\":")
+            : "Unexpected format stats JSON: " + fmtStats;
 
         assert nativeSessionRegisterExternalSubtitle(session, "Chinese SRT", "zh", "srt") == 0;
         String srt = "1\n00:00:02,000 --> 00:00:05,000\nBreaking News Live\n";
@@ -354,6 +449,6 @@ public final class NativeBridge {
         assert capsJson.contains("\"ac4Policy\"") : "Missing ac4Policy: " + capsJson;
         assert capsJson.contains("Symphonia") : "Missing Symphonia: " + capsJson;
 
-        System.out.println("All Ferrite Android JNI & DirectByteBuffer (including Subtitles, Smart Routing, Cast, and Capabilities) verifications passed!");
+        System.out.println("All Ferrite Android JNI & DirectByteBuffer (M3U8 Filters, Resolution Cap, Library Delete, Format Stats, Subtitles, Smart Routing, Cast, Capabilities) verifications passed!");
     }
 }

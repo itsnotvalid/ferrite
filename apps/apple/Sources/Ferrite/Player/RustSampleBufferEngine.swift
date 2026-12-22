@@ -25,11 +25,14 @@ public protocol RustSampleBufferEngineDelegate: AnyObject {
         subtitleTracks: [SubtitleTrackItem],
         selectedSubtitleTrackIndex: Int,
         activeSubtitleText: String,
+        incomingCodec: String,
+        playbackFormat: String,
         rate: Float,
         bufferedMs: Double,
         bitrateMbps: Double,
         stats: FerriteDemuxStats
     )
+    func rustEngineDidDiscoverHlsVariants(_ variants: [HlsVariantOption])
     func rustEngineRequiresFallback(reason: String)
     func rustEngineDidFail(message: String)
 }
@@ -67,6 +70,8 @@ public final class RustSampleBufferEngine: NSObject {
     private var ipStackMode: IpStackPreference = .auto
     private var proxyMode: ProxyModePreference = .off
     private var proxyURLString: String = ""
+    private var hlsMaxHeight: UInt32 = 0
+    private var audioOutputModeCode: String = "auto"
 
     private var offscreenVideoSuspended: Bool = false
     private var awaitingKeyframeAfterResume: Bool = false
@@ -184,6 +189,8 @@ public final class RustSampleBufferEngine: NSObject {
         proxyURL: String = "",
         subtitlesEnabled: Bool = true,
         subtitleDelayMs: Int = 0,
+        hlsMaxHeight: UInt32 = 0,
+        audioOutputMode: String = "auto",
         targetBufferMs: Double = 550.0
     ) {
         #if os(macOS) || os(iOS)
@@ -200,6 +207,8 @@ public final class RustSampleBufferEngine: NSObject {
             self.proxyURLString = proxyURL
             self.subtitlesEnabled = subtitlesEnabled
             self.subtitleDelayMs = Int64(subtitleDelayMs)
+            self.hlsMaxHeight = hlsMaxHeight
+            self.audioOutputModeCode = audioOutputMode
             self.rebuildURLSessionLocked(proxyMode: proxyMode, proxyURL: proxyURL)
 
             self.startTimestamp = CACurrentMediaTime()
@@ -248,6 +257,7 @@ public final class RustSampleBufferEngine: NSObject {
                     userAgent: userAgent,
                     referer: referer,
                     hdrPreferenceCode: hdrPreference.code,
+                    maxHeight: hlsMaxHeight,
                     proxyMode: proxyMode,
                     proxyURL: proxyURL
                 )
@@ -431,6 +441,7 @@ public final class RustSampleBufferEngine: NSObject {
         userAgent: String?,
         referer: String?,
         hdrPreferenceCode: String,
+        maxHeight: UInt32,
         proxyMode: ProxyModePreference,
         proxyURL: String
     ) {
@@ -503,10 +514,27 @@ public final class RustSampleBufferEngine: NSObject {
                         }
                     }
 
+                    if mText.contains("#EXT-X-STREAM-INF:") {
+                        let varPtr = currentManifestURL.absoluteString.withCString { uCStr in
+                            mText.withCString { tCStr in
+                                ferrite_hls_parse_variants_json(uCStr, tCStr)
+                            }
+                        }
+                        if let varPtr {
+                            let varJson = String(cString: varPtr)
+                            ferrite_string_free(varPtr)
+                            if let opts = try? JSONDecoder().decode([HlsVariantOption].self, from: Data(varJson.utf8)), !opts.isEmpty {
+                                DispatchQueue.main.async { [weak self] in
+                                    self?.delegate?.rustEngineDidDiscoverHlsVariants(opts)
+                                }
+                            }
+                        }
+                    }
+
                     let rawPtr = currentManifestURL.absoluteString.withCString { uCStr in
                         mText.withCString { tCStr in
                             hdrPreferenceCode.withCString { hdrCStr in
-                                ferrite_hls_session_ingest_with_hdr_json(hlsHandle, uCStr, tCStr, 0, hdrCStr)
+                                ferrite_hls_session_ingest_with_options_json(hlsHandle, uCStr, tCStr, 0, maxHeight, hdrCStr)
                             }
                         }
                     }
@@ -660,8 +688,18 @@ public final class RustSampleBufferEngine: NSObject {
         var selectedAudioIdx = 0
         var subtitleTracks: [SubtitleTrackItem] = []
         var selectedSubIdx = -1
+        var incomingCodecStr = "—"
+        var playbackFormatStr = "—"
 
         if let h = sessionHandle {
+            if let fPtr = audioOutputModeCode.withCString({ ferrite_media_session_format_stats_json(h, $0) }) {
+                let raw = String(cString: fPtr)
+                ferrite_string_free(fPtr)
+                if let tel = try? JSONDecoder().decode(StreamFormatStatsRecord.self, from: Data(raw.utf8)) {
+                    incomingCodecStr = tel.incomingCodec
+                    playbackFormatStr = tel.playbackFormat
+                }
+            }
             stats = ferrite_media_session_stats(h)
             if let tPtr = ferrite_media_session_audio_tracks_json(h) {
                 let raw = String(cString: tPtr)
@@ -688,6 +726,14 @@ public final class RustSampleBufferEngine: NSObject {
             }
         } else if let u = udpSessionHandle {
             stats = ferrite_udp_session_stats(u)
+            if let fPtr = audioOutputModeCode.withCString({ ferrite_udp_session_format_stats_json(u, $0) }) {
+                let raw = String(cString: fPtr)
+                ferrite_string_free(fPtr)
+                if let tel = try? JSONDecoder().decode(StreamFormatStatsRecord.self, from: Data(raw.utf8)) {
+                    incomingCodecStr = tel.incomingCodec
+                    playbackFormatStr = tel.playbackFormat
+                }
+            }
             if let tPtr = ferrite_udp_session_audio_tracks_json(u) {
                 let raw = String(cString: tPtr)
                 ferrite_string_free(tPtr)
@@ -779,6 +825,8 @@ public final class RustSampleBufferEngine: NSObject {
                 subtitleTracks: subtitleTracks,
                 selectedSubtitleTrackIndex: selectedSubIdx,
                 activeSubtitleText: activeCaption,
+                incomingCodec: incomingCodecStr,
+                playbackFormat: playbackFormatStr,
                 rate: activeRate,
                 bufferedMs: bufferedMs,
                 bitrateMbps: mbps,
@@ -1024,6 +1072,8 @@ extension RustSampleBufferEngine: URLSessionDataDelegate {
             let currentPURL = proxyURLString
             let currentSubs = subtitlesEnabled
             let currentSubDelay = Int(subtitleDelayMs)
+            let currentMaxH = hlsMaxHeight
+            let currentAudMode = audioOutputModeCode
             completionHandler(.cancel)
             if let url = response.url ?? originalReq?.url {
                 start(
@@ -1037,7 +1087,9 @@ extension RustSampleBufferEngine: URLSessionDataDelegate {
                     proxyMode: currentPMode,
                     proxyURL: currentPURL,
                     subtitlesEnabled: currentSubs,
-                    subtitleDelayMs: currentSubDelay
+                    subtitleDelayMs: currentSubDelay,
+                    hlsMaxHeight: currentMaxH,
+                    audioOutputMode: currentAudMode
                 )
             }
             return

@@ -2,6 +2,7 @@
 // Copyright (c) 2026 James Ng
 
 import AVFoundation
+import CFerrite
 import Combine
 import CoreMedia
 import Foundation
@@ -22,6 +23,10 @@ public struct AVPlayerTelemetrySnapshot: Sendable {
     public var bufferedMs: Double = 0
     public var droppedFrames: Int = 0
     public var playbackRate: Float = 1.0
+    public var currentPositionSec: Double = 0
+    public var durationSec: Double = 0
+    public var incomingCodec: String = "—"
+    public var playbackFormat: String = "—"
 }
 
 public protocol AVPlayerFallbackEngineDelegate: AnyObject {
@@ -34,6 +39,7 @@ public protocol AVPlayerFallbackEngineDelegate: AnyObject {
         subtitles: [SubtitleTrackItem],
         selectedSubtitle: Int
     )
+    func avPlayerDidDiscoverHlsVariants(_ variants: [HlsVariantOption])
     func avPlayerDidFinishPlaying()
     func avPlayerDidFail(message: String)
 }
@@ -50,6 +56,9 @@ public final class AVPlayerFallbackEngine {
     private var cachedSnapshot = AVPlayerTelemetrySnapshot()
     private var cachedAudioOptions: [AVMediaSelectionOption] = []
     private var cachedSubtitleOptions: [AVMediaSelectionOption] = []
+    private var desiredPlaybackSpeed: Float = 1.0
+    private var desiredMaxHeight: Int = 0
+    private var variantFetchTask: Task<Void, Never>?
 
     public init() {
         player.automaticallyWaitsToMinimizeStalling = true
@@ -68,6 +77,49 @@ public final class AVPlayerFallbackEngine {
     public func currentTimeSeconds() -> Double {
         let t = player.currentTime().seconds
         return (t.isFinite && t >= 0) ? t : 0
+    }
+
+    public func durationSeconds() -> Double {
+        guard let item = player.currentItem else { return 0 }
+        let d = item.duration.seconds
+        return (d.isFinite && d > 0) ? d : 0
+    }
+
+    public func seek(toSeconds seconds: Double) {
+        guard player.currentItem != nil else { return }
+        let clamped = max(0.0, seconds)
+        let target = CMTime(seconds: clamped, preferredTimescale: 1000)
+        player.seek(to: target, toleranceBefore: .zero, toleranceAfter: .zero)
+    }
+
+    public func skip(bySeconds delta: Double) {
+        let dur = durationSeconds()
+        let next = currentTimeSeconds() + delta
+        let target = dur > 0 ? min(dur, max(0.0, next)) : max(0.0, next)
+        seek(toSeconds: target)
+    }
+
+    public func setPlaybackSpeed(_ speed: Float) {
+        desiredPlaybackSpeed = max(0.25, min(4.0, speed))
+        if player.timeControlStatus == .playing || player.rate > 0 {
+            player.rate = desiredPlaybackSpeed
+        }
+    }
+
+    public func setMaxResolutionHeight(_ maxHeight: Int) {
+        desiredMaxHeight = max(0, maxHeight)
+        guard let item = player.currentItem else { return }
+        applyPreferredMaxResolution(to: item, maxHeight: desiredMaxHeight)
+    }
+
+    private func applyPreferredMaxResolution(to item: AVPlayerItem, maxHeight: Int) {
+        if maxHeight <= 0 {
+            item.preferredMaximumResolution = .zero
+        } else {
+            let h = CGFloat(maxHeight)
+            let w = (h * 16.0 / 9.0).rounded()
+            item.preferredMaximumResolution = CGSize(width: w, height: h)
+        }
     }
 
     public func selectAudioTrack(index: Int) {
@@ -185,11 +237,16 @@ public final class AVPlayerFallbackEngine {
         subtitleFontFamily: String = "system",
         subtitleBold: Bool = true,
         subtitleScale: Float = 1.0,
-        subtitleBgOpacity: Float = 0.68
+        subtitleBgOpacity: Float = 0.68,
+        initialSeekMs: Int64 = 0,
+        playbackSpeed: Float = 1.0,
+        maxResolutionHeight: Int = 0
     ) {
         stop()
         startTimestamp = CACurrentMediaTime()
         cachedSnapshot = AVPlayerTelemetrySnapshot()
+        desiredPlaybackSpeed = max(0.25, min(4.0, playbackSpeed))
+        desiredMaxHeight = max(0, maxResolutionHeight)
 
         var headers: [String: String] = [:]
         headers["User-Agent"] = (userAgent?.isEmpty == false) ? userAgent! : FerritePlatform.defaultUserAgent
@@ -204,6 +261,8 @@ public final class AVPlayerFallbackEngine {
         let item = AVPlayerItem(asset: asset)
         item.preferredForwardBufferDuration = 2.0
         item.appliesPerFrameHDRDisplayMetadata = true
+        applyPreferredMaxResolution(to: item, maxHeight: desiredMaxHeight)
+        discoverM3u8VariantsIfApplicable(url: url, headers: headers)
 
         item.publisher(for: \.status)
             .receive(on: DispatchQueue.main)
@@ -230,6 +289,13 @@ public final class AVPlayerFallbackEngine {
                         subtitlesEnabled: subtitlesEnabled,
                         preferredSubtitleLanguage: preferredSubtitleLanguage
                     )
+                    if initialSeekMs > 1000 {
+                        let seekTarget = CMTime(value: initialSeekMs, timescale: 1000)
+                        self.player.seek(to: seekTarget, toleranceBefore: .zero, toleranceAfter: .zero)
+                    }
+                    if abs(self.desiredPlaybackSpeed - 1.0) > 0.01 {
+                        self.player.rate = self.desiredPlaybackSpeed
+                    }
                     self.delegate?.avPlayerDidBecomeReady(startupMs: elapsedMs, width: w, height: h)
                     self.emitLiveTelemetry(for: item)
                 case .failed:
@@ -262,7 +328,7 @@ public final class AVPlayerFallbackEngine {
             .store(in: &cancellables)
 
         player.replaceCurrentItem(with: item)
-        player.play()
+        player.playImmediately(atRate: desiredPlaybackSpeed)
 
         telemetryTimer = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] _ in
             guard let self, let current = self.player.currentItem else { return }
@@ -405,9 +471,39 @@ public final class AVPlayerFallbackEngine {
             snap.height = UInt32(size.height)
         }
         snap.playbackRate = player.rate
+        let nowSec = currentTimeSeconds()
+        snap.currentPositionSec = nowSec
+        snap.durationSec = durationSeconds()
+
+        let vCodec = (snap.videoCodec.isEmpty || snap.videoCodec == "Apple AVPlayer") ? "" : snap.videoCodec
+        let aCodec = snap.audioCodec
+        if !vCodec.isEmpty && !aCodec.isEmpty {
+            snap.incomingCodec = "\(vCodec) + \(aCodec)"
+        } else if !vCodec.isEmpty {
+            snap.incomingCodec = vCodec
+        } else if !aCodec.isEmpty {
+            snap.incomingCodec = aCodec
+        }
+
+        var fmtParts: [String] = []
+        if snap.width > 0 && snap.height > 0 {
+            let pix = snap.bitDepth >= 10 ? "P010 10-bit" : "NV12 8-bit"
+            let gamut = !snap.hdrBadge.isEmpty ? "BT.2020 \(snap.hdrBadge)" : "BT.709 SDR"
+            fmtParts.append("\(pix) \(gamut)")
+        }
+        if !snap.audioChannels.isEmpty || snap.audioSampleRateHz > 0 {
+            var aud = "PCM"
+            if !snap.audioChannels.isEmpty { aud += " \(snap.audioChannels)" }
+            if snap.audioSampleRateHz > 0 {
+                aud += String(format: " %.1fkHz", Double(snap.audioSampleRateHz) / 1000.0)
+            }
+            fmtParts.append(aud)
+        }
+        if !fmtParts.isEmpty {
+            snap.playbackFormat = fmtParts.joined(separator: " · ")
+        }
 
         // Compute forward buffer in milliseconds from loadedTimeRanges
-        let nowSec = currentTimeSeconds()
         var bufferedSec = 0.0
         for value in item.loadedTimeRanges {
             let range = value.timeRangeValue
@@ -480,11 +576,43 @@ public final class AVPlayerFallbackEngine {
         }
     }
 
+    private func discoverM3u8VariantsIfApplicable(url: URL, headers: [String: String]) {
+        variantFetchTask?.cancel()
+        let lower = url.absoluteString.lowercased()
+        guard lower.contains(".m3u8") || lower.contains("format=m3u8") || lower.contains("output=hls") else {
+            return
+        }
+        variantFetchTask = Task.detached(priority: .utility) { [weak self] in
+            var req = URLRequest(url: url)
+            req.timeoutInterval = 8
+            for (k, v) in headers {
+                req.setValue(v, forHTTPHeaderField: k)
+            }
+            guard let (data, _) = try? await URLSession.shared.data(for: req),
+                  let text = String(data: data, encoding: .utf8),
+                  text.contains("#EXT-X-STREAM-INF:")
+            else { return }
+            let ptr = url.absoluteString.withCString { uCStr in
+                text.withCString { tCStr in
+                    ferrite_hls_parse_variants_json(uCStr, tCStr)
+                }
+            }
+            guard let ptr else { return }
+            let raw = String(cString: ptr)
+            ferrite_string_free(ptr)
+            if let opts = try? JSONDecoder().decode([HlsVariantOption].self, from: Data(raw.utf8)), !opts.isEmpty {
+                await MainActor.run { [weak self] in
+                    self?.delegate?.avPlayerDidDiscoverHlsVariants(opts)
+                }
+            }
+        }
+    }
+
     public func setPaused(_ paused: Bool) {
         if paused {
             player.pause()
         } else {
-            player.play()
+            player.playImmediately(atRate: desiredPlaybackSpeed)
         }
     }
 
@@ -493,6 +621,8 @@ public final class AVPlayerFallbackEngine {
     }
 
     public func stop() {
+        variantFetchTask?.cancel()
+        variantFetchTask = nil
         telemetryTimer?.invalidate()
         telemetryTimer = nil
         cancellables.removeAll()

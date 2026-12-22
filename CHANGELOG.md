@@ -12,6 +12,39 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) pair
 
 ---
 
+## [v0.3.0-pre.4] — 2026-12-22 (Pre-release)
+
+**Tag:** `v0.3.0-pre.4` · **Compare:** [`v0.3.0-pre.3...v0.3.0-pre.4`](https://github.com/ngjames/ferrite/compare/v0.3.0-pre.3...v0.3.0-pre.4)
+
+Platform-native Human Interface Guidelines UI revamp (**Apple Liquid Glass**, **Windows WinUI 3 / Fluent 2**, **Android Material Design 3 Expressive**, **Linux GTK 4 Adwaita**), dedicated **Video** playback tab with full VOD transport controls, M3U8 filter chips & variant resolution control (`Auto` default), Media Library single/bulk deletion, resizable sidebars, responsive width-clamped Settings (`960×600` desktop minimum window size), explicit **Full Screen / Exit Full Screen** controls, compact line-wrapping local **Playback Statistics** (`Incoming Codec` + `Playback Format`, strictly 100% local on-device stream inspection with zero user statistics collection), and expanded cross-platform unit & integration test suites.
+
+### Release Highlights
+
+#### Platform-Specific HIG UI Revamp
+- **Apple (`macOS 14+`, `iOS/iPadOS 17+`, `tvOS 17+` — Liquid Glass Design)**: Added `LiquidGlassDesign.swift` with native Xcode 16+ `.glassEffect` / `GlassEffectContainer` support (`#if compiler(>=6.2)`) and multi-layer refractive material + specular highlight fallbacks on macOS 14 / iOS 17 / tvOS 17; redesigned workspace navigation, floating VOD transport bar, filter pills, and grouped Preferences cards to follow Apple Human Interface Guidelines.
+- **Windows (`Windows 10 / 11` `x86_64` & `ARM64` — WinUI 3 / Fluent 2)**: Enabled DWM Mica backdrop (`DWMWA_SYSTEMBACKDROP_TYPE`) and Windows 11 rounded corners (`DWMWA_WINDOW_CORNER_PREFERENCE`), Fluent 2 elevation tokens (`WinThemePalette`), `3px` active navigation pill indicators, rounded cards and toggle switches, native `GetOpenFileNameW` file picker (including `.m3u8`/`.m3u`), and Segoe UI Variable typography.
+- **Android & Android TV (`API 26–35` — Material Design 3 Expressive)**: Rebuilt `MainActivity.kt` around Material 3 Expressive dynamic tonal containers (`system_accent1_*` / `system_neutral*` on Android 12+ with curated Dark Cinema, AMOLED Black, and Light palettes), `28dp`/`20dp`/stadium pill geometry, `OvershootInterpolator` spring transitions, and an embedded 7-tab workspace (`Live TV`, `Video`, `Library`, `TV Guide`, `Shares`, `Plugins`, `Settings`).
+- **Linux (`Wayland` & `X11` — GTK 4 Adwaita Parity)**: Upgraded `gtk_ui.rs` and `gst_media.rs` with dual `GtkPaned` splitters, 7-tab workspace parity, inline `gtk4paintablesink` binding for `playbin3`/`playbin` VOD playback, and a GTK `< 4.12` CSS loader fallback (`gtk_css_provider_load_from_data` when `gtk_css_provider_load_from_string` is absent).
+
+#### Added
+- **Dedicated `Video` Tab & Full VOD Playback Controls (All Platforms)**: Separated file, Media Library, network share, catch-up archive, and Send-to-TV video playback out of `Live TV` into a dedicated **Video** workspace tab equipped with an interactive timeline seek scrubber, elapsed/total duration clock, `-10s` / `+10s` skip controls, playback speed selector (`0.5×`–`2.0×`), Play/Pause, Stop, audio/subtitle selectors, M3U8 resolution picker, and automatic watch-progress persistence.
+- **M3U8 / HLS Variant Resolution Control (`Auto` Default)**: Added `HlsResolutionOption`, `list_hls_resolutions`, and `select_best_variant_with_options` in `ferrite-media`, persisted `hlsMaxHeight` (`0` = `Auto` default, plus discovered stream rungs / `2160p`, `1440p`, `1080p`, `720p`, `480p`, `360p`) in `CatalogStore` (`AppSettings`), exposed `ferrite_hls_parse_variants_json` and `ferrite_hls_session_ingest_with_options_json` across C-ABI and JNI, wired Media3 `TrackSelectionParameters` on Android and `AVPlayerItem.preferredMaximumResolution` on Apple, and added MCP `playback_set_hls_resolution`.
+- **M3U8 Filter Chips & VFS `.m3u8` Recognition**: Added `PLAYLIST_EXTENSIONS` (`m3u`, `m3u8`) in `ferrite-media/src/containers.rs`, VFS `.m3u8`/`.m3u` indexing in `ferrite-core/src/vfs.rs`, `classify_stream_protocol` + `matches_stream_protocol_filter` + `CatalogStore::list_channels_filtered` (`ferrite_store_list_channels_filtered_json` / `nativeStoreListChannelsFilteredJson`), file-picker `.m3u8` filters, and `All` / `M3U8` / `TS` / `UDP` / `Catch-up` filter chips across Live TV and Library views.
+- **Media Library Delete & Clear Options**: Added `delete_media_item` (single item delete), `clear_media_items` (bulk clear all or per-share), and `remove_collection_item` across `ferrite-core`, C-ABI, JNI, MCP (`library_delete_item`, `library_clear_items`), and all platform Library/Share UIs.
+- **Resizable Sidebars**: Added draggable sidebar/rail splitters clamped to `160..=520 px` (`240 px` default) and persisted via `sidebarWidth` across sessions on macOS, iPadOS, Windows, Linux (`GtkPaned`), and Android tablets/landscape.
+- **Incoming Codec & Playback Format in Compact Statistics Pane (Zero User Data Collection)**: Added `StreamFormatStats` (`describe_stream_and_playback_formats`, `TsMediaSession::format_stats`, `ferrite_media_session_format_stats_json`, `nativeSessionFormatStatsJson`) surfacing live **Incoming Codec** (video + audio stream codecs) and **Playback Format** (decoded pixel/HDR surface + PCM/IEC 61937 audio output format) purely locally in memory—with zero user analytics or data collection.
+
+#### Fixed
+- **Compact, Content-Hugging, Line-Wrapping Playback Statistics Overlay**: Replaced full-width / rigid statistics overlays (including Linux's `100%`-width `stage_col` label) with a compact top-right floating overlay (`<= 316–345 px` / `<= 44` columns) that hugs its content and wraps long codec/format descriptors cleanly without occluding the video frame.
+- **Responsive Width-Clamped Settings & `960×600` Minimum Desktop Window Size**: Clamped and centered Settings/Preferences views (`<= 740–920 px`) so controls no longer stretch across `100%` of ultrawide windows or cram into narrow sidebars, and enforced a `960×600` minimum window size across macOS (`FerriteApp.swift`), Windows (`WM_GETMINMAXINFO`), and Linux (`gtk_widget_set_size_request`).
+- **Explicit `Full Screen` & `Exit Full Screen` Controls**: Decoupled player chrome fullscreen from OS/window-manager maximize/fullscreen events (`NSWindow.didEnterFullScreenNotification` on macOS, `notify::fullscreened` on Linux) and provided explicit **Full Screen** and floating **Exit Full Screen** buttons across all platforms.
+- **HLS Variant & FTS5 Consistency Fixes**: Fixed VP9 Profile 2 (`vp09`) HDR10 variant eligibility and audio-only variant exclusion in `ferrite-media/src/hls.rs`; purged `media_items_fts` and `collection_items` rows on media/share deletion in `ferrite-core/src/library.rs`; added `#KODIPROP` and Kodi pipe-header (`|User-Agent=...&Referer=...`) parsing in `playlist.rs`; and preserved primary SONAME `dlerror()` diagnostics in `apps/linux/src/dl.rs`.
+
+#### Tests
+- Added `crates/ferrite-core/tests/ui_revamp_and_vod_integration_tests.rs` and `crates/ferrite-media/tests/hls_resolution_and_format_stats_tests.rs`, expanded `apps/windows/src/state.rs`, `apps/linux/src/{dl,gst_media,gtk_ui}.rs`, `crates/ferrite-ffi/tests/c_abi_smoke.c`, `crates/ferrite-ffi/tests/NativeBridge.java`, `apps/apple/Tests/FerriteSecurityTests/SecurityAuditTests.swift`, and `apps/android/app/src/test/java/io/ngjames/ferrite/SecurityAuditTests.kt`.
+
+---
+
 ## [v0.3.0-pre.3] — 2026-12-22 (Pre-release)
 
 **Tag:** `v0.3.0-pre.3` · **Compare:** [`v0.3.0-pre.2...v0.3.0-pre.3`](https://github.com/ngjames/ferrite/compare/v0.3.0-pre.2...v0.3.0-pre.3)

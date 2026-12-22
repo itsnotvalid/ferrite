@@ -90,13 +90,27 @@ pub fn is_supported_media_file(name_or_url: &str) -> bool {
     matches!(
         ext.to_ascii_lowercase().as_str(),
         "3gp" | "3g2" | "asf" | "av1" | "avi" | "divx" | "dvr-ms" | "flv" | "h264" | "h265"
-            | "h266" | "hevc" | "img" | "iso" | "m2ts" | "m4v" | "mkv" | "mov" | "mp4" | "mpeg"
-            | "mpg" | "mts" | "mxf" | "ogm" | "ogv" | "rmvb" | "strm" | "strmlnk" | "ts" | "vc1"
-            | "vob" | "vp8" | "vp9" | "vvc" | "webm" | "wmv" | "wtv" | "aac" | "ac3" | "ac4"
-            | "aif" | "aiff" | "alac" | "dts" | "dtshd" | "eac3" | "ec3" | "flac" | "m4a" | "mka"
-            | "mp2" | "mp3" | "oga" | "ogg" | "opus" | "pcm" | "thd" | "truehd" | "tta" | "wav"
-            | "wma"
+            | "h266" | "hevc" | "img" | "iso" | "m2ts" | "m3u" | "m3u8" | "m4v" | "mkv" | "mov"
+            | "mp4" | "mpeg" | "mpg" | "mts" | "mxf" | "ogm" | "ogv" | "rmvb" | "strm"
+            | "strmlnk" | "ts" | "vc1" | "vob" | "vp8" | "vp9" | "vvc" | "webm" | "wmv" | "wtv"
+            | "aac" | "ac3" | "ac4" | "aif" | "aiff" | "alac" | "dts" | "dtshd" | "eac3" | "ec3"
+            | "flac" | "m4a" | "mka" | "mp2" | "mp3" | "oga" | "ogg" | "opus" | "pcm" | "thd"
+            | "truehd" | "tta" | "wav" | "wma"
     )
+}
+
+pub fn is_m3u_playlist_file(name_or_url: &str) -> bool {
+    let clean = name_or_url
+        .split('#')
+        .next()
+        .unwrap_or(name_or_url)
+        .split('?')
+        .next()
+        .unwrap_or(name_or_url);
+    let Some((_, ext)) = clean.rsplit_once('.') else {
+        return false;
+    };
+    matches!(ext.to_ascii_lowercase().as_str(), "m3u" | "m3u8")
 }
 
 fn is_sidecar_subtitle(name: &str) -> bool {

@@ -13,7 +13,7 @@ public struct ImportPlaylistSheet: View {
     public let viewModel: AppViewModel
 
     private enum ImportTab: String, CaseIterable, Identifiable {
-        case url = "M3U URL"
+        case url = "M3U / M3U8 URL"
         case xtream = "Xtream Codes"
         #if !os(tvOS)
         case paste = "Paste Text"
@@ -41,9 +41,19 @@ public struct ImportPlaylistSheet: View {
         self.viewModel = viewModel
     }
 
+    public static var m3u8AllowedContentTypes: [UTType] {
+        var types: [UTType] = [.m3uPlaylist, .plainText, .data]
+        for ext in ["m3u8", "m3u", "txt", "pls"] {
+            if let ut = UTType(filenameExtension: ext), !types.contains(ut) {
+                types.insert(ut, at: 0)
+            }
+        }
+        return types
+    }
+
     public var body: some View {
         VStack(alignment: .leading, spacing: 16) {
-            Text("Add IPTV Source")
+            Text("Add IPTV / M3U8 Source")
                 .font(.title3.weight(.semibold))
 
             Picker("Import Mode", selection: $activeTab) {
@@ -55,7 +65,7 @@ public struct ImportPlaylistSheet: View {
             .labelsHidden()
 
             if activeTab != .lan {
-                TextField("Source Name (e.g. Living Room IPTV)", text: $playlistName)
+                TextField("Source Name (e.g. Living Room M3U8)", text: $playlistName)
                     .ferriteRoundedTextField()
             }
 
@@ -68,12 +78,16 @@ public struct ImportPlaylistSheet: View {
                     .ferriteRoundedTextField()
 
                 #if os(macOS)
-                Button("Choose Local .m3u / .m3u8 / .txt File…") {
+                Button {
                     pickLocalFileMacOS()
+                } label: {
+                    Label("Choose Local .m3u8 / .m3u / .txt File…", systemImage: "doc.badge.plus")
                 }
                 #elseif os(iOS)
-                Button("Import .m3u / .m3u8 / .txt from Files…") {
+                Button {
                     isShowingFileImporter = true
+                } label: {
+                    Label("Import .m3u8 / .m3u / .txt from Files…", systemImage: "doc.badge.plus")
                 }
                 #endif
 
@@ -88,7 +102,7 @@ public struct ImportPlaylistSheet: View {
                         .ferriteRoundedTextField()
                 }
 
-                Text("Automatically imports live categories, dual MPEG-TS + HLS lines, connection limits, catch-up archive rules, and XMLTV guide.")
+                Text("Automatically imports live categories, dual MPEG-TS + HLS (.m3u8) lines, connection limits, catch-up archive rules, and XMLTV guide.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
 
@@ -98,14 +112,14 @@ public struct ImportPlaylistSheet: View {
                     .font(.system(.caption, design: .monospaced))
                     .frame(minHeight: 150)
                     .overlay(
-                        RoundedRectangle(cornerRadius: 6)
+                        RoundedRectangle(cornerRadius: 8, style: .continuous)
                             .strokeBorder(.quaternary, lineWidth: 1)
                     )
             #endif
 
             case .lan:
                 VStack(alignment: .leading, spacing: 10) {
-                    Text("Send Playlists from Phone or Computer")
+                    Text("Send M3U8 Playlists from Phone or Computer")
                         .font(.headline)
                     Text("Open this address in Safari or Chrome on any device connected to the same Wi-Fi network:")
                         .font(.caption)
@@ -116,7 +130,7 @@ public struct ImportPlaylistSheet: View {
                             .font(.system(.title3, design: .monospaced).weight(.bold))
                             .foregroundStyle(Color.accentColor)
                             .padding(10)
-                            .background(.quaternary, in: RoundedRectangle(cornerRadius: 8))
+                            .background(.quaternary, in: RoundedRectangle(cornerRadius: 10, style: .continuous))
                     } else {
                         Text("Starting LAN web receiver…")
                             .font(.caption)
@@ -151,18 +165,19 @@ public struct ImportPlaylistSheet: View {
                     #if !os(tvOS)
                     .keyboardShortcut(.defaultAction)
                     #endif
+                    .buttonStyle(.borderedProminent)
                     .disabled(isImporting || !canSubmit)
                 }
             }
         }
-        .padding(20)
+        .padding(22)
         #if os(macOS)
         .frame(width: 540)
         #endif
         #if os(iOS)
         .fileImporter(
             isPresented: $isShowingFileImporter,
-            allowedContentTypes: [.m3uPlaylist, .plainText, .data],
+            allowedContentTypes: Self.m3u8AllowedContentTypes,
             allowsMultipleSelection: false
         ) { result in
             if case .success(let urls) = result, let fileURL = urls.first {
@@ -201,7 +216,7 @@ public struct ImportPlaylistSheet: View {
 
         switch activeTab {
         case .url:
-            let resolvedName = trimmedName.isEmpty ? "M3U Playlist" : trimmedName
+            let resolvedName = trimmedName.isEmpty ? "M3U8 Playlist" : trimmedName
             let extraEPG = optionalEPGURL.trimmingCharacters(in: .whitespacesAndNewlines)
             isImporting = true
             Task {
@@ -246,10 +261,16 @@ public struct ImportPlaylistSheet: View {
         let name = playlistName.isEmpty
             ? fileURL.deletingPathExtension().lastPathComponent
             : playlistName
-        viewModel.importFromText(name: name, rawText: text)
-        let extraEPG = optionalEPGURL.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !extraEPG.isEmpty {
-            Task { await viewModel.syncEPGURLs([extraEPG]) }
+        // If this is a single HLS Media/Master stream manifest (#EXT-X-TARGETDURATION or #EXT-X-STREAM-INF),
+        // play it directly in the dedicated Video tab; otherwise import the channel lineup into Live TV!
+        if text.contains("#EXT-X-TARGETDURATION") || text.contains("#EXT-X-STREAM-INF") {
+            viewModel.playDirectVideoStream(url: fileURL.path, title: name)
+        } else {
+            viewModel.importFromText(name: name, rawText: text)
+            let extraEPG = optionalEPGURL.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !extraEPG.isEmpty {
+                Task { await viewModel.syncEPGURLs([extraEPG]) }
+            }
         }
         dismiss()
     }
@@ -259,7 +280,7 @@ public struct ImportPlaylistSheet: View {
         let panel = NSOpenPanel()
         panel.allowsMultipleSelection = false
         panel.canChooseDirectories = false
-        panel.allowedContentTypes = [.m3uPlaylist, .plainText, .item]
+        panel.allowedContentTypes = Self.m3u8AllowedContentTypes
         if panel.runModal() == .OK, let fileURL = panel.url {
             importLocalFileURL(fileURL)
         }
