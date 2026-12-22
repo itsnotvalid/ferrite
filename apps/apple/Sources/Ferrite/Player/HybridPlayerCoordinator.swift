@@ -743,7 +743,12 @@ public final class HybridPlayerCoordinator: Identifiable {
         let avTransportBlocked = !url.isFileURL
             && (activeViaProxy || ipStackPreference == .ipv4Only || ipStackPreference == .ipv6Only)
 
-        if (isVodPlayback || url.isFileURL || enginePreference == .forceAVPlayer || enginePreference == .mpv)
+        let isRustNativeStream = probeCode == FERRITE_ROUTE_RUST_HLS
+            || probeCode == FERRITE_ROUTE_RUST_MPEG_TS
+            || probeCode == FERRITE_ROUTE_RUST_FLV
+            || probeCode == FERRITE_ROUTE_RUST_UDP_RTP
+
+        if (url.isFileURL || enginePreference == .forceAVPlayer || enginePreference == .mpv || (isVodPlayback && !isRustNativeStream && enginePreference != .forceRust))
             && probeCode != FERRITE_ROUTE_RUST_UDP_RTP
             && probeCode != FERRITE_ROUTE_RUST_FLV
         {
@@ -753,7 +758,7 @@ public final class HybridPlayerCoordinator: Identifiable {
                 isPlaying = false
                 return
             }
-            let rsn = url.isFileURL ? "local_media_direct" : (enginePreference == .mpv ? "mpv_fallback_avplayer" : "forced_by_user")
+            let rsn = url.isFileURL ? "local_media_direct" : (enginePreference == .mpv ? "mpv_fallback_avplayer" : (isVodPlayback && !isRustNativeStream ? "vod_container_direct" : "forced_by_user"))
             launchAVPlayer(url: url, userAgent: userAgent, referer: referer, reason: rsn)
             return
         }
@@ -837,7 +842,7 @@ public final class HybridPlayerCoordinator: Identifiable {
         guard canFallbackToAVPlayer else { return }
 
         watchdogTask = Task { [weak self] in
-            try? await Task.sleep(nanoseconds: 3_500_000_000)
+            try? await Task.sleep(nanoseconds: 10_000_000_000)
             guard !Task.isCancelled, let self else { return }
             if self.diagnostics.activeEngine == .rustSampleBuffer && self.diagnostics.startupLatencyMs == nil {
                 self.fallbackFromRustToAVPlayer(reason: "startup_watchdog_timeout")

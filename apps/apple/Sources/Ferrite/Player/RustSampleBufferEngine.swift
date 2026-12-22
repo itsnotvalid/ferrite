@@ -469,6 +469,8 @@ public final class RustSampleBufferEngine: NSObject {
                         self.notifyFailure("HLS HTTP \(http.statusCode)")
                         return
                     }
+                    let effectiveManifestURL = mResp.url ?? currentManifestURL
+                    currentManifestURL = effectiveManifestURL
                     guard let mText = String(data: mData, encoding: .utf8) else {
                         self.notifyFallback("invalid_hls_utf8")
                         return
@@ -476,7 +478,7 @@ public final class RustSampleBufferEngine: NSObject {
 
                     if !registeredSubRenditions && mText.contains("#EXT-X-MEDIA:") {
                         registeredSubRenditions = true
-                        let subPtr = currentManifestURL.absoluteString.withCString { uCStr in
+                        let subPtr = effectiveManifestURL.absoluteString.withCString { uCStr in
                             mText.withCString { tCStr in
                                 ferrite_hls_parse_subtitles_json(uCStr, tCStr)
                             }
@@ -515,7 +517,7 @@ public final class RustSampleBufferEngine: NSObject {
                     }
 
                     if mText.contains("#EXT-X-STREAM-INF:") {
-                        let varPtr = currentManifestURL.absoluteString.withCString { uCStr in
+                        let varPtr = effectiveManifestURL.absoluteString.withCString { uCStr in
                             mText.withCString { tCStr in
                                 ferrite_hls_parse_variants_json(uCStr, tCStr)
                             }
@@ -531,7 +533,7 @@ public final class RustSampleBufferEngine: NSObject {
                         }
                     }
 
-                    let rawPtr = currentManifestURL.absoluteString.withCString { uCStr in
+                    let rawPtr = effectiveManifestURL.absoluteString.withCString { uCStr in
                         mText.withCString { tCStr in
                             hdrPreferenceCode.withCString { hdrCStr in
                                 ferrite_hls_session_ingest_with_options_json(hlsHandle, uCStr, tCStr, 0, maxHeight, hdrCStr)
@@ -564,18 +566,46 @@ public final class RustSampleBufferEngine: NSObject {
 
                         var segReq = URLRequest(url: segURL)
                         Self.applyCustomHeaders(&segReq, userAgent: userAgent, referer: referer)
-                        let (segBytes, _) = try await fetchSession.data(for: segReq)
+                        let (byteStream, segResp) = try await fetchSession.bytes(for: segReq)
+                        if let http = segResp as? HTTPURLResponse, !(200..<300).contains(http.statusCode) {
+                            continue
+                        }
                         if Task.isCancelled { return }
 
                         self.mediaQueue.sync {
                             guard let h = self.sessionHandle else { return }
                             ferrite_media_session_notify_segment(h, seg.discontinuity)
-                            segBytes.withUnsafeBytes { rawBuf in
-                                if let base = rawBuf.bindMemory(to: UInt8.self).baseAddress {
-                                    _ = ferrite_media_session_push(h, base, rawBuf.count)
-                                    _ = ferrite_media_session_flush(h)
+                        }
+
+                        var chunk = [UInt8]()
+                        chunk.reserveCapacity(32 * 1024)
+                        for try await byte in byteStream {
+                            if Task.isCancelled { return }
+                            chunk.append(byte)
+                            if chunk.count >= 32 * 1024 {
+                                let toPush = chunk
+                                chunk.removeAll(keepingCapacity: true)
+                                self.mediaQueue.sync {
+                                    guard let h = self.sessionHandle else { return }
+                                    toPush.withUnsafeBufferPointer { buf in
+                                        if let base = buf.baseAddress {
+                                            _ = ferrite_media_session_push(h, base, buf.count)
+                                        }
+                                    }
                                 }
                             }
+                        }
+                        if Task.isCancelled { return }
+                        self.mediaQueue.sync {
+                            guard let h = self.sessionHandle else { return }
+                            if !chunk.isEmpty {
+                                chunk.withUnsafeBufferPointer { buf in
+                                    if let base = buf.baseAddress {
+                                        _ = ferrite_media_session_push(h, base, buf.count)
+                                    }
+                                }
+                            }
+                            _ = ferrite_media_session_flush(h)
                         }
                     }
 

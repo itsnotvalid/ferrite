@@ -747,6 +747,29 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private val hudAutoHideRunnable = Runnable {
+        if (!player.isPlaying) return@Runnable
+        if (::exitFullscreenBadge.isInitialized && exitFullscreenBadge.visibility == View.VISIBLE) {
+            exitFullscreenBadge.animate().alpha(0f).setDuration(320L).withEndAction {
+                exitFullscreenBadge.visibility = View.GONE
+                exitFullscreenBadge.alpha = 1f
+            }.start()
+        }
+        if (::showControlsFab.isInitialized && showControlsFab.visibility == View.VISIBLE) {
+            showControlsFab.animate().alpha(0f).setDuration(320L).withEndAction {
+                showControlsFab.visibility = View.GONE
+                showControlsFab.alpha = 1f
+            }.start()
+        }
+    }
+
+    private fun schedulePlayerChromeAutoHide() {
+        uiHandler.removeCallbacks(hudAutoHideRunnable)
+        if ((isFullscreen || !isWorkspaceVisible) && player.isPlaying) {
+            uiHandler.postDelayed(hudAutoHideRunnable, 3_000L)
+        }
+    }
+
     private fun syncFullscreenButtons() {
         val fsLabel = if (isFullscreen) "Exit Full Screen" else "Full Screen"
         headerFullscreenButton?.text = fsLabel
@@ -754,11 +777,16 @@ class MainActivity : AppCompatActivity() {
             vodFullscreenBtn.text = fsLabel
         }
         if (::exitFullscreenBadge.isInitialized) {
+            exitFullscreenBadge.animate().cancel()
+            exitFullscreenBadge.alpha = 1f
             exitFullscreenBadge.visibility = if (isFullscreen) View.VISIBLE else View.GONE
         }
         if (::showControlsFab.isInitialized) {
+            showControlsFab.animate().cancel()
+            showControlsFab.alpha = 1f
             showControlsFab.visibility = if (!isWorkspaceVisible && !isFullscreen) View.VISIBLE else View.GONE
         }
+        schedulePlayerChromeAutoHide()
     }
 
     private fun updateVideoSurfaceAspectRatio(videoW: Int, videoH: Int) {
@@ -830,10 +858,19 @@ class MainActivity : AppCompatActivity() {
         val detector = GestureDetector(this, object : GestureDetector.SimpleOnGestureListener() {
             override fun onSingleTapConfirmed(e: MotionEvent): Boolean {
                 if (isFullscreen) {
-                    exitFullscreenBadge.visibility = View.VISIBLE
-                    exitFullscreenBadge.animate().scaleX(1.04f).scaleY(1.04f).setDuration(140L).withEndAction {
-                        exitFullscreenBadge.animate().scaleX(1f).scaleY(1f).setDuration(140L).start()
-                    }.start()
+                    if (exitFullscreenBadge.visibility == View.VISIBLE && player.isPlaying) {
+                        uiHandler.removeCallbacks(hudAutoHideRunnable)
+                        exitFullscreenBadge.animate().alpha(0f).setDuration(220L).withEndAction {
+                            exitFullscreenBadge.visibility = View.GONE
+                            exitFullscreenBadge.alpha = 1f
+                        }.start()
+                    } else {
+                        exitFullscreenBadge.animate().cancel()
+                        exitFullscreenBadge.alpha = 0f
+                        exitFullscreenBadge.visibility = View.VISIBLE
+                        exitFullscreenBadge.animate().alpha(1f).setDuration(180L).start()
+                        schedulePlayerChromeAutoHide()
+                    }
                 } else {
                     toggleWorkspaceVisibility()
                 }

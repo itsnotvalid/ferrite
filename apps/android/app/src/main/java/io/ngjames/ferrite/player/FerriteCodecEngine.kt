@@ -395,7 +395,9 @@ class FerriteCodecEngine(private val appContext: Context) {
         try {
             var manifestUrl = initialManifestUrl
             while (running.get() && !Thread.currentThread().isInterrupted) {
-                val mText = String(fetchWithHeaders(manifestUrl, userAgent, referer), Charsets.UTF_8)
+                val (effectiveUrl, rawBytes) = fetchWithFinalUrl(manifestUrl, userAgent, referer)
+                manifestUrl = effectiveUrl
+                val mText = String(rawBytes, Charsets.UTF_8)
 
                 // Discover available HLS variant resolutions on master playlist
                 if (discoveredHlsHeights.isEmpty() && mText.contains("#EXT-X-STREAM-INF")) {
@@ -463,13 +465,12 @@ class FerriteCodecEngine(private val appContext: Context) {
                         for (i in 0 until count) {
                             if (!running.get()) return
                             val seg = segs!!.getJSONObject(i)
-                            val segBytes = fetchWithHeaders(seg.getString("uri"), userAgent, referer)
-                            val h = sessionHandle
-                            if (h != 0L && segBytes.isNotEmpty()) {
-                                NativeBridge.nativeSessionNotifySegment(h, seg.optBoolean("discontinuity"))
-                                NativeBridge.nativeSessionPush(h, segBytes, 0, segBytes.size)
-                                NativeBridge.nativeSessionFlush(h)
-                            }
+                            streamSegmentToSession(
+                                urlStr = seg.getString("uri"),
+                                discontinuity = seg.optBoolean("discontinuity"),
+                                userAgent = userAgent,
+                                referer = referer
+                            )
                         }
                         if (subtitlesEnabled && hlsSubtitleRenditions.isNotEmpty()) {
                             pollActiveHlsSubtitles(userAgent, referer)
@@ -532,6 +533,10 @@ class FerriteCodecEngine(private val appContext: Context) {
     }
 
     private fun fetchWithHeaders(urlStr: String, userAgent: String?, referer: String?): ByteArray {
+        return fetchWithFinalUrl(urlStr, userAgent, referer).second
+    }
+
+    private fun fetchWithFinalUrl(urlStr: String, userAgent: String?, referer: String?): Pair<String, ByteArray> {
         val conn = CatalogRepository.openConnectionWithPolicy(
             urlStr = urlStr,
             timeoutMs = 12_000,
@@ -544,7 +549,50 @@ class FerriteCodecEngine(private val appContext: Context) {
         try {
             val code = conn.responseCode
             if (code !in 200..299) throw IllegalStateException("HTTP $code")
-            return conn.inputStream.use { it.readBytes() }
+            val finalUrl = conn.url?.toString() ?: urlStr
+            return finalUrl to conn.inputStream.use { it.readBytes() }
+        } finally {
+            conn.disconnect()
+        }
+    }
+
+    private fun streamSegmentToSession(
+        urlStr: String,
+        discontinuity: Boolean,
+        userAgent: String?,
+        referer: String?
+    ) {
+        val conn = CatalogRepository.openConnectionWithPolicy(
+            urlStr = urlStr,
+            timeoutMs = 15_000,
+            ipStackMode = activeIpStackMode,
+            proxyMode = activeProxyMode,
+            proxyUrl = activeProxyUrl,
+            userAgent = userAgent,
+            referer = referer
+        )
+        try {
+            val code = conn.responseCode
+            if (code !in 200..299) return
+            val h0 = sessionHandle
+            if (h0 != 0L) {
+                NativeBridge.nativeSessionNotifySegment(h0, discontinuity)
+            }
+            val buf = ByteArray(32 * 1024)
+            conn.inputStream.use { input ->
+                while (running.get() && !Thread.currentThread().isInterrupted) {
+                    val n = input.read(buf)
+                    if (n <= 0) break
+                    val h = sessionHandle
+                    if (h != 0L) {
+                        NativeBridge.nativeSessionPush(h, buf, 0, n)
+                    }
+                }
+            }
+            val hEnd = sessionHandle
+            if (hEnd != 0L) {
+                NativeBridge.nativeSessionFlush(hEnd)
+            }
         } finally {
             conn.disconnect()
         }

@@ -22,6 +22,8 @@ public struct VideoPlayerTabView: View {
     @State private var directURLInput: String = ""
     @State private var directTitleInput: String = ""
     @State private var isShowingQueueSidebar: Bool = true
+    @State private var isPlayerHudVisible: Bool = true
+    @State private var hudAutoHideTask: Task<Void, Never>?
     #if os(iOS)
     @State private var isShowingFileImporter: Bool = false
     #endif
@@ -34,28 +36,49 @@ public struct VideoPlayerTabView: View {
         viewModel.primaryPlayer
     }
 
-    public var body: some View {
-        HStack(spacing: 0) {
-            #if !os(tvOS)
-            if isShowingQueueSidebar && !viewModel.isVideoFullscreen {
-                videoLibrarySidebar
-                    .frame(width: viewModel.sidebarWidth)
-                LiquidGlassVerticalSplitter(
-                    width: $viewModel.sidebarWidth,
-                    minWidth: 180,
-                    maxWidth: 420,
-                    defaultWidth: 240
-                ) { committed in
-                    viewModel.persistSidebarWidth(committed)
+    private func revealVideoHud(scheduleHide: Bool = true) {
+        hudAutoHideTask?.cancel()
+        if !isPlayerHudVisible {
+            withAnimation(.easeOut(duration: 0.18)) {
+                isPlayerHudVisible = true
+            }
+        }
+        guard scheduleHide, player.isPlaying, !isScrubbing, player.diagnostics.activeEngine != .idle else {
+            return
+        }
+        hudAutoHideTask = Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 3_000_000_000)
+            guard !Task.isCancelled else { return }
+            if player.isPlaying && !isScrubbing && player.diagnostics.activeEngine != .idle {
+                withAnimation(.easeInOut(duration: 0.35)) {
+                    isPlayerHudVisible = false
                 }
             }
-            #endif
+        }
+    }
 
+    public var body: some View {
+        let hudVisible = isPlayerHudVisible || !player.isPlaying || isScrubbing || player.diagnostics.activeEngine == .idle
+
+        let baseVideoStage = ZStack {
+            Color.black.ignoresSafeArea()
+            videoSurface
+        }
+        .frame(minWidth: 0, maxWidth: .infinity, minHeight: 0, maxHeight: .infinity)
+        .clipped()
+        .contentShape(Rectangle())
+        .onTapGesture {
+            if isPlayerHudVisible && player.isPlaying && !isScrubbing && player.diagnostics.activeEngine != .idle {
+                hudAutoHideTask?.cancel()
+                withAnimation(.easeInOut(duration: 0.25)) {
+                    isPlayerHudVisible = false
+                }
+            } else {
+                revealVideoHud(scheduleHide: true)
+            }
+        }
+        .overlay {
             ZStack {
-                Color.black.ignoresSafeArea()
-
-                videoSurface
-
                 if player.isLoading {
                     ProgressView()
                         .tint(.white)
@@ -89,7 +112,7 @@ public struct VideoPlayerTabView: View {
                     .liquidGlassCard(cornerRadius: 18)
                 }
 
-                // Top Bar: Sidebar toggle, Active Video Title, Explicit Exit/Enter Full Screen, & Compact HUD
+                // Top Bar: Sidebar toggle, Active Video Title, Explicit Exit Full Screen (auto-fades) + Compact HUD
                 VStack {
                     HStack(alignment: .top, spacing: 12) {
                         HStack(spacing: 8) {
@@ -99,6 +122,7 @@ public struct VideoPlayerTabView: View {
                                     withAnimation(.spring(response: 0.26, dampingFraction: 0.85)) {
                                         isShowingQueueSidebar.toggle()
                                     }
+                                    revealVideoHud(scheduleHide: true)
                                 } label: {
                                     Image(systemName: "sidebar.left")
                                         .font(.callout.weight(.semibold))
@@ -139,11 +163,14 @@ public struct VideoPlayerTabView: View {
                                 }
                                 .padding(.horizontal, 14)
                                 .padding(.vertical, 7)
+                                .frame(maxWidth: 320, alignment: .leading)
                                 .liquidGlassCapsule(interactive: false)
                             }
                         }
+                        .opacity(hudVisible ? 1 : 0)
+                        .allowsHitTesting(hudVisible)
 
-                        Spacer(minLength: 12)
+                        Spacer(minLength: 8)
 
                         if player.showDiagnosticsHUD && player.diagnostics.activeEngine != .idle {
                             DiagnosticsHUDView(diagnostics: player.diagnostics)
@@ -166,10 +193,11 @@ public struct VideoPlayerTabView: View {
                             fontFamily: player.subtitleFontFamily,
                             bold: player.subtitleBold
                         )
-                        .padding(.top, player.subtitlePosition == "top" ? 64 : 0)
-                        .padding(.bottom, player.subtitlePosition == "bottom" ? 112 : 0)
+                        .padding(.top, player.subtitlePosition == "top" ? (hudVisible ? 64 : 24) : 0)
+                        .padding(.bottom, player.subtitlePosition == "bottom" ? (hudVisible ? 112 : 24) : 0)
                         if player.subtitlePosition != "bottom" { Spacer() }
                     }
+                    .allowsHitTesting(false)
                 }
 
                 // Skip Intro / Skip Credits Pill
@@ -194,7 +222,7 @@ public struct VideoPlayerTabView: View {
                             .foregroundStyle(.white)
                             .liquidGlassCapsule(tint: viewModel.universal.accentPalette.color)
                             .padding(.trailing, 20)
-                            .padding(.bottom, 118)
+                            .padding(.bottom, hudVisible ? 118 : 28)
                         }
                     }
                 }
@@ -205,10 +233,58 @@ public struct VideoPlayerTabView: View {
                         Spacer()
                         vodControlDeck
                     }
-                    .padding(16)
+                    .padding(12)
+                    .opacity(hudVisible ? 1 : 0)
+                    .allowsHitTesting(hudVisible)
                 }
             }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .frame(minWidth: 0, maxWidth: .infinity, minHeight: 0, maxHeight: .infinity)
+        }
+        .onAppear {
+            revealVideoHud(scheduleHide: true)
+        }
+        .onDisappear {
+            hudAutoHideTask?.cancel()
+        }
+        .onChange(of: player.isPlaying) { _, playing in
+            revealVideoHud(scheduleHide: playing)
+        }
+        .onChange(of: isScrubbing) { _, scrubbing in
+            revealVideoHud(scheduleHide: !scrubbing)
+        }
+
+        return HStack(spacing: 0) {
+            #if !os(tvOS)
+            if isShowingQueueSidebar && !viewModel.isVideoFullscreen {
+                videoLibrarySidebar
+                    .frame(width: viewModel.sidebarWidth)
+                LiquidGlassVerticalSplitter(
+                    width: $viewModel.sidebarWidth,
+                    minWidth: 180,
+                    maxWidth: 420,
+                    defaultWidth: 240
+                ) { committed in
+                    viewModel.persistSidebarWidth(committed)
+                }
+            }
+            #endif
+
+            #if !os(tvOS)
+            baseVideoStage.onContinuousHover { phase in
+                switch phase {
+                case .active:
+                    revealVideoHud(scheduleHide: true)
+                case .ended:
+                    if player.isPlaying && !isScrubbing && player.diagnostics.activeEngine != .idle {
+                        revealVideoHud(scheduleHide: true)
+                    }
+                }
+            }
+            #else
+            baseVideoStage.onMoveCommand { _ in
+                revealVideoHud(scheduleHide: true)
+            }
+            #endif
         }
         .sheet(isPresented: $isShowingURLSheet) {
             openStreamURLSheet
@@ -474,197 +550,201 @@ public struct VideoPlayerTabView: View {
             }
 
             // Row 2: Transport, Speed, M3U8 Resolution, Audio, Subtitles, Volume, HUD & Full Screen
-            HStack(spacing: 14) {
-                Button {
-                    player.skip(bySeconds: -10)
-                } label: {
-                    Image(systemName: "gobackward.10")
-                        .font(.callout.weight(.semibold))
-                }
-                .buttonStyle(.plain)
-                .help("Rewind 10 Seconds")
-
-                Button {
-                    player.togglePlayPause()
-                } label: {
-                    Image(systemName: player.isPlaying ? "pause.fill" : "play.fill")
-                        .font(.title3.weight(.bold))
-                        .frame(width: 28, height: 28)
-                }
-                .buttonStyle(.plain)
-                .help(player.isPlaying ? "Pause" : "Play")
-
-                Button {
-                    player.skip(bySeconds: 10)
-                } label: {
-                    Image(systemName: "goforward.10")
-                        .font(.callout.weight(.semibold))
-                }
-                .buttonStyle(.plain)
-                .help("Forward 10 Seconds")
-
-                Button {
-                    viewModel.persistActiveVodProgress()
-                    player.stop()
-                } label: {
-                    Image(systemName: "stop.fill")
-                        .font(.callout)
-                }
-                .buttonStyle(.plain)
-                .help("Stop Playback")
-
-                Divider().frame(height: 18).opacity(0.35)
-
-                // Playback Speed Selector (0.5x – 2.0x)
-                Menu {
-                    ForEach([Float(0.5), 0.75, 1.0, 1.25, 1.5, 2.0], id: \.self) { rate in
-                        Button {
-                            player.setPlaybackSpeed(rate)
-                        } label: {
-                            HStack {
-                                Text(String(format: "%.2g×", rate))
-                                if abs(player.playbackSpeed - rate) < 0.02 {
-                                    Image(systemName: "checkmark")
-                                }
-                            }
-                        }
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 12) {
+                    Button {
+                        player.skip(bySeconds: -10)
+                        revealVideoHud(scheduleHide: true)
+                    } label: {
+                        Image(systemName: "gobackward.10")
+                            .font(.callout.weight(.semibold))
                     }
-                } label: {
-                    Label(String(format: "%.2g×", player.playbackSpeed), systemImage: "speedometer")
-                        .font(.caption.weight(.semibold))
-                }
-                .ferriteCompactMenu()
-                .fixedSize()
+                    .buttonStyle(.plain)
+                    .help("Rewind 10 Seconds")
 
-                // M3U8 / HLS Resolution Selector (Default: Auto)
-                hlsResolutionMenu
+                    Button {
+                        player.togglePlayPause()
+                        revealVideoHud(scheduleHide: true)
+                    } label: {
+                        Image(systemName: player.isPlaying ? "pause.fill" : "play.fill")
+                            .font(.title3.weight(.bold))
+                            .frame(width: 28, height: 28)
+                    }
+                    .buttonStyle(.plain)
+                    .help(player.isPlaying ? "Pause" : "Play")
 
-                Spacer()
+                    Button {
+                        player.skip(bySeconds: 10)
+                        revealVideoHud(scheduleHide: true)
+                    } label: {
+                        Image(systemName: "goforward.10")
+                            .font(.callout.weight(.semibold))
+                    }
+                    .buttonStyle(.plain)
+                    .help("Forward 10 Seconds")
 
-                // Audio Track Menu
-                if player.availableAudioTracks.count > 1 {
+                    Button {
+                        viewModel.persistActiveVodProgress()
+                        player.stop()
+                    } label: {
+                        Image(systemName: "stop.fill")
+                            .font(.callout)
+                    }
+                    .buttonStyle(.plain)
+                    .help("Stop Playback")
+
+                    Divider().frame(height: 18).opacity(0.35)
+
+                    // Playback Speed Selector (0.5x – 2.0x)
                     Menu {
-                        ForEach(player.availableAudioTracks) { track in
+                        ForEach([Float(0.5), 0.75, 1.0, 1.25, 1.5, 2.0], id: \.self) { rate in
                             Button {
-                                player.selectAudioTrack(track.index)
+                                player.setPlaybackSpeed(rate)
                             } label: {
                                 HStack {
-                                    Text(track.displayTitle)
-                                    if track.index == player.selectedAudioTrackIndex {
+                                    Text(String(format: "%.2g×", rate))
+                                    if abs(player.playbackSpeed - rate) < 0.02 {
                                         Image(systemName: "checkmark")
                                     }
                                 }
                             }
                         }
                     } label: {
-                        Label("Audio", systemImage: "waveform")
-                            .font(.caption)
+                        Label(String(format: "%.2g×", player.playbackSpeed), systemImage: "speedometer")
+                            .font(.caption.weight(.semibold))
                     }
                     .ferriteCompactMenu()
                     .fixedSize()
-                }
 
-                // Subtitles Menu
-                Menu {
-                    Button {
-                        player.selectSubtitleTrack(-1, persistIn: viewModel.catalog)
-                    } label: {
-                        HStack {
-                            Text("Off")
-                            if !player.subtitlesEnabled || player.selectedSubtitleTrackIndex < 0 {
-                                Image(systemName: "checkmark")
+                    // M3U8 / HLS Resolution Selector (Default: Auto)
+                    hlsResolutionMenu
+
+                    // Audio Track Menu
+                    if player.availableAudioTracks.count > 1 {
+                        Menu {
+                            ForEach(player.availableAudioTracks) { track in
+                                Button {
+                                    player.selectAudioTrack(track.index)
+                                } label: {
+                                    HStack {
+                                        Text(track.displayTitle)
+                                        if track.index == player.selectedAudioTrackIndex {
+                                            Image(systemName: "checkmark")
+                                        }
+                                    }
+                                }
                             }
+                        } label: {
+                            Label("Audio", systemImage: "waveform")
+                                .font(.caption)
                         }
+                        .ferriteCompactMenu()
+                        .fixedSize()
                     }
-                    ForEach(player.availableSubtitleTracks) { sub in
+
+                    // Subtitles Menu
+                    Menu {
                         Button {
-                            player.selectSubtitleTrack(sub.index, persistIn: viewModel.catalog)
+                            player.selectSubtitleTrack(-1, persistIn: viewModel.catalog)
                         } label: {
                             HStack {
-                                Text(sub.displayTitle)
-                                if player.subtitlesEnabled && sub.index == player.selectedSubtitleTrackIndex {
+                                Text("Off")
+                                if !player.subtitlesEnabled || player.selectedSubtitleTrackIndex < 0 {
                                     Image(systemName: "checkmark")
                                 }
                             }
                         }
-                    }
-                    Divider()
-                    Button("Delay −250 ms (\(player.subtitleDelayMs) ms)") {
-                        player.adjustSubtitleDelay(deltaMs: -250, persistIn: viewModel.catalog)
-                    }
-                    Button("Delay +250 ms") {
-                        player.adjustSubtitleDelay(deltaMs: 250, persistIn: viewModel.catalog)
-                    }
-                    Button("Reset Delay") {
-                        player.adjustSubtitleDelay(deltaMs: 0, reset: true, persistIn: viewModel.catalog)
-                    }
-                } label: {
-                    Label("CC", systemImage: player.subtitlesEnabled ? "captions.bubble.fill" : "captions.bubble")
-                        .font(.caption)
-                }
-                .ferriteCompactMenu()
-                .fixedSize()
-
-                // Mute + Volume Slider
-                Button {
-                    player.isMuted.toggle()
-                } label: {
-                    Image(systemName: player.isMuted || player.volume <= 0.001 ? "speaker.slash.fill" : "speaker.wave.2.fill")
-                }
-                .buttonStyle(.plain)
-
-                #if !os(tvOS)
-                Slider(
-                    value: Binding(
-                        get: { Double(player.isMuted ? 0 : player.volume) },
-                        set: {
-                            player.isMuted = false
-                            player.volume = Float($0)
+                        ForEach(player.availableSubtitleTracks) { sub in
+                            Button {
+                                player.selectSubtitleTrack(sub.index, persistIn: viewModel.catalog)
+                            } label: {
+                                HStack {
+                                    Text(sub.displayTitle)
+                                    if player.subtitlesEnabled && sub.index == player.selectedSubtitleTrackIndex {
+                                        Image(systemName: "checkmark")
+                                    }
+                                }
+                            }
                         }
-                    ),
-                    in: 0...1
-                )
-                .frame(width: 78)
-                #endif
-
-                AirPlayRoutePickerButton()
-                    .frame(width: 22, height: 22)
-
-                Button {
-                    player.showDiagnosticsHUD.toggle()
-                } label: {
-                    Image(systemName: "waveform.path.ecg.rectangle")
-                        .foregroundStyle(player.showDiagnosticsHUD ? viewModel.universal.accentPalette.color : .white)
-                }
-                .buttonStyle(.plain)
-                .help("Toggle Statistics HUD")
-
-                // Explicit Full Screen / Exit Full Screen Button
-                Button {
-                    if viewModel.isVideoFullscreen {
-                        viewModel.exitVideoFullscreen()
-                    } else {
-                        viewModel.enterVideoFullscreen()
+                        Divider()
+                        Button("Delay −250 ms (\(player.subtitleDelayMs) ms)") {
+                            player.adjustSubtitleDelay(deltaMs: -250, persistIn: viewModel.catalog)
+                        }
+                        Button("Delay +250 ms") {
+                            player.adjustSubtitleDelay(deltaMs: 250, persistIn: viewModel.catalog)
+                        }
+                        Button("Reset Delay") {
+                            player.adjustSubtitleDelay(deltaMs: 0, reset: true, persistIn: viewModel.catalog)
+                        }
+                    } label: {
+                        Label("CC", systemImage: player.subtitlesEnabled ? "captions.bubble.fill" : "captions.bubble")
+                            .font(.caption)
                     }
-                } label: {
-                    Label(
-                        viewModel.isVideoFullscreen ? "Exit Full Screen" : "Full Screen",
-                        systemImage: viewModel.isVideoFullscreen
-                            ? "arrow.down.right.and.arrow.up.left"
-                            : "arrow.up.left.and.arrow.down.right"
+                    .ferriteCompactMenu()
+                    .fixedSize()
+
+                    // Mute + Volume Slider
+                    Button {
+                        player.isMuted.toggle()
+                    } label: {
+                        Image(systemName: player.isMuted || player.volume <= 0.001 ? "speaker.slash.fill" : "speaker.wave.2.fill")
+                    }
+                    .buttonStyle(.plain)
+
+                    #if !os(tvOS)
+                    Slider(
+                        value: Binding(
+                            get: { Double(player.isMuted ? 0 : player.volume) },
+                            set: {
+                                player.isMuted = false
+                                player.volume = Float($0)
+                            }
+                        ),
+                        in: 0...1
                     )
-                    .font(.caption.weight(.semibold))
-                    .padding(.horizontal, 10)
-                    .padding(.vertical, 5)
-                    .background(Color.white.opacity(0.14), in: Capsule())
+                    .frame(width: 72)
+                    #endif
+
+                    AirPlayRoutePickerButton()
+                        .frame(width: 22, height: 22)
+
+                    Button {
+                        player.showDiagnosticsHUD.toggle()
+                    } label: {
+                        Image(systemName: "waveform.path.ecg.rectangle")
+                            .foregroundStyle(player.showDiagnosticsHUD ? viewModel.universal.accentPalette.color : .white)
+                    }
+                    .buttonStyle(.plain)
+                    .help("Toggle Statistics HUD")
+
+                    // Explicit Full Screen / Exit Full Screen Button
+                    Button {
+                        if viewModel.isVideoFullscreen {
+                            viewModel.exitVideoFullscreen()
+                        } else {
+                            viewModel.enterVideoFullscreen()
+                        }
+                    } label: {
+                        Label(
+                            viewModel.isVideoFullscreen ? "Exit Full Screen" : "Full Screen",
+                            systemImage: viewModel.isVideoFullscreen
+                                ? "arrow.down.right.and.arrow.up.left"
+                                : "arrow.up.left.and.arrow.down.right"
+                        )
+                        .font(.caption.weight(.semibold))
+                        .padding(.horizontal, 10)
+                        .padding(.vertical, 5)
+                        .background(Color.white.opacity(0.14), in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+                    .help(viewModel.isVideoFullscreen ? "Exit Full Screen" : "Enter Full Screen")
                 }
-                .buttonStyle(.plain)
-                .help(viewModel.isVideoFullscreen ? "Exit Full Screen" : "Enter Full Screen")
+                .foregroundStyle(.white)
             }
-            .foregroundStyle(.white)
         }
-        .padding(.horizontal, 18)
-        .padding(.vertical, 12)
+        .padding(.horizontal, 16)
+        .padding(.vertical, 10)
+        .frame(maxWidth: .infinity)
         .liquidGlassCard(cornerRadius: 20)
     }
 

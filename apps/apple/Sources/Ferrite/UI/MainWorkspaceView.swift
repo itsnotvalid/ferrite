@@ -19,6 +19,8 @@ public struct MainWorkspaceView: View {
     @State private var mobileActivePane: MobilePane = .channels
     @State private var showMobileControlsOverlay: Bool = true
     @State private var isSidebarCollapsed: Bool = false
+    @State private var isPlayerHudVisible: Bool = true
+    @State private var hudAutoHideTask: Task<Void, Never>?
 
     private enum MobilePane: String, CaseIterable, Identifiable {
         case channels = "Channels"
@@ -749,8 +751,31 @@ public struct MainWorkspaceView: View {
 
     // MARK: - Column 3: Live TV Hybrid Video Stage & Liquid Glass OSD
 
+    private func revealLiveHud(scheduleHide: Bool = true) {
+        hudAutoHideTask?.cancel()
+        if !isPlayerHudVisible {
+            withAnimation(.easeOut(duration: 0.18)) {
+                isPlayerHudVisible = true
+            }
+        }
+        guard scheduleHide, viewModel.player.isPlaying, viewModel.player.diagnostics.activeEngine != .idle else {
+            return
+        }
+        hudAutoHideTask = Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 3_000_000_000)
+            guard !Task.isCancelled else { return }
+            if viewModel.player.isPlaying && viewModel.player.diagnostics.activeEngine != .idle {
+                withAnimation(.easeInOut(duration: 0.35)) {
+                    isPlayerHudVisible = false
+                }
+            }
+        }
+    }
+
     private var playerStageColumn: some View {
-        ZStack {
+        let hudVisible = isPlayerHudVisible || !viewModel.player.isPlaying || viewModel.player.diagnostics.activeEngine == .idle
+
+        let baseStage = ZStack {
             Color.black.ignoresSafeArea()
 
             if viewModel.isMultiViewEnabled {
@@ -759,89 +784,139 @@ public struct MainWorkspaceView: View {
             } else {
                 singleVideoStage
             }
-
-            if viewModel.player.isLoading && !viewModel.isMultiViewEnabled {
-                ProgressView()
-                    .tint(.white)
-            }
-
-            if let err = viewModel.player.errorMessage, !viewModel.isMultiViewEnabled {
-                VStack(spacing: 10) {
-                    Image(systemName: "exclamationmark.triangle.fill")
-                        .font(.largeTitle)
-                        .foregroundStyle(.orange)
-                    Text(err)
-                        .font(.callout)
-                        .multilineTextAlignment(.center)
-                        .foregroundStyle(.white)
-                    if let ch = viewModel.player.currentChannel {
-                        Button("Retry") {
-                            viewModel.selectChannel(ch)
-                        }
-                        .buttonStyle(.borderedProminent)
-                    }
+        }
+        .frame(minWidth: 0, maxWidth: .infinity, minHeight: 0, maxHeight: .infinity)
+        .clipped()
+        .contentShape(Rectangle())
+        .onTapGesture {
+            if isPlayerHudVisible && viewModel.player.isPlaying && viewModel.player.diagnostics.activeEngine != .idle {
+                hudAutoHideTask?.cancel()
+                withAnimation(.easeInOut(duration: 0.25)) {
+                    isPlayerHudVisible = false
                 }
-                .padding(20)
-                .frame(maxWidth: 420)
-                .liquidGlassCard(cornerRadius: 18)
-            }
-
-            // Top Overlay: Explicit Exit Full Screen Pill (left) + Compact Wrapping Statistics HUD (right)
-            VStack {
-                HStack(alignment: .top) {
-                    if viewModel.isVideoFullscreen {
-                        Button {
-                            viewModel.exitVideoFullscreen()
-                        } label: {
-                            Label("Exit Full Screen", systemImage: "arrow.down.right.and.arrow.up.left")
-                                .font(.callout.weight(.semibold))
-                                .padding(.horizontal, 14)
-                                .padding(.vertical, 8)
-                        }
-                        .buttonStyle(.plain)
-                        .foregroundStyle(.white)
-                        .liquidGlassCapsule(tint: viewModel.universal.accentPalette.color)
-                    }
-                    Spacer()
-                    if viewModel.player.showDiagnosticsHUD && viewModel.player.diagnostics.activeEngine != .idle {
-                        DiagnosticsHUDView(diagnostics: viewModel.player.diagnostics)
-                    }
-                }
-                Spacer()
-            }
-            .padding(16)
-
-            if viewModel.player.subtitlesEnabled && !viewModel.player.activeSubtitleText.isEmpty && !viewModel.isMultiViewEnabled {
-                VStack {
-                    if viewModel.player.subtitlePosition != "top" {
-                        Spacer()
-                    }
-                    SubtitleOverlayView(
-                        text: viewModel.player.activeSubtitleText,
-                        scale: viewModel.player.subtitleScale,
-                        bgOpacity: viewModel.player.subtitleBgOpacity,
-                        colorHex: viewModel.player.subtitleColor,
-                        style: viewModel.player.subtitleStyle,
-                        fontFamily: viewModel.player.subtitleFontFamily,
-                        bold: viewModel.player.subtitleBold
-                    )
-                    .padding(.top, viewModel.player.subtitlePosition == "top" ? 28 : 0)
-                    .padding(.bottom, viewModel.player.subtitlePosition == "bottom" ? 76 : 0)
-                    if viewModel.player.subtitlePosition != "bottom" {
-                        Spacer()
-                    }
-                }
-            }
-
-            if let current = viewModel.player.currentChannel, !viewModel.primaryPlayer.isVodPlayback {
-                VStack {
-                    Spacer()
-                    controlBar(for: current)
-                }
-                .padding(16)
+            } else {
+                revealLiveHud(scheduleHide: true)
             }
         }
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .overlay {
+            ZStack {
+                if viewModel.player.isLoading && !viewModel.isMultiViewEnabled {
+                    ProgressView()
+                        .tint(.white)
+                }
+
+                if let err = viewModel.player.errorMessage, !viewModel.isMultiViewEnabled {
+                    VStack(spacing: 10) {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .font(.largeTitle)
+                            .foregroundStyle(.orange)
+                        Text(err)
+                            .font(.callout)
+                            .multilineTextAlignment(.center)
+                            .foregroundStyle(.white)
+                        if let ch = viewModel.player.currentChannel {
+                            Button("Retry") {
+                                viewModel.selectChannel(ch)
+                            }
+                            .buttonStyle(.borderedProminent)
+                        }
+                    }
+                    .padding(20)
+                    .frame(maxWidth: 420)
+                    .liquidGlassCard(cornerRadius: 18)
+                }
+
+                // Top Overlay: Explicit Exit Full Screen Pill (left, auto-fades) + Compact Wrapping Statistics HUD (right)
+                VStack {
+                    HStack(alignment: .top) {
+                        if viewModel.isVideoFullscreen {
+                            Button {
+                                viewModel.exitVideoFullscreen()
+                            } label: {
+                                Label("Exit Full Screen", systemImage: "arrow.down.right.and.arrow.up.left")
+                                    .font(.callout.weight(.semibold))
+                                    .padding(.horizontal, 14)
+                                    .padding(.vertical, 8)
+                            }
+                            .buttonStyle(.plain)
+                            .foregroundStyle(.white)
+                            .liquidGlassCapsule(tint: viewModel.universal.accentPalette.color)
+                            .opacity(hudVisible ? 1 : 0)
+                            .allowsHitTesting(hudVisible)
+                        }
+                        Spacer(minLength: 8)
+                        if viewModel.player.showDiagnosticsHUD && viewModel.player.diagnostics.activeEngine != .idle {
+                            DiagnosticsHUDView(diagnostics: viewModel.player.diagnostics)
+                        }
+                    }
+                    Spacer()
+                }
+                .padding(16)
+
+                if viewModel.player.subtitlesEnabled && !viewModel.player.activeSubtitleText.isEmpty && !viewModel.isMultiViewEnabled {
+                    VStack {
+                        if viewModel.player.subtitlePosition != "top" {
+                            Spacer()
+                        }
+                        SubtitleOverlayView(
+                            text: viewModel.player.activeSubtitleText,
+                            scale: viewModel.player.subtitleScale,
+                            bgOpacity: viewModel.player.subtitleBgOpacity,
+                            colorHex: viewModel.player.subtitleColor,
+                            style: viewModel.player.subtitleStyle,
+                            fontFamily: viewModel.player.subtitleFontFamily,
+                            bold: viewModel.player.subtitleBold
+                        )
+                        .padding(.top, viewModel.player.subtitlePosition == "top" ? 28 : 0)
+                        .padding(.bottom, viewModel.player.subtitlePosition == "bottom" ? (hudVisible ? 76 : 24) : 0)
+                        if viewModel.player.subtitlePosition != "bottom" {
+                            Spacer()
+                        }
+                    }
+                    .allowsHitTesting(false)
+                }
+
+                if let current = viewModel.player.currentChannel, !viewModel.primaryPlayer.isVodPlayback {
+                    VStack {
+                        Spacer()
+                        controlBar(for: current)
+                    }
+                    .padding(12)
+                    .opacity(hudVisible ? 1 : 0)
+                    .allowsHitTesting(hudVisible)
+                }
+            }
+            .frame(minWidth: 0, maxWidth: .infinity, minHeight: 0, maxHeight: .infinity)
+        }
+        .onAppear {
+            revealLiveHud(scheduleHide: true)
+        }
+        .onDisappear {
+            hudAutoHideTask?.cancel()
+        }
+        .onChange(of: viewModel.player.isPlaying) { _, playing in
+            revealLiveHud(scheduleHide: playing)
+        }
+        .onChange(of: viewModel.player.currentChannel?.id) { _, _ in
+            revealLiveHud(scheduleHide: true)
+        }
+
+        #if !os(tvOS)
+        return baseStage.onContinuousHover { phase in
+            switch phase {
+            case .active:
+                revealLiveHud(scheduleHide: true)
+            case .ended:
+                if viewModel.player.isPlaying && viewModel.player.diagnostics.activeEngine != .idle {
+                    revealLiveHud(scheduleHide: true)
+                }
+            }
+        }
+        #else
+        return baseStage.onMoveCommand { _ in
+            revealLiveHud(scheduleHide: true)
+        }
+        #endif
     }
 
     @ViewBuilder
@@ -950,255 +1025,261 @@ public struct MainWorkspaceView: View {
 
     private func controlBar(for channel: ChannelRecord) -> some View {
         let nowItem = viewModel.nowPlayingByChannel[channel.id]
-        return HStack(spacing: 12) {
-            Button {
-                viewModel.player.togglePlayPause()
-            } label: {
-                Image(systemName: viewModel.player.isPlaying ? "pause.fill" : "play.fill")
-                    .font(.title3)
-            }
-            .buttonStyle(.plain)
-            .help(viewModel.player.isPlaying ? "Pause" : "Play")
-
-            Button {
-                viewModel.zapRelative(delta: -1)
-            } label: {
-                Image(systemName: "chevron.up")
-            }
-            .buttonStyle(.plain)
-            .help("Previous Channel")
-
-            Button {
-                viewModel.zapRelative(delta: 1)
-            } label: {
-                Image(systemName: "chevron.down")
-            }
-            .buttonStyle(.plain)
-            .help("Next Channel")
-
-            VStack(alignment: .leading, spacing: 2) {
-                HStack(spacing: 6) {
-                    Text(channel.name)
-                        .font(.headline)
-                        .lineLimit(1)
-
-                    if viewModel.isMultiViewEnabled {
-                        Text("SLOT \(viewModel.focusedSlotIndex + 1)")
-                            .font(.system(size: 9, weight: .bold))
-                            .padding(.horizontal, 5)
-                            .padding(.vertical, 1)
-                            .background(Color.accentColor.opacity(0.25), in: Capsule())
-                            .foregroundStyle(Color.accentColor)
-                    }
-
-                    if viewModel.player.activeCatchup != nil {
-                        Text("CATCH-UP")
-                            .font(.system(size: 9, weight: .bold))
-                            .padding(.horizontal, 6)
-                            .padding(.vertical, 2)
-                            .background(Color.orange.opacity(0.25), in: Capsule())
-                            .foregroundStyle(.orange)
-                    }
-                }
-
-                if let catchup = viewModel.player.activeCatchup {
-                    Text(catchup.title)
-                        .font(.caption)
-                        .foregroundStyle(.orange)
-                        .lineLimit(1)
-                } else if let nowItem {
-                    Text("Now: \(nowItem.title)")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
-                } else {
-                    Text(channel.groupName)
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
-                }
-            }
-
-            if viewModel.player.activeCatchup != nil {
-                Button("Back to Live") {
-                    viewModel.player.returnToLive()
-                }
-                .buttonStyle(.borderedProminent)
-                .tint(.red)
-                .ferriteSmallControl()
-            }
-
-            Spacer()
-
-            liveHlsResolutionCompactMenu
-
-            if viewModel.player.availableRoutes.count > 1 {
-                let activeRouteTitle = viewModel.player.availableRoutes.indices.contains(viewModel.player.activeRouteIndex)
-                    ? viewModel.player.availableRoutes[viewModel.player.activeRouteIndex].displayTitle
-                    : (viewModel.player.availableRoutes.first?.displayTitle ?? "Route")
-                Menu {
-                    ForEach(viewModel.player.availableRoutes) { route in
-                        Button {
-                            viewModel.player.switchRoute(to: route.index, persistIn: viewModel.catalog)
-                        } label: {
-                            HStack {
-                                Text(route.displayTitle)
-                                if route.index == viewModel.player.activeRouteIndex {
-                                    Image(systemName: "checkmark")
-                                }
-                            }
-                        }
-                    }
-                } label: {
-                    Label(activeRouteTitle, systemImage: "arrow.triangle.branch")
-                        .font(.caption)
-                }
-                .ferriteCompactMenu()
-                .fixedSize()
-            }
-
-            if viewModel.player.availableAudioTracks.count > 1 {
-                let currentTrackTitle = viewModel.player.availableAudioTracks
-                    .first(where: { $0.index == viewModel.player.selectedAudioTrackIndex })?
-                    .displayTitle ?? "Audio"
-                Menu {
-                    ForEach(viewModel.player.availableAudioTracks) { track in
-                        Button {
-                            viewModel.player.selectAudioTrack(track.index)
-                        } label: {
-                            HStack {
-                                Text(track.displayTitle)
-                                if track.index == viewModel.player.selectedAudioTrackIndex {
-                                    Image(systemName: "checkmark")
-                                }
-                            }
-                        }
-                    }
-                } label: {
-                    Label(currentTrackTitle, systemImage: "waveform")
-                        .font(.caption)
-                }
-                .ferriteCompactMenu()
-                .fixedSize()
-            }
-
-            Menu {
+        return ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 10) {
                 Button {
-                    viewModel.player.selectSubtitleTrack(-1, persistIn: viewModel.catalog)
+                    viewModel.player.togglePlayPause()
+                    revealLiveHud(scheduleHide: true)
                 } label: {
-                    HStack {
-                        Text("Off")
-                        if !viewModel.player.subtitlesEnabled || viewModel.player.selectedSubtitleTrackIndex < 0 {
-                            Image(systemName: "checkmark")
+                    Image(systemName: viewModel.player.isPlaying ? "pause.fill" : "play.fill")
+                        .font(.title3)
+                }
+                .buttonStyle(.plain)
+                .help(viewModel.player.isPlaying ? "Pause" : "Play")
+
+                Button {
+                    viewModel.zapRelative(delta: -1)
+                    revealLiveHud(scheduleHide: true)
+                } label: {
+                    Image(systemName: "chevron.up")
+                }
+                .buttonStyle(.plain)
+                .help("Previous Channel")
+
+                Button {
+                    viewModel.zapRelative(delta: 1)
+                    revealLiveHud(scheduleHide: true)
+                } label: {
+                    Image(systemName: "chevron.down")
+                }
+                .buttonStyle(.plain)
+                .help("Next Channel")
+
+                VStack(alignment: .leading, spacing: 2) {
+                    HStack(spacing: 6) {
+                        Text(channel.name)
+                            .font(.headline)
+                            .lineLimit(1)
+
+                        if viewModel.isMultiViewEnabled {
+                            Text("SLOT \(viewModel.focusedSlotIndex + 1)")
+                                .font(.system(size: 9, weight: .bold))
+                                .padding(.horizontal, 5)
+                                .padding(.vertical, 1)
+                                .background(Color.accentColor.opacity(0.25), in: Capsule())
+                                .foregroundStyle(Color.accentColor)
+                        }
+
+                        if viewModel.player.activeCatchup != nil {
+                            Text("CATCH-UP")
+                                .font(.system(size: 9, weight: .bold))
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 2)
+                                .background(Color.orange.opacity(0.25), in: Capsule())
+                                .foregroundStyle(.orange)
                         }
                     }
+
+                    if let catchup = viewModel.player.activeCatchup {
+                        Text(catchup.title)
+                            .font(.caption)
+                            .foregroundStyle(.orange)
+                            .lineLimit(1)
+                    } else if let nowItem {
+                        Text("Now: \(nowItem.title)")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                    } else {
+                        Text(channel.groupName)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                    }
+                }
+                .frame(maxWidth: 200, alignment: .leading)
+
+                if viewModel.player.activeCatchup != nil {
+                    Button("Back to Live") {
+                        viewModel.player.returnToLive()
+                        revealLiveHud(scheduleHide: true)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(.red)
+                    .ferriteSmallControl()
                 }
 
-                if viewModel.player.availableSubtitleTracks.isEmpty {
+                liveHlsResolutionCompactMenu
+
+                if viewModel.player.availableRoutes.count > 1 {
+                    let activeRouteTitle = viewModel.player.availableRoutes.indices.contains(viewModel.player.activeRouteIndex)
+                        ? viewModel.player.availableRoutes[viewModel.player.activeRouteIndex].displayTitle
+                        : (viewModel.player.availableRoutes.first?.displayTitle ?? "Route")
+                    Menu {
+                        ForEach(viewModel.player.availableRoutes) { route in
+                            Button {
+                                viewModel.player.switchRoute(to: route.index, persistIn: viewModel.catalog)
+                            } label: {
+                                HStack {
+                                    Text(route.displayTitle)
+                                    if route.index == viewModel.player.activeRouteIndex {
+                                        Image(systemName: "checkmark")
+                                    }
+                                }
+                            }
+                        }
+                    } label: {
+                        Label(activeRouteTitle, systemImage: "arrow.triangle.branch")
+                            .font(.caption)
+                    }
+                    .ferriteCompactMenu()
+                    .fixedSize()
+                }
+
+                if viewModel.player.availableAudioTracks.count > 1 {
+                    let currentTrackTitle = viewModel.player.availableAudioTracks
+                        .first(where: { $0.index == viewModel.player.selectedAudioTrackIndex })?
+                        .displayTitle ?? "Audio"
+                    Menu {
+                        ForEach(viewModel.player.availableAudioTracks) { track in
+                            Button {
+                                viewModel.player.selectAudioTrack(track.index)
+                            } label: {
+                                HStack {
+                                    Text(track.displayTitle)
+                                    if track.index == viewModel.player.selectedAudioTrackIndex {
+                                        Image(systemName: "checkmark")
+                                    }
+                                }
+                            }
+                        }
+                    } label: {
+                        Label(currentTrackTitle, systemImage: "waveform")
+                            .font(.caption)
+                    }
+                    .ferriteCompactMenu()
+                    .fixedSize()
+                }
+
+                Menu {
                     Button {
-                        viewModel.player.setSubtitlesEnabled(true, persistIn: viewModel.catalog)
+                        viewModel.player.selectSubtitleTrack(-1, persistIn: viewModel.catalog)
                     } label: {
                         HStack {
-                            Text("Auto (CC / Teletext / WebVTT)")
-                            if viewModel.player.subtitlesEnabled {
+                            Text("Off")
+                            if !viewModel.player.subtitlesEnabled || viewModel.player.selectedSubtitleTrackIndex < 0 {
                                 Image(systemName: "checkmark")
                             }
                         }
                     }
-                } else {
-                    ForEach(viewModel.player.availableSubtitleTracks) { sub in
+
+                    if viewModel.player.availableSubtitleTracks.isEmpty {
                         Button {
-                            viewModel.player.selectSubtitleTrack(sub.index, persistIn: viewModel.catalog)
+                            viewModel.player.setSubtitlesEnabled(true, persistIn: viewModel.catalog)
                         } label: {
                             HStack {
-                                Text(sub.displayTitle)
-                                if viewModel.player.subtitlesEnabled && sub.index == viewModel.player.selectedSubtitleTrackIndex {
+                                Text("Auto (CC / Teletext / WebVTT)")
+                                if viewModel.player.subtitlesEnabled {
                                     Image(systemName: "checkmark")
                                 }
                             }
                         }
+                    } else {
+                        ForEach(viewModel.player.availableSubtitleTracks) { sub in
+                            Button {
+                                viewModel.player.selectSubtitleTrack(sub.index, persistIn: viewModel.catalog)
+                            } label: {
+                                HStack {
+                                    Text(sub.displayTitle)
+                                    if viewModel.player.subtitlesEnabled && sub.index == viewModel.player.selectedSubtitleTrackIndex {
+                                        Image(systemName: "checkmark")
+                                    }
+                                }
+                            }
+                        }
                     }
-                }
 
-                Divider()
-                Button("Delay −250 ms (\(viewModel.player.subtitleDelayMs) ms)") {
-                    viewModel.player.adjustSubtitleDelay(deltaMs: -250, persistIn: viewModel.catalog)
+                    Divider()
+                    Button("Delay −250 ms (\(viewModel.player.subtitleDelayMs) ms)") {
+                        viewModel.player.adjustSubtitleDelay(deltaMs: -250, persistIn: viewModel.catalog)
+                    }
+                    Button("Delay +250 ms") {
+                        viewModel.player.adjustSubtitleDelay(deltaMs: 250, persistIn: viewModel.catalog)
+                    }
+                    Button("Reset Subtitle Delay") {
+                        viewModel.player.adjustSubtitleDelay(deltaMs: 0, reset: true, persistIn: viewModel.catalog)
+                    }
+                    Divider()
+                    Button("Customize Subtitles in Settings…") {
+                        viewModel.exitVideoFullscreen()
+                        viewModel.universal.activeTab = .settings
+                    }
+                } label: {
+                    Label("CC", systemImage: viewModel.player.subtitlesEnabled ? "captions.bubble.fill" : "captions.bubble")
+                        .font(.caption)
                 }
-                Button("Delay +250 ms") {
-                    viewModel.player.adjustSubtitleDelay(deltaMs: 250, persistIn: viewModel.catalog)
-                }
-                Button("Reset Subtitle Delay") {
-                    viewModel.player.adjustSubtitleDelay(deltaMs: 0, reset: true, persistIn: viewModel.catalog)
-                }
-                Divider()
-                Button("Customize Subtitles in Settings…") {
-                    viewModel.exitVideoFullscreen()
-                    viewModel.universal.activeTab = .settings
-                }
-            } label: {
-                Label("CC", systemImage: viewModel.player.subtitlesEnabled ? "captions.bubble.fill" : "captions.bubble")
-                    .font(.caption)
-            }
-            .ferriteCompactMenu()
-            .fixedSize()
+                .ferriteCompactMenu()
+                .fixedSize()
 
-            #if !os(tvOS)
-            Slider(
-                value: Binding(
-                    get: { Double(viewModel.player.volume) },
-                    set: { viewModel.player.volume = Float($0) }
-                ),
-                in: 0...1
-            )
-            .frame(width: 70)
-            #endif
-
-            AirPlayRoutePickerButton()
-                .frame(width: 22, height: 22)
-                .help("AirPlay 2 Route Picker")
-
-            Button {
-                viewModel.isShowingCastSheet = true
-            } label: {
-                Image(systemName: viewModel.castSession.active ? "tv.and.mediabox.fill" : "tv.and.mediabox")
-                    .foregroundStyle(viewModel.castSession.active ? Color.accentColor : .primary)
-            }
-            .buttonStyle(.plain)
-            .help("Cast via DLNA / AirPlay / Google Cast")
-
-            Button {
-                viewModel.player.showDiagnosticsHUD.toggle()
-            } label: {
-                Image(systemName: "waveform.path.ecg.rectangle")
-                    .foregroundStyle(viewModel.player.showDiagnosticsHUD ? Color.accentColor : .primary)
-            }
-            .buttonStyle(.plain)
-            .help("Toggle Statistics Pane")
-
-            // Explicit Full Screen / Exit Full Screen Button
-            Button {
-                if viewModel.isVideoFullscreen {
-                    viewModel.exitVideoFullscreen()
-                } else {
-                    viewModel.enterVideoFullscreen()
-                }
-            } label: {
-                Label(
-                    viewModel.isVideoFullscreen ? "Exit Full Screen" : "Full Screen",
-                    systemImage: viewModel.isVideoFullscreen
-                        ? "arrow.down.right.and.arrow.up.left"
-                        : "arrow.up.left.and.arrow.down.right"
+                #if !os(tvOS)
+                Slider(
+                    value: Binding(
+                        get: { Double(viewModel.player.volume) },
+                        set: { viewModel.player.volume = Float($0) }
+                    ),
+                    in: 0...1
                 )
-                .font(.caption.weight(.semibold))
-                .padding(.horizontal, 10)
-                .padding(.vertical, 5)
-                .background(Color.primary.opacity(0.10), in: Capsule())
+                .frame(width: 66)
+                #endif
+
+                AirPlayRoutePickerButton()
+                    .frame(width: 22, height: 22)
+                    .help("AirPlay 2 Route Picker")
+
+                Button {
+                    viewModel.isShowingCastSheet = true
+                } label: {
+                    Image(systemName: viewModel.castSession.active ? "tv.and.mediabox.fill" : "tv.and.mediabox")
+                        .foregroundStyle(viewModel.castSession.active ? Color.accentColor : .primary)
+                }
+                .buttonStyle(.plain)
+                .help("Cast via DLNA / AirPlay / Google Cast")
+
+                Button {
+                    viewModel.player.showDiagnosticsHUD.toggle()
+                } label: {
+                    Image(systemName: "waveform.path.ecg.rectangle")
+                        .foregroundStyle(viewModel.player.showDiagnosticsHUD ? Color.accentColor : .primary)
+                }
+                .buttonStyle(.plain)
+                .help("Toggle Statistics Pane")
+
+                // Explicit Full Screen / Exit Full Screen Button
+                Button {
+                    if viewModel.isVideoFullscreen {
+                        viewModel.exitVideoFullscreen()
+                    } else {
+                        viewModel.enterVideoFullscreen()
+                    }
+                } label: {
+                    Label(
+                        viewModel.isVideoFullscreen ? "Exit Full Screen" : "Full Screen",
+                        systemImage: viewModel.isVideoFullscreen
+                            ? "arrow.down.right.and.arrow.up.left"
+                            : "arrow.up.left.and.arrow.down.right"
+                    )
+                    .font(.caption.weight(.semibold))
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 5)
+                    .background(Color.primary.opacity(0.10), in: Capsule())
+                }
+                .buttonStyle(.plain)
+                .help(viewModel.isVideoFullscreen ? "Exit Full Screen (Esc)" : "Enter Full Screen")
             }
-            .buttonStyle(.plain)
-            .help(viewModel.isVideoFullscreen ? "Exit Full Screen (Esc)" : "Enter Full Screen")
+            .padding(.horizontal, 14)
+            .padding(.vertical, 10)
         }
-        .padding(.horizontal, 16)
-        .padding(.vertical, 10)
+        .frame(maxWidth: .infinity)
         .liquidGlassCard(cornerRadius: 18)
     }
 }

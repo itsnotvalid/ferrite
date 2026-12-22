@@ -126,6 +126,8 @@ pub struct GtkApi {
 
     pub gtk_scrolled_window_new: unsafe extern "C" fn() -> *mut GtkWidget,
     pub gtk_scrolled_window_set_child: unsafe extern "C" fn(*mut GtkWidget, *mut GtkWidget),
+    pub gtk_scrolled_window_set_policy:
+        Option<unsafe extern "C" fn(*mut GtkWidget, c_int, c_int)>,
 
     pub gtk_list_box_new: unsafe extern "C" fn() -> *mut GtkWidget,
     pub gtk_list_box_append: unsafe extern "C" fn(*mut GtkWidget, *mut GtkWidget),
@@ -234,6 +236,9 @@ impl GtkApi {
 
                     gtk_scrolled_window_new: gtk.sym("gtk_scrolled_window_new")?,
                     gtk_scrolled_window_set_child: gtk.sym("gtk_scrolled_window_set_child")?,
+                    gtk_scrolled_window_set_policy: gtk
+                        .sym("gtk_scrolled_window_set_policy")
+                        .ok(),
 
                     gtk_list_box_new: gtk.sym("gtk_list_box_new")?,
                     gtk_list_box_append: gtk.sym("gtk_list_box_append")?,
@@ -1344,12 +1349,18 @@ unsafe extern "C" fn on_app_activate(app: *mut GtkApplication, user_data: *mut c
     ctx.now_label = now_lbl;
     (gtk.gtk_box_append)(ctrl_bar, now_lbl);
 
-    (gtk.gtk_box_append)(stage_col, ctrl_bar);
+    let live_ctrl_scroll = (gtk.gtk_scrolled_window_new)();
+    (gtk.gtk_widget_set_hexpand)(live_ctrl_scroll, 1);
+    if let Some(set_policy) = gtk.gtk_scrolled_window_set_policy {
+        set_policy(live_ctrl_scroll, 1, 2); // AUTOMATIC horiz, NEVER vert
+    }
+    (gtk.gtk_scrolled_window_set_child)(live_ctrl_scroll, ctrl_bar);
+    ctx.live_ctrl_bar = live_ctrl_scroll;
+    (gtk.gtk_box_append)(stage_col, live_ctrl_scroll);
 
     // 3B. Dedicated Video (VOD) Tab Transport Bar (`-10s`, `Play/Pause`, `+10s`, `Stop`, Timeline Scrubber, Speed, M3U8 Resolution, Full Screen)
     let vod_bar = (gtk.gtk_box_new)(GTK_ORIENTATION_HORIZONTAL, 6);
     add_class(gtk, vod_bar, "vodbar");
-    ctx.vod_ctrl_bar = vod_bar;
 
     (gtk.gtk_box_append)(vod_bar, make_btn(gtk, "-10s", on_vod_seek_back_clicked, user_data));
     (gtk.gtk_box_append)(vod_bar, make_btn(gtk, "Play/Pause", on_play_pause_clicked, user_data));
@@ -1360,7 +1371,7 @@ unsafe extern "C" fn on_app_activate(app: *mut GtkApplication, user_data: *mut c
         let scale = scale_new(GTK_ORIENTATION_HORIZONTAL, 0.0, 1000.0, 1.0);
         if !scale.is_null() {
             (gtk.gtk_widget_set_hexpand)(scale, 1);
-            (gtk.gtk_widget_set_size_request)(scale, 160, -1);
+            (gtk.gtk_widget_set_size_request)(scale, 140, -1);
             (gtk.g_signal_connect_data)(
                 scale as *mut c_void,
                 CString::new("value-changed").unwrap().as_ptr(),
@@ -1392,9 +1403,17 @@ unsafe extern "C" fn on_app_activate(app: *mut GtkApplication, user_data: *mut c
     let vod_fs = make_btn(gtk, "Full Screen", on_fullscreen_toggle_clicked, user_data);
     ctx.vod_fullscreen_btn = vod_fs;
     (gtk.gtk_box_append)(vod_bar, vod_fs);
-    (gtk.gtk_widget_set_visible)(vod_bar, 0);
 
-    (gtk.gtk_box_append)(stage_col, vod_bar);
+    let vod_ctrl_scroll = (gtk.gtk_scrolled_window_new)();
+    (gtk.gtk_widget_set_hexpand)(vod_ctrl_scroll, 1);
+    if let Some(set_policy) = gtk.gtk_scrolled_window_set_policy {
+        set_policy(vod_ctrl_scroll, 1, 2); // AUTOMATIC horiz, NEVER vert
+    }
+    (gtk.gtk_scrolled_window_set_child)(vod_ctrl_scroll, vod_bar);
+    (gtk.gtk_widget_set_visible)(vod_ctrl_scroll, 0);
+    ctx.vod_ctrl_bar = vod_ctrl_scroll;
+
+    (gtk.gtk_box_append)(stage_col, vod_ctrl_scroll);
 
     // 4. Right Column: EPG Schedule & Click-to-Replay Catch-up (Live TV / TV Guide)
     let epg_col = (gtk.gtk_box_new)(GTK_ORIENTATION_VERTICAL, 8);

@@ -534,7 +534,11 @@ class HybridAndroidPlayer(private val context: Context) : FerriteCodecEngine.Lis
         }
 
         val lower = url.substringBefore('?').lowercase()
-        val preferExoForVod = isVodSession && !isUdpOrFlv && !exoTransportBlocked && engineMode != EngineMode.FORCE_RUST
+        val isRustNativeStream = probe == NativeBridge.ROUTE_RUST_HLS ||
+            probe == NativeBridge.ROUTE_RUST_MPEG_TS ||
+            probe == NativeBridge.ROUTE_RUST_FLV ||
+            probe == NativeBridge.ROUTE_RUST_UDP_RTP
+        val preferExoForVod = isVodSession && !isRustNativeStream && !exoTransportBlocked && engineMode != EngineMode.FORCE_RUST
         if (preferExoForVod ||
             (engineMode == EngineMode.AUTO_HYBRID &&
                 !exoTransportBlocked &&
@@ -586,7 +590,7 @@ class HybridAndroidPlayer(private val context: Context) : FerriteCodecEngine.Lis
         )
 
         if (engineMode == EngineMode.AUTO_HYBRID && !isUdpOrFlv && !exoTransportBlocked) {
-            mainHandler.postDelayed(watchdogRunnable, 3_800L)
+            mainHandler.postDelayed(watchdogRunnable, 10_000L)
         }
     }
 

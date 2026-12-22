@@ -885,6 +885,8 @@ struct WinRuntime {
     font_mono: HFONT,
     hover_pt: POINT,
     drag_target: DragTarget,
+    last_pointer_activity: std::time::Instant,
+    hud_auto_hidden: bool,
     settings_card_rects: Vec<(usize, RectI32)>,
     ui_toast: Option<(String, u8)>,
 }
@@ -1739,6 +1741,8 @@ pub fn run_windows_app() -> Result<(), String> {
             font_mono,
             hover_pt: POINT { x: -1, y: -1 },
             drag_target: DragTarget::None,
+            last_pointer_activity: std::time::Instant::now(),
+            hud_auto_hidden: false,
             settings_card_rects: Vec::with_capacity(36),
             ui_toast: None,
         });
@@ -2361,7 +2365,15 @@ unsafe extern "system" fn wnd_proc(
         WM_MOUSEMOVE => {
             let mx = (l_param & 0xFFFF) as i16 as i32;
             let my = ((l_param >> 16) & 0xFFFF) as i16 as i32;
+            let moved = mx != rt.hover_pt.x || my != rt.hover_pt.y;
             rt.hover_pt = POINT { x: mx, y: my };
+            if moved {
+                rt.last_pointer_activity = std::time::Instant::now();
+                if rt.hud_auto_hidden {
+                    rt.hud_auto_hidden = false;
+                    sync_video_window_rect(hwnd, rt);
+                }
+            }
 
             let mut rc = RECT::default();
             GetClientRect(hwnd, &mut rc);
@@ -2771,6 +2783,20 @@ unsafe extern "system" fn wnd_proc(
             0
         }
         WM_TIMER => {
+            if rt.app.is_fullscreen
+                && rt.app.is_playing
+                && rt.drag_target == DragTarget::None
+                && !rt.hud_auto_hidden
+                && rt.last_pointer_activity.elapsed() >= std::time::Duration::from_secs(3)
+            {
+                rt.hud_auto_hidden = true;
+                sync_video_window_rect(hwnd, rt);
+                InvalidateRect(hwnd, ptr::null(), 0);
+            } else if (!rt.app.is_fullscreen || !rt.app.is_playing) && rt.hud_auto_hidden {
+                rt.hud_auto_hidden = false;
+                sync_video_window_rect(hwnd, rt);
+                InvalidateRect(hwnd, ptr::null(), 0);
+            }
             if let Some((_, ref mut ticks)) = rt.ui_toast {
                 if *ticks > 0 {
                     *ticks -= 1;
@@ -3960,8 +3986,10 @@ unsafe fn paint_workspace(hdc: HDC, rt: &mut WinRuntime, w: i32, h: i32) {
         );
     }
 
-    // 4. WinUI 3 Interactive Transport Control Bar (VOD Scrubber in Video tab, Zapping in Live TV)
-    paint_transport_bar(hdc, rt, &layout, &pal);
+    // 4. WinUI 3 Interactive Transport Control Bar (auto-hides in fullscreen after 3s mouse idle)
+    if !(rt.app.is_fullscreen && rt.hud_auto_hidden) {
+        paint_transport_bar(hdc, rt, &layout, &pal);
+    }
 
     // 5. EPG & Catch-up Panel (Live TV)
     if let Some(epg_r) = layout.epg_panel {
