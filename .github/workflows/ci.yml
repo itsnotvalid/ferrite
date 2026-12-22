@@ -13,10 +13,74 @@ on:
 permissions:
   contents: read
 
+env:
+  CARGO_TERM_COLOR: always
+
 jobs:
+  # ============================================================================
+  # Stage 1: Fast Core Gate (Unit -> Integration -> Cross-Language FFI/JNI)
+  # ============================================================================
+  core-tests:
+    name: Core Tests (Unit, Integration, Opt-in Codecs, C-ABI & JNI)
+    runs-on: ubuntu-24.04
+    env:
+      CARGO_HOME: ${{ github.workspace }}/.cargo
+    steps:
+      - name: Checkout SHA-256 repository
+        run: |
+          git init --object-format=sha256 .
+          git remote add origin "https://github.com/${{ github.repository }}.git"
+          git fetch --no-tags --depth=1 origin "${{ github.sha }}"
+          git checkout --detach FETCH_HEAD
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "21"
+      - name: Install C-ABI & SQLite verification headers
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq clang libsqlite3-dev zlib1g-dev
+      - name: Cache Rust dependencies & build outputs
+        uses: threeal/cache-action@v1.0.0
+        with:
+          key: core-tests-linux-x86_64
+          version: ${{ hashFiles('**/Cargo.lock') }}
+          files: |
+            .cargo/registry/index
+            .cargo/registry/cache
+            .cargo/git/db
+            target
+      - name: 1. Run Core & Workspace unit tests
+        run: cargo test --workspace --lib --bins
+      - name: 2. Run Core & Media integration tests (incl. opt-in codecs)
+        run: |
+          cargo test -p ferrite-core -p ferrite-media --test '*'
+          cargo test -p ferrite-media --features "vvc,patent-hdr"
+      - name: 3. Run C-ABI (`ferrite.h`) and JVM JNI (`NativeBridge`) functional tests
+        run: |
+          cargo build --release -p ferrite-ffi
+          clang -Wall -Wextra -Werror \
+            -Iapps/apple/Sources/CFerrite/include \
+            crates/ferrite-ffi/tests/c_abi_smoke.c \
+            -Ltarget/release -lferrite_ffi -lsqlite3 -lz -lm -ldl -lpthread \
+            -Wl,-rpath,"$PWD/target/release" \
+            -o target/release/c_abi_smoke
+          ./target/release/c_abi_smoke
+
+          mkdir -p target/jni-test
+          javac -d target/jni-test crates/ferrite-ffi/tests/NativeBridge.java
+          java -ea -Djava.library.path="$PWD/target/release" -cp target/jni-test io.ngjames.ferrite.NativeBridge
+
+  # ============================================================================
+  # Stage 2: Parallel OS-Specific Tests, Builds & Packaging
+  # ============================================================================
   linux-packages:
     name: Linux (${{ matrix.arch_label }} — .deb, .rpm, .AppImage, .tar.gz)
+    needs: [core-tests]
     runs-on: ${{ matrix.runner }}
+    env:
+      CARGO_HOME: ${{ github.workspace }}/.cargo
     strategy:
       fail-fast: false
       matrix:
@@ -50,13 +114,19 @@ jobs:
             "https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-${{ matrix.appimage_arch }}.AppImage" \
             -o /usr/local/bin/appimagetool
           sudo chmod +x /usr/local/bin/appimagetool
-      - name: Run Core & Linux unit tests
-        run: cargo test --workspace --lib --bins
-      - name: Run Core & Media integration tests (incl. opt-in codecs)
-        run: |
-          cargo test --workspace --tests
-          cargo test -p ferrite-media --features "vvc,patent-hdr"
-      - name: Run C-ABI (`ferrite.h`) and Android JVM JNI (`NativeBridge`) functional tests
+      - name: Cache Rust dependencies & build outputs
+        uses: threeal/cache-action@v1.0.0
+        with:
+          key: linux-${{ matrix.arch_label }}
+          version: ${{ hashFiles('**/Cargo.lock') }}
+          files: |
+            .cargo/registry/index
+            .cargo/registry/cache
+            .cargo/git/db
+            target
+      - name: 1. Run Linux native unit tests
+        run: cargo test -p ferrite-linux --lib --bins
+      - name: 2. Run Linux ${{ matrix.arch_label }} C-ABI & JNI functional tests
         run: |
           cargo build --release -p ferrite-ffi
           clang -Wall -Wextra -Werror \
@@ -70,7 +140,7 @@ jobs:
           mkdir -p target/jni-test
           javac -d target/jni-test crates/ferrite-ffi/tests/NativeBridge.java
           java -ea -Djava.library.path="$PWD/target/release" -cp target/jni-test io.ngjames.ferrite.NativeBridge
-      - name: Package Linux (.deb, .rpm, .AppImage, .tar.gz)
+      - name: 3. Package Linux (.deb, .rpm, .AppImage, .tar.gz)
         run: |
           chmod +x ./scripts/build-linux.sh
           ./scripts/build-linux.sh --package
@@ -83,7 +153,10 @@ jobs:
 
   windows-packages:
     name: Windows (x86_64 & ARM64 — Setup.exe & Portable .zip)
+    needs: [core-tests]
     runs-on: windows-latest
+    env:
+      CARGO_HOME: ${{ github.workspace }}\.cargo
     steps:
       - name: Checkout SHA-256 repository
         shell: pwsh
@@ -108,7 +181,17 @@ jobs:
           if (-not (Test-Path "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe")) {
             choco install innosetup --no-progress -y
           }
-      - name: Run Core & Windows unit tests
+      - name: Cache Rust dependencies & build outputs
+        uses: threeal/cache-action@v1.0.0
+        with:
+          key: windows-x86_64-arm64
+          version: ${{ hashFiles('**/Cargo.lock') }}
+          files: |
+            .cargo/registry/index
+            .cargo/registry/cache
+            .cargo/git/db
+            target
+      - name: 1. Run Windows unit tests (Core & Win32 UI)
         shell: pwsh
         run: |
           $testOut = cargo test -p ferrite-core -p ferrite-media -p ferrite-ffi -p ferrite-windows --lib --bins 2>&1 | Tee-Object -Variable testOut
@@ -118,24 +201,17 @@ jobs:
             }
             exit $LASTEXITCODE
           }
-      - name: Run Core & Media integration tests (incl. opt-in codecs)
+      - name: 2. Run Windows integration tests
         shell: pwsh
         run: |
-          $testOut = cargo test -p ferrite-core -p ferrite-media -p ferrite-ffi --tests 2>&1 | Tee-Object -Variable testOut
+          $testOut = cargo test -p ferrite-core -p ferrite-media --test '*' 2>&1 | Tee-Object -Variable testOut
           if ($LASTEXITCODE -ne 0) {
             $testOut | Select-String -Pattern "error(\[|:)|FAILED|panicked" | Select-Object -Last 25 | ForEach-Object {
               Write-Host "::error::$($_.Line)"
             }
             exit $LASTEXITCODE
           }
-          $codecOut = cargo test -p ferrite-media --features "vvc,patent-hdr" 2>&1 | Tee-Object -Variable codecOut
-          if ($LASTEXITCODE -ne 0) {
-            $codecOut | Select-String -Pattern "error(\[|:)|FAILED|panicked" | Select-Object -Last 25 | ForEach-Object {
-              Write-Host "::error::$($_.Line)"
-            }
-            exit $LASTEXITCODE
-          }
-      - name: Run Windows C-ABI (`ferrite.h`) functional test
+      - name: 3. Run Windows C-ABI (`ferrite.h`) functional test
         shell: pwsh
         run: |
           cargo build --release -p ferrite-ffi
@@ -154,7 +230,7 @@ jobs:
             Write-Host "::error::Windows c_abi_smoke.exe failed with exit code $LASTEXITCODE"
             exit $LASTEXITCODE
           }
-      - name: Build Windows x86_64 & ARM64 Installers and Portable ZIPs
+      - name: 4. Build Windows x86_64 & ARM64 Installers and Portable ZIPs
         shell: pwsh
         run: |
           ./scripts/build-windows.ps1 -AllArch
@@ -167,7 +243,10 @@ jobs:
 
   apple-packages:
     name: Apple (macOS arm64/x86_64/Universal DMG + iOS/iPadOS & tvOS IPA)
+    needs: [core-tests]
     runs-on: macos-26
+    env:
+      CARGO_HOME: ${{ github.workspace }}/.cargo
     steps:
       - name: Checkout SHA-256 repository
         run: |
@@ -180,7 +259,18 @@ jobs:
           targets: aarch64-apple-darwin,x86_64-apple-darwin,aarch64-apple-ios,aarch64-apple-ios-sim,x86_64-apple-ios
       - name: Install nightly rust-src for Apple TV (tvOS) cross-std
         run: rustup toolchain install nightly --profile minimal --component rust-src
-      - name: Run Core & Media unit tests (macOS)
+      - name: Cache Rust & SwiftPM build outputs
+        uses: threeal/cache-action@v1.0.0
+        with:
+          key: apple-macos-26
+          version: ${{ hashFiles('**/Cargo.lock', 'apps/apple/Package.swift') }}
+          files: |
+            .cargo/registry/index
+            .cargo/registry/cache
+            .cargo/git/db
+            target
+            apps/apple/.build
+      - name: 1. Run macOS Core unit tests
         run: |
           set -o pipefail
           if ! cargo test -p ferrite-core -p ferrite-media -p ferrite-ffi --lib --bins 2>&1 | tee /tmp/apple-unit.log; then
@@ -189,16 +279,40 @@ jobs:
             done
             exit 1
           fi
-      - name: Run Core & Media integration tests (macOS, incl. opt-in codecs)
+      - name: 2. Run macOS Core integration tests
         run: |
           set -o pipefail
-          if ! (cargo test -p ferrite-core -p ferrite-media -p ferrite-ffi --tests && cargo test -p ferrite-media --features "vvc,patent-hdr") 2>&1 | tee /tmp/apple-int.log; then
+          if ! cargo test -p ferrite-core -p ferrite-media --test '*' 2>&1 | tee /tmp/apple-int.log; then
             grep -E "(error(\[|:)|FAILED|panicked)" /tmp/apple-int.log | tail -n 25 | while IFS= read -r line; do
               echo "::error::$line"
             done
             exit 1
           fi
-      - name: Build macOS (arm64, x86_64, Universal) DMGs, XCFramework & iOS/tvOS IPAs
+      - name: 3. Run macOS C-ABI (`ferrite.h`) & Apple Swift unit/functional tests (`swift test`)
+        run: |
+          set -o pipefail
+          cargo build --release -p ferrite-ffi
+          mkdir -p target/apple-universal/release
+          cp target/release/libferrite_ffi.a target/apple-universal/release/libferrite_ffi.a
+
+          clang -Wall -Wextra -Werror \
+            -Iapps/apple/Sources/CFerrite/include \
+            crates/ferrite-ffi/tests/c_abi_smoke.c \
+            target/apple-universal/release/libferrite_ffi.a \
+            -lsqlite3 -lz \
+            -o target/apple-universal/release/c_abi_smoke
+          ./target/apple-universal/release/c_abi_smoke
+
+          if ! swift test --package-path apps/apple 2>&1 | tee /tmp/apple-swift-test.log; then
+            grep -E "(error:|Test Case.*failed|XCTAssert|fatal)" /tmp/apple-swift-test.log | tail -n 25 | while IFS= read -r line; do
+              echo "::error::$line"
+            done
+            tail -n 15 /tmp/apple-swift-test.log | while IFS= read -r line; do
+              echo "::error::TAIL: $line"
+            done
+            exit 1
+          fi
+      - name: 4. Build macOS (arm64, x86_64, Universal) DMGs, XCFramework & iOS/iPadOS/tvOS IPAs
         run: |
           chmod +x ./scripts/build-apple.sh
           set -o pipefail
@@ -212,29 +326,7 @@ jobs:
             exit 1
           fi
           ls -lh dist/
-      - name: Run Apple Swift unit & functional tests (`swift test`)
-        run: |
-          set -o pipefail
-          if ! swift test --package-path apps/apple 2>&1 | tee /tmp/apple-swift-test.log; then
-            grep -E "(error:|Test Case.*failed|XCTAssert|fatal)" /tmp/apple-swift-test.log | tail -n 25 | while IFS= read -r line; do
-              echo "::error::$line"
-            done
-            tail -n 15 /tmp/apple-swift-test.log | while IFS= read -r line; do
-              echo "::error::TAIL: $line"
-            done
-            exit 1
-          fi
-      - name: Run macOS C-ABI (`ferrite.h`) functional test
-        run: |
-          set -o pipefail
-          clang -Wall -Wextra -Werror \
-            -Iapps/apple/Sources/CFerrite/include \
-            crates/ferrite-ffi/tests/c_abi_smoke.c \
-            target/apple-universal/release/libferrite_ffi.a \
-            -lsqlite3 -lz \
-            -o target/apple-universal/release/c_abi_smoke
-          ./target/apple-universal/release/c_abi_smoke
-      - name: Upload Apple Packages (macOS DMGs, iOS IPA, tvOS IPA, XCFramework)
+      - name: Upload Apple Packages (macOS DMGs, iOS/iPadOS IPA, tvOS IPA, XCFramework)
         uses: actions/upload-artifact@v4
         with:
           name: Ferrite-Apple-macOS-iOS-tvOS
@@ -242,7 +334,10 @@ jobs:
 
   android-packages:
     name: Android & Android TV (arm64-v8a, armeabi-v7a, x86_64 & Universal APKs)
+    needs: [core-tests]
     runs-on: ubuntu-latest
+    env:
+      CARGO_HOME: ${{ github.workspace }}/.cargo
     steps:
       - name: Checkout SHA-256 repository
         run: |
@@ -260,15 +355,17 @@ jobs:
       - uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: "8.10.2"
-      - name: Install host SQLite headers for Core & JNI test verification
-        run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y -qq libsqlite3-dev zlib1g-dev
-      - name: Run Core & Media unit & integration tests (incl. opt-in codecs)
-        run: |
-          cargo test -p ferrite-core -p ferrite-media -p ferrite-ffi --lib --tests
-          cargo test -p ferrite-media --features "vvc,patent-hdr"
-      - name: Run Android Kotlin unit & functional tests (`testDebugUnitTest`)
+      - name: Cache Rust NDK dependencies & build outputs
+        uses: threeal/cache-action@v1.0.0
+        with:
+          key: android-ndk
+          version: ${{ hashFiles('**/Cargo.lock', 'apps/android/app/build.gradle.kts') }}
+          files: |
+            .cargo/registry/index
+            .cargo/registry/cache
+            .cargo/git/db
+            target
+      - name: 1. Run Android Kotlin unit & functional tests (`testDebugUnitTest`)
         run: |
           set -o pipefail
           if ! gradle -p apps/android testDebugUnitTest --console=plain 2>&1 | tee /tmp/android-unit-test.log; then
@@ -280,13 +377,7 @@ jobs:
             done
             exit 1
           fi
-      - name: Run Android JVM JNI (`NativeBridge`) functional test
-        run: |
-          cargo build --release -p ferrite-ffi
-          mkdir -p target/jni-test
-          javac -d target/jni-test crates/ferrite-ffi/tests/NativeBridge.java
-          java -ea -Djava.library.path="$PWD/target/release" -cp target/jni-test io.ngjames.ferrite.NativeBridge
-      - name: Build Rust NDK JNI & Android/TV Split + Universal Release APKs
+      - name: 2. Build Rust NDK JNI & Android/TV Split + Universal Release APKs
         run: |
           curl -fsSL https://www.sqlite.org/2024/sqlite-amalgamation-3460100.zip -o /tmp/sqlite.zip
           sha256sum /tmp/sqlite.zip
@@ -315,12 +406,15 @@ jobs:
           name: Ferrite-Android-and-TV-APKs
           path: dist/*
 
+  # ============================================================================
+  # Stage 3: Pre-release Publication (Tags `v*` Only)
+  # ============================================================================
   github-release:
     name: Publish GitHub Release Assets
     permissions:
       contents: write
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: [linux-packages, windows-packages, apple-packages, android-packages]
+    needs: [core-tests, linux-packages, windows-packages, apple-packages, android-packages]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/download-artifact@v4
