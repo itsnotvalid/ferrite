@@ -244,15 +244,28 @@ public final class NativeBridge {
         assert endpoint.equals("http://127.0.0.1:" + mcpPort + "/mcp") : "Bad endpoint: " + endpoint;
         nativeMcpUpdateStatusJson(mcp, "{\"isPlaying\":true,\"currentChannelName\":\"TVB News HD\",\"hdrFormat\":\"HDR10 · 1000 nits\"}");
 
+        String stAfterMcp = nativeStoreGetSettingsJson(store);
+        String mcpToken = "";
+        int tokKey = stAfterMcp.indexOf("\"mcpAuthToken\":\"");
+        if (tokKey >= 0) {
+            int valStart = tokKey + "\"mcpAuthToken\":\"".length();
+            int valEnd = stAfterMcp.indexOf('"', valStart);
+            if (valEnd > valStart) {
+                mcpToken = stAfterMcp.substring(valStart, valEnd);
+            }
+        }
+        assert !mcpToken.isEmpty() : "Expected auto-generated mcpAuthToken in settings: " + stAfterMcp;
+
         java.net.HttpURLConnection conn = (java.net.HttpURLConnection) java.net.URI.create(endpoint).toURL().openConnection();
         conn.setRequestMethod("POST");
         conn.setDoOutput(true);
         conn.setRequestProperty("Content-Type", "application/json");
+        conn.setRequestProperty("Authorization", "Bearer " + mcpToken);
         byte[] reqBody = ("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\","
             + "\"params\":{\"name\":\"playback_play_channel\",\"arguments\":{\"channel_name\":\"TVB News\"}}}")
             .getBytes(StandardCharsets.UTF_8);
         conn.getOutputStream().write(reqBody);
-        assert conn.getResponseCode() == 200;
+        assert conn.getResponseCode() == 200 : "Expected HTTP 200, got " + conn.getResponseCode();
         String mcpResp = new String(conn.getInputStream().readAllBytes(), StandardCharsets.UTF_8);
         assert mcpResp.contains("TVB News HD") : "Unexpected MCP HTTP response: " + mcpResp;
 
