@@ -365,9 +365,7 @@ jobs:
           key: android-ndk
           version: ${{ hashFiles('**/Cargo.lock', 'apps/android/app/build.gradle.kts') }}
           files: |
-            .cargo/registry/index
-            .cargo/registry/cache
-            .cargo/git/db
+            .cargo/registry
             target
       - name: 1. Run Android Kotlin unit & functional tests (`testDebugUnitTest`)
         run: |
