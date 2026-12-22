@@ -8,7 +8,68 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) pair
 
 ## [Unreleased]
 
-- Repository documentation updates adding this `CHANGELOG.md` and matching GitHub Release notes across `v0.2.0-pre.1`, `v0.3.0-pre.1`, and `v0.3.0-pre.2`.
+- _No unreleased changes yet._
+
+---
+
+## [v0.3.0-pre.3] — 2026-12-22 (Pre-release)
+
+**Tag:** `v0.3.0-pre.3` · **Compare:** [`v0.3.0-pre.2...v0.3.0-pre.3`](https://github.com/ngjames/ferrite/compare/v0.3.0-pre.2...v0.3.0-pre.3)
+
+Deep security audit remediation, standard RustCrypto/CSPRNG migration, DNS-pinned SSRF protection, default-on MCP authentication with legacy install migration, atomic file/SSE locking, cross-platform transport hardening, and expanded security regression test suites.
+
+### Release Highlights
+
+#### Security & Cryptography
+- **Standard RustCrypto & OS CSPRNG (`ferrite-core`)**: Replaced hand-rolled HMAC, PBKDF2, constant-time equality, and salt RNG with audited `hmac`, `pbkdf2`, `subtle`, and `getrandom` crates; upgraded parental PIN hashing to `100,000`-iteration PBKDF2-HMAC-SHA256 with automatic legacy SHA-256 rehash-on-verify and brute-force attempt lockout.
+- **Default-On MCP Bearer Auth & Legacy Migration (`ferrite-core`)**: Enabled `mcp_auth_enabled = true` by default with a one-time migration upgrading existing installs, redacted secrets in MCP `backup_export`, and enforced concurrent SSE client limits (`8`) atomically with proper HTTP `503` headers.
+- **DNS-Pinned Webhook SSRF Protection & Redirect Hardening (`ferrite-core`, `apps/windows`)**: Resolved and pinned plugin webhook IP addresses before dispatch while disabling redirects and blocking RFC 1918/CGNAT/ULA/IPv4-mapped IPv6/loopback targets; switched cross-origin redirect header filtering to an explicit allow-list; blocked HTTPS→HTTP downgrades; shared core redirect validation with Windows `win32_net.rs`.
+- **Curl Config & Subprocess Safety (`ferrite-core`)**: Created private `0600` curl `-K` config files atomically with `create_new` and unpredictable filenames, rejected control-character injection, capped response reads (`32 MiB`), and drained `stderr` concurrently to prevent pipe deadlocks.
+- **Send-to-TV & Transport Hardening (`ferrite-core`, `ferrite-media`, `ferrite-ffi`)**: Created Send-to-TV inbox uploads atomically via `create_new` with extension allow-list, `256 MiB` quota, constant-time CSRF on all mutating endpoints (including `/api/play-now`), and `416` on empty Range requests; blocked `libmpv` pseudo-protocols (`edl://`, `av://`, `fd://`, `-` prefix), remote HLS → `file://` transitions, and silent SSM→ASM fallback; enforced HTTPS for non-loopback WebDAV Cloud Sync, OpenSubtitles direct downloads, and default Xtream base URLs; preserved 64-bit `JsonValue` integers and guarded non-finite JSON numbers; added `sqlite3_busy_timeout(5000)` and JNI UTF-16 `Drop` guards.
+- **Native Client & CI Hardening**: Added Android `network_security_config.xml`, opt-in release/debug signing config, `LanDropServer` thread pool/HTML escaping/SSRF validation, and deferred native teardown reaper; hardened Apple ATS (`NSAllowsLocalNetworking`), concealed/expiring MCP clipboard copies, ESDS cookie bounds, `LanRemoteImportServer` strict `Content-Length`/HTML escaping, and hardened runtime signing support; added `32 MiB` HTTP caps on Linux/Windows, `RTLD_LOCAL` on Linux, `runasoriginaluser` on Windows installer, and least-privilege `contents: read` CI permissions.
+
+#### Documentation & Tests
+- Added comprehensive security regression test suites across `crates/ferrite-core/tests/security_audit_tests.rs`, `crates/ferrite-media/tests/security_audit_tests.rs`, `apps/android/app/src/test/java/io/ngjames/ferrite/SecurityAuditTests.kt`, and `apps/apple/Tests/FerriteSecurityTests/SecurityAuditTests.swift`.
+- Aligned `README.md` and `CHANGELOG.md` license wording with `MITNC-1.0` (source-available, non-commercial).
+
+### Commits in `v0.3.0-pre.3`
+
+- **`bf4c1d4`** *(2026-12-22)* — `chore: update Cargo.lock for hmac, pbkdf2, subtle, and getrandom`
+  - Locked dependency resolution for the four pure-Rust cryptography crates added in `5925ac6`.
+- **`348524d`** *(2026-12-22)* — `docs: align README and CHANGELOG license wording with MITNC-1.0`
+  - Updated license phrasing across `README.md` and `CHANGELOG.md` to accurately reflect `MITNC-1.0` non-commercial source-available terms.
+- **`47cd390`** *(2026-12-22)* — `fix(core): drain curl stderr concurrently and guard non-finite JSON numbers`
+  - Spawned a background reader thread for curl `stderr` to prevent pipe buffer deadlocks and guarded non-finite floating-point JSON numbers in `http_client.rs` and `json.rs`.
+- **`1015e47`** *(2026-12-22)* — `fix(mcp): enforce SSE client limit atomically and send proper 503 headers`
+  - Eliminated check-then-act races on the MCP SSE client cap and returned properly framed HTTP `503 Service Unavailable` headers when at capacity.
+- **`afa17ef`** *(2026-12-22)* — `fix(security): create Send-to-TV uploads atomically with create_new`
+  - Replaced existence-check-then-write with atomic `OpenOptions::create_new(true)` upload creation in `send_to_tv.rs` to prevent overwrite/TOCTOU races.
+- **`06c7435`** *(2026-12-22)* — `fix(security): share core redirect validation in win32_net`
+  - Reused `ferrite-core` redirect validation inside `apps/windows/src/win32_net.rs` to enforce consistent scheme and downgrade protections.
+- **`c49544c`** *(2026-12-22)* — `fix(security): use header allowlist for cross-origin redirects`
+  - Replaced cross-origin redirect header denylisting with an explicit safe-header allow-list in `http_client.rs`.
+- **`5925ac6`** *(2026-12-22)* — `refactor(crypto): replace hand-rolled HMAC, PBKDF2, ct_eq, and salt RNG with standard crates`
+  - Migrated `crates/ferrite-core/src/sha256.rs` to `hmac`, `pbkdf2`, `subtle`, and `getrandom`.
+- **`9554ba5`** *(2026-12-22)* — `fix(security): upgrade legacy parental PIN hashes and add attempt lockout`
+  - Automatically upgraded legacy SHA-256 parental PIN hashes to PBKDF2 upon successful verification and added rate-limited attempt lockout in `library.rs`.
+- **`be4b990`** *(2026-12-22)* — `fix(security): add one-time migration enabling MCP auth for legacy installs`
+  - Added a one-time SQLite migration in `store.rs` so existing installations automatically opt into MCP Bearer authentication.
+- **`8c81dee`** *(2026-12-22)* — `fix(security): use create_new with random name and reject control chars in curl config`
+  - Hardened curl `-K` temporary config creation with random names, `create_new(true)`, and strict control-character rejection in `http_client.rs`.
+- **`dde9ad7`** *(2026-12-22)* — `fix(security): pin plugin webhook DNS resolution and disable redirects`
+  - Pinned validated webhook DNS results to prevent DNS-rebinding TOCTOU and disabled HTTP redirects on plugin webhook requests in `plugins.rs` and `http_client.rs`.
+- **`5454a1d`** *(2026-12-22)* — `test(jni): attach Bearer token in NativeBridge MCP smoke test`
+  - Updated `crates/ferrite-ffi/tests/NativeBridge.java` to authenticate with the auto-generated MCP Bearer token.
+- **`9bcd8a5`** *(2026-12-22)* — `fix(security): integrate security audit fixes and regression tests`
+  - Integrated the full multi-platform security audit patch across `ferrite-core`, `ferrite-media`, `ferrite-ffi`, Apple, Android, Windows, Linux, and CI, fixing Swift/Rust compile issues and adding regression tests.
+- **`1f5eec7`** *(2026-12-22)* — `docs: add CHANGELOG.md with per-build release notes and commit descriptions`
+  - Added `CHANGELOG.md` and linked it from `README.md`.
+
+### Release Artifacts (`22` Packages)
+- **Apple**: `Ferrite-0.3.0-macos-arm64.dmg`, `Ferrite-0.3.0-macos-x86_64.dmg`, `Ferrite-0.3.0-macos-universal.dmg`, `Ferrite-0.3.0-ios-arm64.ipa`, `Ferrite-0.3.0-tvos-arm64.ipa`, `Ferrite-0.3.0-FerriteFFI.xcframework.zip`
+- **Windows**: `Ferrite-0.3.0-windows-x86_64-setup.exe`, `Ferrite-0.3.0-windows-x86_64-portable.zip`, `Ferrite-0.3.0-windows-arm64-setup.exe`, `Ferrite-0.3.0-windows-arm64-portable.zip`
+- **Linux (`x86_64` & `arm64`)**: `ferrite_0.3.0_amd64.deb`, `ferrite_0.3.0_arm64.deb`, `ferrite-0.3.0-1.x86_64.rpm`, `ferrite-0.3.0-1.aarch64.rpm`, `Ferrite-0.3.0-linux-x86_64.AppImage`, `Ferrite-0.3.0-linux-aarch64.AppImage`, `Ferrite-0.3.0-linux-x86_64.tar.gz`, `Ferrite-0.3.0-linux-arm64.tar.gz`
+- **Android & TV**: `Ferrite-0.3.0-android-arm64-v8a.apk`, `Ferrite-0.3.0-android-armeabi-v7a.apk`, `Ferrite-0.3.0-android-x86_64.apk`, `Ferrite-0.3.0-android-universal.apk`
 
 ---
 
