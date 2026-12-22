@@ -5,6 +5,7 @@ use std::collections::VecDeque;
 
 use crate::audio::{AudioFormat, BroadcastAudioFramer, NormalizedAudioFrame};
 use crate::flv::FlvDemuxer;
+use crate::fmp4::{looks_like_fmp4, Fmp4Demuxer};
 use crate::probe::{probe_stream, ContainerFormat, EngineRoute, FallbackReason};
 use crate::rtp_udp::{RtpReorderBuffer, RtpReorderStats};
 use crate::subtitles::{
@@ -184,6 +185,7 @@ enum ActiveDemuxMode {
     Undecided,
     MpegTs,
     Flv(FlvDemuxer),
+    Fmp4(Fmp4Demuxer),
 }
 
 /// Unified push/datagram media session supporting:
@@ -379,6 +381,9 @@ impl TsMediaSession {
     pub fn notify_segment_boundary(&mut self, discontinuity: bool) {
         self.demuxer.notify_segment_boundary(discontinuity);
         if discontinuity {
+            if let ActiveDemuxMode::Fmp4(ref mut fmp4) = self.mode {
+                fmp4.notify_discontinuity();
+            }
             if let Some(ref mut vn) = self.video_norm {
                 vn.reset_on_discontinuity();
             }
@@ -386,7 +391,7 @@ impl TsMediaSession {
         }
     }
 
-    /// Feeds an ordered TCP/HTTP chunk (MPEG-TS or HTTP-FLV).
+    /// Feeds an ordered TCP/HTTP chunk (MPEG-TS, HTTP-FLV, or CMAF fMP4).
     pub fn push_chunk(&mut self, chunk: &[u8]) -> Vec<PipelineEvent> {
         let mut events = Vec::new();
         if chunk.is_empty() {
@@ -397,6 +402,8 @@ impl TsMediaSession {
         if matches!(self.mode, ActiveDemuxMode::Undecided) {
             if chunk.len() >= 4 && &chunk[..4] == b"FLV\x01" {
                 self.mode = ActiveDemuxMode::Flv(FlvDemuxer::new());
+            } else if looks_like_fmp4(chunk) {
+                self.mode = ActiveDemuxMode::Fmp4(Fmp4Demuxer::new());
             } else if chunk.len() >= 16 {
                 match probe_stream(&self.url, None, chunk) {
                     EngineRoute::RustPipeline(ContainerFormat::Flv) => {
@@ -420,6 +427,27 @@ impl TsMediaSession {
             ActiveDemuxMode::Flv(ref mut flv) => {
                 let flv_events = flv.push_bytes(chunk);
                 for ev in flv_events {
+                    match ev {
+                        PipelineEvent::VideoFrame(ref vf) => {
+                            if let Some(ref fmt) = vf.new_format {
+                                self.last_video_format = Some(fmt.clone());
+                            }
+                            self.video_frames_emitted += 1;
+                        }
+                        PipelineEvent::AudioFrame(ref af) => {
+                            if let Some(ref fmt) = af.new_format {
+                                self.last_audio_format = Some(fmt.clone());
+                            }
+                            self.audio_frames_emitted += 1;
+                        }
+                        PipelineEvent::FallbackToNativePlayer(_) => {}
+                    }
+                    events.push(ev);
+                }
+            }
+            ActiveDemuxMode::Fmp4(ref mut fmp4) => {
+                let fmp4_events = fmp4.push_bytes(chunk);
+                for ev in fmp4_events {
                     match ev {
                         PipelineEvent::VideoFrame(ref vf) => {
                             if let Some(ref fmt) = vf.new_format {
@@ -481,8 +509,10 @@ impl TsMediaSession {
 
     pub fn demux_stats(&self) -> TsDemuxStats {
         let mut s = self.demuxer.stats;
-        if let ActiveDemuxMode::Flv(ref flv) = self.mode {
-            s.packets_processed = flv.tags_processed;
+        match self.mode {
+            ActiveDemuxMode::Flv(ref flv) => s.packets_processed = flv.tags_processed,
+            ActiveDemuxMode::Fmp4(ref fmp4) => s.packets_processed = fmp4.fragments_processed,
+            _ => {}
         }
         s.cc_discontinuities += self.rtp_reorder.stats.sequence_gaps;
         s

@@ -457,6 +457,7 @@ public final class RustSampleBufferEngine: NSObject {
             }
             var currentManifestURL = manifestURL
             var registeredSubRenditions = false
+            var fetchedInitMapURI: String? = nil
 
             while !Task.isCancelled {
                 guard let self else { return }
@@ -557,6 +558,27 @@ public final class RustSampleBufferEngine: NSObject {
                     if action.kind == "fallback" {
                         self.notifyFallback(action.reason ?? "hls_fallback")
                         return
+                    }
+
+                    if let mapURI = action.initMapUri,
+                       !mapURI.isEmpty,
+                       mapURI != fetchedInitMapURI,
+                       let mapURL = URL(string: mapURI)
+                    {
+                        var mapReq = URLRequest(url: mapURL)
+                        Self.applyCustomHeaders(&mapReq, userAgent: userAgent, referer: referer)
+                        let (mapBytes, mapResp) = try await fetchSession.data(for: mapReq)
+                        if let http = mapResp as? HTTPURLResponse, (200..<300).contains(http.statusCode), !mapBytes.isEmpty {
+                            fetchedInitMapURI = mapURI
+                            self.mediaQueue.sync {
+                                guard let h = self.sessionHandle else { return }
+                                mapBytes.withUnsafeBytes { rawBuf in
+                                    if let base = rawBuf.bindMemory(to: UInt8.self).baseAddress {
+                                        _ = ferrite_media_session_push(h, base, rawBuf.count)
+                                    }
+                                }
+                            }
+                        }
                     }
 
                     let segments = action.segments ?? []

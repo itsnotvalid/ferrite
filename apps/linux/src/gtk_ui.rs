@@ -1325,6 +1325,7 @@ unsafe extern "C" fn on_app_activate(app: *mut GtkApplication, user_data: *mut c
     (gtk.gtk_box_append)(ctrl_bar, make_btn(gtk, "↑ Prev", on_prev_clicked, user_data));
     (gtk.gtk_box_append)(ctrl_bar, make_btn(gtk, "↓ Next", on_next_clicked, user_data));
     (gtk.gtk_box_append)(ctrl_bar, make_btn(gtk, "★ Fav", on_fav_clicked, user_data));
+    (gtk.gtk_box_append)(ctrl_bar, make_btn(gtk, "Copy Link", on_copy_stream_link_clicked, user_data));
     let live_res = make_btn(gtk, "Res: Auto", on_hls_res_clicked, user_data);
     ctx.live_res_btn = live_res;
     (gtk.gtk_box_append)(ctrl_bar, live_res);
@@ -3289,6 +3290,52 @@ unsafe extern "C" fn on_fav_clicked(_btn: *mut GtkWidget, user_data: *mut c_void
         }
         refresh_channels_list(gtk, ctx);
     }
+}
+
+unsafe extern "C" fn on_copy_stream_link_clicked(_btn: *mut GtkWidget, user_data: *mut c_void) {
+    let Ok(gtk) = GtkApi::get() else { return };
+    let ctx = &mut *(user_data as *mut LinuxGuiContext);
+    let Some(cid) = ctx.selected_channel_id else { return };
+    let Some(ch) = ctx.channels.iter().find(|c| c.id == cid) else {
+        return;
+    };
+    let url = ch.active_url.clone();
+    let copied = copy_text_to_linux_clipboard(&url);
+    let msg = if copied {
+        format!("Copied stream link: {}", url)
+    } else {
+        format!("Stream URL: {}", url)
+    };
+    set_status_label(gtk, ctx, &msg);
+}
+
+fn copy_text_to_linux_clipboard(text: &str) -> bool {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+    let candidates: &[(&str, &[&str])] = &[
+        ("wl-copy", &[]),
+        ("xclip", &["-selection", "clipboard"]),
+        ("xsel", &["--clipboard", "--input"]),
+    ];
+    for (bin, args) in candidates {
+        if let Ok(mut child) = Command::new(bin)
+            .args(*args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+        {
+            if let Some(mut stdin) = child.stdin.take() {
+                if stdin.write_all(text.as_bytes()).is_ok() {
+                    drop(stdin);
+                    if child.wait().map(|s| s.success()).unwrap_or(false) {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    false
 }
 
 unsafe extern "C" fn on_audio_track_clicked(_btn: *mut GtkWidget, user_data: *mut c_void) {

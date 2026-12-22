@@ -21,6 +21,12 @@ public struct MainWorkspaceView: View {
     @State private var isSidebarCollapsed: Bool = false
     @State private var isPlayerHudVisible: Bool = true
     @State private var hudAutoHideTask: Task<Void, Never>?
+    @State private var editingPlaylist: PlaylistSummary? = nil
+    @State private var editFeedName: String = ""
+    @State private var editFeedUrl: String = ""
+    @State private var editFeedEpgUrl: String = ""
+    @State private var isSavingFeedEdit: Bool = false
+    @Namespace private var tabBarNamespace
 
     private enum MobilePane: String, CaseIterable, Identifiable {
         case channels = "Channels"
@@ -41,8 +47,40 @@ public struct MainWorkspaceView: View {
         #endif
     }
 
+    private var isIPadLayout: Bool {
+        #if os(iOS)
+        return UIDevice.current.userInterfaceIdiom == .pad
+        #else
+        return false
+        #endif
+    }
+
+    @ViewBuilder
+    private func tabDestinationView(for tab: WorkspaceTab) -> some View {
+        switch tab {
+        case .library:
+            MediaLibraryView(viewModel: viewModel)
+        case .video:
+            VideoPlayerTabView(viewModel: viewModel)
+        case .tvGuide:
+            TVGuideGridView(viewModel: viewModel)
+        case .shares:
+            FilesAndSharesView(viewModel: viewModel)
+        case .plugins:
+            PluginsManagerView(viewModel: viewModel)
+        case .settings:
+            SettingsTabView(viewModel: viewModel)
+        case .liveTV:
+            if isCompactPhoneLayout {
+                compactPhoneWorkspace
+            } else {
+                resizableDesktopAndTabletWorkspace
+            }
+        }
+    }
+
     public var body: some View {
-        VStack(spacing: 0) {
+        Group {
             if viewModel.isVideoFullscreen {
                 Group {
                     if viewModel.universal.activeTab == .video || viewModel.primaryPlayer.isVodPlayback {
@@ -53,40 +91,37 @@ public struct MainWorkspaceView: View {
                 }
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .ignoresSafeArea()
+                .transition(.opacity.combined(with: .scale(scale: 0.985)))
             } else {
-                if !isCompactPhoneLayout {
-                    liquidGlassTopTabHeader
-                }
-
-                Group {
-                    switch viewModel.universal.activeTab {
-                    case .library:
-                        MediaLibraryView(viewModel: viewModel)
-                    case .video:
-                        VideoPlayerTabView(viewModel: viewModel)
-                    case .tvGuide:
-                        TVGuideGridView(viewModel: viewModel)
-                    case .shares:
-                        FilesAndSharesView(viewModel: viewModel)
-                    case .plugins:
-                        PluginsManagerView(viewModel: viewModel)
-                    case .settings:
-                        SettingsTabView(viewModel: viewModel)
-                    case .liveTV:
-                        if isCompactPhoneLayout {
-                            compactPhoneWorkspace
-                        } else {
-                            resizableDesktopAndTabletWorkspace
+                #if os(iOS)
+                if #available(iOS 18.0, *), isIPadLayout {
+                    // Native Apple iPadOS 18/26 HIG: sidebarAdaptable floating Liquid Glass top tab bar
+                    // that seamlessly morphs into a collapsible sidebar and adapts in Split View / Stage Manager.
+                    TabView(selection: Binding(
+                        get: { viewModel.universal.activeTab },
+                        set: { newTab in
+                            withAnimation(.spring(response: 0.30, dampingFraction: 0.85)) {
+                                viewModel.universal.activeTab = newTab
+                            }
+                        }
+                    )) {
+                        ForEach(WorkspaceTab.allCases) { tab in
+                            Tab(tab.rawValue, systemImage: tab.systemImage, value: tab) {
+                                tabDestinationView(for: tab)
+                                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                            }
                         }
                     }
+                    .tabViewStyle(.sidebarAdaptable)
+                } else {
+                    standardChromeLayout
                 }
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-
-                if isCompactPhoneLayout {
-                    liquidGlassCompactBottomBar
-                }
+                #else
+                standardChromeLayout
+                #endif
             }
         }
+        .animation(.spring(response: 0.30, dampingFraction: 0.86), value: viewModel.isVideoFullscreen)
         .preferredColorScheme(viewModel.universal.themeMode.colorScheme)
         .tint(viewModel.universal.accentPalette.color)
         .background(viewModel.universal.themeMode == .amoledBlack ? Color.black : Color.clear)
@@ -95,6 +130,9 @@ public struct MainWorkspaceView: View {
         }
         .sheet(isPresented: $viewModel.isShowingImportSheet) {
             ImportPlaylistSheet(viewModel: viewModel)
+        }
+        .sheet(item: $editingPlaylist) { playlist in
+            editLiveFeedSheet(for: playlist)
         }
         .sheet(isPresented: $viewModel.isShowingCastSheet) {
             CastControlSheet(viewModel: viewModel)
@@ -115,106 +153,210 @@ public struct MainWorkspaceView: View {
         }
     }
 
+    private var standardChromeLayout: some View {
+        VStack(spacing: 0) {
+            if !isCompactPhoneLayout {
+                liquidGlassTopTabHeader
+            }
+
+            ZStack {
+                tabDestinationView(for: viewModel.universal.activeTab)
+                    .id(viewModel.universal.activeTab)
+                    .transition(.opacity.combined(with: .scale(scale: 0.992)))
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .animation(.spring(response: 0.28, dampingFraction: 0.86), value: viewModel.universal.activeTab)
+
+            if isCompactPhoneLayout {
+                liquidGlassCompactBottomBar
+            }
+        }
+    }
+
     // MARK: - Liquid Glass Floating Navigation Bars
 
     private var liquidGlassTopTabHeader: some View {
-        HStack(spacing: 10) {
-            if viewModel.universal.activeTab == .liveTV {
-                Button {
-                    withAnimation(.spring(response: 0.25, dampingFraction: 0.84)) {
-                        isSidebarCollapsed.toggle()
-                    }
-                } label: {
-                    Image(systemName: "sidebar.left")
-                        .font(.callout.weight(.semibold))
-                        .padding(7)
-                }
-                .buttonStyle(.plain)
-                .liquidGlassCapsule()
-                .help(isSidebarCollapsed ? "Show Resizable Sidebar" : "Hide Resizable Sidebar")
-            }
-
-            HStack(spacing: 4) {
-                ForEach(WorkspaceTab.allCases) { tab in
-                    let isSelected = viewModel.universal.activeTab == tab
+        LiquidGlassGroup(spacing: 8) {
+            HStack(spacing: 8) {
+                if viewModel.universal.activeTab == .liveTV {
                     Button {
-                        withAnimation(.spring(response: 0.24, dampingFraction: 0.86)) {
-                            viewModel.universal.activeTab = tab
+                        withAnimation(.spring(response: 0.26, dampingFraction: 0.84)) {
+                            isSidebarCollapsed.toggle()
                         }
                     } label: {
-                        HStack(spacing: 6) {
-                            Image(systemName: tab.systemImage)
-                                .font(.caption.weight(.semibold))
-                            Text(tab.rawValue)
-                                .font(.subheadline.weight(isSelected ? .semibold : .medium))
-                            if tab == .video && viewModel.primaryPlayer.isVodPlayback && viewModel.primaryPlayer.isPlaying {
-                                Circle()
-                                    .fill(viewModel.universal.accentPalette.color)
-                                    .frame(width: 6, height: 6)
-                            }
-                        }
-                        .padding(.horizontal, 13)
-                        .padding(.vertical, 6)
-                        .foregroundStyle(isSelected ? viewModel.universal.accentPalette.color : .primary.opacity(0.84))
-                        .background {
-                            if isSelected {
-                                Capsule(style: .continuous)
-                                    .fill(viewModel.universal.accentPalette.color.opacity(0.20))
-                                    .overlay(
-                                        Capsule(style: .continuous)
-                                            .strokeBorder(viewModel.universal.accentPalette.color.opacity(0.45), lineWidth: 0.8)
-                                    )
-                            }
-                        }
-                    }
-                    .buttonStyle(.plain)
-                }
-            }
-            .padding(4)
-            .liquidGlassCapsule(interactive: false)
-
-            Spacer()
-
-            if viewModel.universal.activeTab == .liveTV {
-                HStack(spacing: 8) {
-                    Button {
-                        viewModel.isShowingImportSheet = true
-                    } label: {
-                        Label("Add Source", systemImage: "plus")
-                            .font(.caption.weight(.semibold))
-                            .padding(.horizontal, 10)
-                            .padding(.vertical, 6)
+                        Image(systemName: "sidebar.left")
+                            .font(.callout.weight(.semibold))
+                            .padding(7)
                     }
                     .buttonStyle(.plain)
                     .liquidGlassCapsule()
+                    .ferritePointerHover()
+                    .help(isSidebarCollapsed ? "Show Resizable Sidebar" : "Hide Resizable Sidebar")
+                }
 
-                    Button {
-                        viewModel.toggleMultiView()
-                    } label: {
-                        Image(systemName: viewModel.isMultiViewEnabled ? "square.grid.2x2.fill" : "square.grid.2x2")
-                            .font(.callout)
-                            .padding(7)
+                // Horizontally scrollable Liquid Glass tab bar so ALL 7 tabs (including Settings)
+                // remain reachable and clickable even at the 960x600 minimum desktop window size.
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 3) {
+                        ForEach(WorkspaceTab.allCases) { tab in
+                            let isSelected = viewModel.universal.activeTab == tab
+                            Button {
+                                withAnimation(.spring(response: 0.28, dampingFraction: 0.84)) {
+                                    viewModel.universal.activeTab = tab
+                                }
+                            } label: {
+                                HStack(spacing: 5) {
+                                    Image(systemName: tab.systemImage)
+                                        .font(.caption.weight(.semibold))
+                                    Text(tab.rawValue)
+                                        .font(.subheadline.weight(isSelected ? .semibold : .medium))
+                                        .lineLimit(1)
+                                    if tab == .video && viewModel.primaryPlayer.isVodPlayback && viewModel.primaryPlayer.isPlaying {
+                                        Circle()
+                                            .fill(viewModel.universal.accentPalette.color)
+                                            .frame(width: 6, height: 6)
+                                    }
+                                }
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 6)
+                                .foregroundStyle(isSelected ? viewModel.universal.accentPalette.color : .primary.opacity(0.84))
+                                .background {
+                                    if isSelected {
+                                        Capsule(style: .continuous)
+                                            .fill(viewModel.universal.accentPalette.color.opacity(0.20))
+                                            .overlay(
+                                                Capsule(style: .continuous)
+                                                    .strokeBorder(viewModel.universal.accentPalette.color.opacity(0.45), lineWidth: 0.8)
+                                            )
+                                            .liquidGlassMorphID("activeWorkspaceTab", in: tabBarNamespace)
+                                    }
+                                }
+                            }
+                            .buttonStyle(.plain)
+                            .ferritePointerHover()
+                        }
                     }
-                    .buttonStyle(.plain)
-                    .liquidGlassCapsule(tint: viewModel.isMultiViewEnabled ? viewModel.universal.accentPalette.color : nil)
-                    .help("Toggle 4-Stream Multi-View Grid")
+                    .padding(4)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .liquidGlassCapsule(interactive: false)
 
-                    Button {
-                        viewModel.isShowingEPGInspector.toggle()
-                    } label: {
-                        Image(systemName: "sidebar.right")
-                            .font(.callout)
-                            .padding(7)
+                if viewModel.universal.activeTab == .liveTV {
+                    HStack(spacing: 6) {
+                        Button {
+                            viewModel.isShowingImportSheet = true
+                        } label: {
+                            Label("Add Feed", systemImage: "plus")
+                                .font(.caption.weight(.semibold))
+                                .padding(.horizontal, 10)
+                                .padding(.vertical, 6)
+                        }
+                        .buttonStyle(.plain)
+                        .liquidGlassCapsule()
+                        .ferritePointerHover()
+                        .help("Add M3U / Xtream Live Feed")
+
+                        Button {
+                            viewModel.toggleMultiView()
+                        } label: {
+                            Image(systemName: viewModel.isMultiViewEnabled ? "square.grid.2x2.fill" : "square.grid.2x2")
+                                .font(.callout)
+                                .padding(7)
+                        }
+                        .buttonStyle(.plain)
+                        .liquidGlassCapsule(tint: viewModel.isMultiViewEnabled ? viewModel.universal.accentPalette.color : nil)
+                        .ferritePointerHover()
+                        .help("Toggle 4-Stream Multi-View Grid")
+
+                        Button {
+                            viewModel.isShowingEPGInspector.toggle()
+                        } label: {
+                            Image(systemName: "sidebar.right")
+                                .font(.callout)
+                                .padding(7)
+                        }
+                        .buttonStyle(.plain)
+                        .liquidGlassCapsule(tint: viewModel.isShowingEPGInspector ? viewModel.universal.accentPalette.color : nil)
+                        .ferritePointerHover()
+                        .help("Toggle Programme Guide & Catch-up Inspector")
                     }
-                    .buttonStyle(.plain)
-                    .liquidGlassCapsule(tint: viewModel.isShowingEPGInspector ? viewModel.universal.accentPalette.color : nil)
-                    .help("Toggle Programme Guide & Catch-up Inspector")
+                    .fixedSize()
                 }
             }
         }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 8)
+        .padding(.horizontal, 12)
+        .padding(.vertical, 7)
         .ferriteBarBackground()
+    }
+
+    private func beginEditingFeed(_ playlist: PlaylistSummary) {
+        editFeedName = playlist.name
+        editFeedUrl = playlist.sourceUrl ?? ""
+        editFeedEpgUrl = playlist.epgUrl ?? ""
+        editingPlaylist = playlist
+    }
+
+    private func editLiveFeedSheet(for playlist: PlaylistSummary) -> some View {
+        VStack(alignment: .leading, spacing: 14) {
+            HStack {
+                Label("Edit Live Feed", systemImage: "antenna.radiowaves.left.and.right")
+                    .font(.title3.weight(.semibold))
+                Spacer()
+                Text(playlist.sourceKind.uppercased())
+                    .font(.caption2.weight(.bold).monospaced())
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 3)
+                    .background(.quaternary, in: Capsule())
+            }
+
+            VStack(alignment: .leading, spacing: 6) {
+                Text("Feed Name").font(.caption).foregroundStyle(.secondary)
+                TextField("My IPTV Feed", text: $editFeedName)
+                    .ferriteRoundedTextField()
+            }
+
+            VStack(alignment: .leading, spacing: 6) {
+                Text("M3U / M3U8 Playlist URL").font(.caption).foregroundStyle(.secondary)
+                TextField("https://example.com/playlist.m3u8", text: $editFeedUrl)
+                    .ferriteRoundedTextField()
+            }
+
+            VStack(alignment: .leading, spacing: 6) {
+                Text("Custom XMLTV EPG URL (optional)").font(.caption).foregroundStyle(.secondary)
+                TextField("https://example.com/epg.xml.gz", text: $editFeedEpgUrl)
+                    .ferriteRoundedTextField()
+            }
+
+            HStack {
+                Button("Remove Feed", role: .destructive) {
+                    viewModel.deletePlaylist(playlist)
+                    editingPlaylist = nil
+                }
+                Spacer()
+                Button("Cancel") {
+                    editingPlaylist = nil
+                }
+                Button(isSavingFeedEdit ? "Saving…" : "Save & Sync") {
+                    isSavingFeedEdit = true
+                    Task {
+                        await viewModel.updateLiveFeed(
+                            playlist,
+                            name: editFeedName,
+                            urlString: editFeedUrl,
+                            epgUrlString: editFeedEpgUrl
+                        )
+                        isSavingFeedEdit = false
+                        editingPlaylist = nil
+                    }
+                }
+                .buttonStyle(.borderedProminent)
+                .disabled(isSavingFeedEdit || editFeedUrl.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            }
+        }
+        .padding(22)
+        #if os(macOS)
+        .frame(width: 480)
+        #endif
     }
 
     private var liquidGlassCompactBottomBar: some View {
@@ -223,7 +365,9 @@ public struct MainWorkspaceView: View {
                 ForEach(WorkspaceTab.allCases) { tab in
                     let isSelected = viewModel.universal.activeTab == tab
                     Button {
-                        viewModel.universal.activeTab = tab
+                        withAnimation(.spring(response: 0.28, dampingFraction: 0.85)) {
+                            viewModel.universal.activeTab = tab
+                        }
                     } label: {
                         VStack(spacing: 2) {
                             Image(systemName: tab.systemImage).font(.callout)
@@ -479,45 +623,107 @@ public struct MainWorkspaceView: View {
                     .tag(SidebarFilter.favorites)
             }
 
-            if !viewModel.playlists.isEmpty {
-                Section("Sources") {
-                    Picker("Source", selection: Binding(
+            Section("Live Feeds") {
+                Button {
+                    viewModel.isShowingImportSheet = true
+                } label: {
+                    Label("Add Live Feed (M3U / Xtream)…", systemImage: "plus.circle.fill")
+                        .font(.subheadline.weight(.medium))
+                        .foregroundStyle(viewModel.universal.accentPalette.color)
+                }
+                .buttonStyle(.plain)
+
+                if !viewModel.playlists.isEmpty {
+                    Picker("Active Feed", selection: Binding(
                         get: { viewModel.selectedPlaylistId ?? 0 },
                         set: { val in
                             viewModel.selectedPlaylistId = (val == 0) ? nil : val
                             viewModel.reloadAll()
                         }
                     )) {
-                        Text("All Sources").tag(Int64(0))
+                        Text("All Feeds (\(viewModel.playlists.count))").tag(Int64(0))
                         ForEach(viewModel.playlists) { pl in
                             Text("\(pl.name) (\(pl.channelCount))").tag(pl.id)
                         }
                     }
                     .labelsHidden()
 
-                    if let activePl = viewModel.playlists.first(where: { $0.id == viewModel.selectedPlaylistId }) {
-                        HStack(spacing: 8) {
-                            Text(activePl.sourceKind.uppercased())
-                                .font(.system(size: 9, weight: .bold, design: .monospaced))
-                                .foregroundStyle(.secondary)
-                            if activePl.maxConnections > 1 {
-                                Text("\(activePl.maxConnections) conn")
-                                    .font(.system(size: 9, design: .monospaced))
-                                    .foregroundStyle(.secondary)
-                            }
-                            Spacer()
-                            if activePl.sourceUrl != nil || activePl.epgUrl != nil {
-                                Button("Sync") {
-                                    Task { await viewModel.refreshPlaylist(activePl) }
+                    ForEach(viewModel.playlists) { pl in
+                        let isFocusedFeed = viewModel.selectedPlaylistId == pl.id
+                        HStack(spacing: 6) {
+                            Button {
+                                viewModel.selectedPlaylistId = isFocusedFeed ? nil : pl.id
+                                viewModel.reloadAll()
+                            } label: {
+                                VStack(alignment: .leading, spacing: 1) {
+                                    Text(pl.name)
+                                        .font(.caption.weight(isFocusedFeed ? .semibold : .regular))
+                                        .foregroundStyle(isFocusedFeed ? viewModel.universal.accentPalette.color : .primary)
+                                        .lineLimit(1)
+                                    Text("\(pl.sourceKind.uppercased()) · \(pl.channelCount) ch")
+                                        .font(.system(size: 9, design: .monospaced))
+                                        .foregroundStyle(.secondary)
                                 }
-                                .ferriteBorderlessButton()
-                                .font(.caption)
                             }
-                            Button("Remove", role: .destructive) {
-                                viewModel.deletePlaylist(activePl)
+                            .buttonStyle(.plain)
+
+                            Spacer(minLength: 4)
+
+                            Button {
+                                beginEditingFeed(pl)
+                            } label: {
+                                Image(systemName: "pencil")
+                                    .font(.caption2)
                             }
                             .ferriteBorderlessButton()
-                            .font(.caption)
+                            .help("Edit Live Feed")
+
+                            if pl.sourceUrl != nil || pl.epgUrl != nil {
+                                Button {
+                                    Task { await viewModel.refreshPlaylist(pl) }
+                                } label: {
+                                    Image(systemName: "arrow.clockwise")
+                                        .font(.caption2)
+                                }
+                                .ferriteBorderlessButton()
+                                .help("Sync Live Feed")
+                            }
+
+                            Button(role: .destructive) {
+                                viewModel.deletePlaylist(pl)
+                            } label: {
+                                Image(systemName: "trash")
+                                    .font(.caption2)
+                            }
+                            .ferriteBorderlessButton()
+                            .help("Remove Live Feed")
+                        }
+                        .contextMenu {
+                            Button {
+                                beginEditingFeed(pl)
+                            } label: {
+                                Label("Edit Live Feed…", systemImage: "pencil")
+                            }
+                            if let src = pl.sourceUrl, !src.isEmpty {
+                                Button {
+                                    viewModel.copyTextToClipboard(src)
+                                } label: {
+                                    Label("Copy Feed URL", systemImage: "doc.on.doc")
+                                }
+                            }
+                            if pl.sourceUrl != nil || pl.epgUrl != nil {
+                                Button {
+                                    Task { await viewModel.refreshPlaylist(pl) }
+                                } label: {
+                                    Label("Sync Now", systemImage: "arrow.clockwise")
+                                }
+                            }
+                            Divider()
+                            Button(role: .destructive) {
+                                viewModel.deletePlaylist(pl)
+                            } label: {
+                                Label("Remove Feed", systemImage: "trash")
+                            }
                         }
                     }
                 }
@@ -730,6 +936,46 @@ public struct MainWorkspaceView: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        .contextMenu {
+            Button {
+                viewModel.selectChannel(channel)
+            } label: {
+                Label("Play Channel", systemImage: "play.fill")
+            }
+
+            Button {
+                viewModel.copyTextToClipboard(channel.activeUrl)
+            } label: {
+                Label("Copy Stream Link", systemImage: "link")
+            }
+
+            Button {
+                viewModel.toggleFavorite(channel)
+            } label: {
+                Label(
+                    channel.isFavorite ? "Remove from Favorites" : "Add to Favorites",
+                    systemImage: channel.isFavorite ? "star.slash" : "star"
+                )
+            }
+
+            if !viewModel.isMultiViewEnabled {
+                Button {
+                    viewModel.toggleMultiView()
+                    viewModel.selectChannel(channel)
+                } label: {
+                    Label("Open in Multi-View Grid", systemImage: "square.grid.2x2")
+                }
+            }
+
+            if let pl = viewModel.playlists.first(where: { $0.id == channel.playlistId }) {
+                Divider()
+                Button {
+                    beginEditingFeed(pl)
+                } label: {
+                    Label("Edit Live Feed (\(pl.name))…", systemImage: "pencil")
+                }
+            }
+        }
         .onAppear {
             viewModel.snapshots.requestSnapshotIfEligible(
                 for: channel,
@@ -1280,6 +1526,6 @@ public struct MainWorkspaceView: View {
             .padding(.vertical, 10)
         }
         .frame(maxWidth: .infinity)
-        .liquidGlassCard(cornerRadius: 18)
+        .liquidGlassCard(cornerRadius: 18, variant: .clear)
     }
 }

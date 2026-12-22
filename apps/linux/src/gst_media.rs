@@ -2202,6 +2202,7 @@ fn run_single_route_attempt(
             let mut tracker = HlsLiveTracker::new(2);
             let mut manifest_url = url.to_string();
             let mut hls_sub_uris: Vec<(usize, String)> = Vec::new();
+            let mut fetched_init_map: Option<String> = None;
             let mut fetched_vtt_segs: HashSet<String> = HashSet::new();
 
             while !stop.load(Ordering::Relaxed) {
@@ -2259,9 +2260,28 @@ fn run_single_route_attempt(
                                     fallback_reason = Some("encrypted_hls".to_string());
                                     break;
                                 }
-                                if media.has_fmp4_init_map {
-                                    fallback_reason = Some("fmp4_hls".to_string());
-                                    break;
+                                if let Some(ref map_uri) = media.init_map_uri {
+                                    if fetched_init_map.as_deref() != Some(map_uri.as_str()) {
+                                        if let Ok(init_bytes) = http_get_bytes_with_policy(
+                                            map_uri,
+                                            user_agent,
+                                            referer,
+                                            12_000,
+                                            policy,
+                                            Some(router),
+                                        ) {
+                                            if !init_bytes.is_empty() {
+                                                let init_events = session.push_chunk(&init_bytes);
+                                                if let Some(fb) =
+                                                    handle_events(&init_events, &mut session)
+                                                {
+                                                    fallback_reason = Some(fb);
+                                                    break;
+                                                }
+                                                fetched_init_map = Some(map_uri.clone());
+                                            }
+                                        }
+                                    }
                                 }
                                 if media.is_endlist {
                                     // VOD HLS playlist: route to seekable GStreamer playbin3 so full timeline seek works

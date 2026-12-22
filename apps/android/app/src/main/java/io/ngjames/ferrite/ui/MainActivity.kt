@@ -1260,17 +1260,36 @@ class MainActivity : AppCompatActivity() {
                 }
             }
             setOnItemLongClickListener { _, _, position, _ ->
-                channels.getOrNull(position)?.let { ch ->
-                    val nextFav = !ch.isFavorite
-                    catalog.setFavorite(ch.id, nextFav)
-                    ch.isFavorite = nextFav
-                    Toast.makeText(
-                        this@MainActivity,
-                        if (nextFav) "Added ${ch.name} to Favorites" else "Removed ${ch.name} from Favorites",
-                        Toast.LENGTH_SHORT
-                    ).show()
-                    reloadChannelsOnly()
-                }
+                val ch = channels.getOrNull(position) ?: return@setOnItemLongClickListener false
+                val actions = arrayOf(
+                    "Copy Stream Link",
+                    if (ch.isFavorite) "Remove from Favorites" else "Add to Favorites",
+                    "Play Channel"
+                )
+                AlertDialog.Builder(this@MainActivity)
+                    .setTitle(ch.name)
+                    .setItems(actions) { _, which ->
+                        when (which) {
+                            0 -> {
+                                val cm = getSystemService(Context.CLIPBOARD_SERVICE) as? android.content.ClipboardManager
+                                cm?.setPrimaryClip(android.content.ClipData.newPlainText("Ferrite Stream URL", ch.activeUrl))
+                                Toast.makeText(this@MainActivity, "Copied stream link", Toast.LENGTH_SHORT).show()
+                            }
+                            1 -> {
+                                val nextFav = !ch.isFavorite
+                                catalog.setFavorite(ch.id, nextFav)
+                                ch.isFavorite = nextFav
+                                Toast.makeText(
+                                    this@MainActivity,
+                                    if (nextFav) "Added ${ch.name} to Favorites" else "Removed ${ch.name} from Favorites",
+                                    Toast.LENGTH_SHORT
+                                ).show()
+                                reloadChannelsOnly()
+                            }
+                            2 -> playChannel(ch, hideWorkspaceOnSelect = isTelevision)
+                        }
+                    }
+                    .show()
                 true
             }
         }

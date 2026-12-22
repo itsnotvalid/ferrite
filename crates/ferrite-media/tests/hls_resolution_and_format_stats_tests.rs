@@ -108,3 +108,194 @@ fn playlist_extensions_and_stream_format_statistics_describe_incoming_and_playba
     let idle_stats = sess.format_stats("auto");
     assert!(!idle_stats.incoming_codec.is_empty());
 }
+
+fn mp4_box(fourcc: &[u8; 4], payload: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(8 + payload.len());
+    out.extend_from_slice(&((8 + payload.len()) as u32).to_be_bytes());
+    out.extend_from_slice(fourcc);
+    out.extend_from_slice(payload);
+    out
+}
+
+#[test]
+fn fmp4_hls_init_map_and_cmaf_demuxer_decode_video_and_audio_without_fallback() {
+    let media_m3u8 = "\
+#EXTM3U
+#EXT-X-VERSION:7
+#EXT-X-TARGETDURATION:4
+#EXT-X-MEDIA-SEQUENCE:10
+#EXT-X-MAP:URI=\"init/main_init.mp4\"
+#EXTINF:4.000,
+seg_10.m4s
+";
+    match parse_hls_manifest("https://cdn.example.com/live/1080p/index.m3u8", media_m3u8) {
+        HlsManifest::Media(m) => {
+            assert!(m.has_fmp4_init_map);
+            assert_eq!(
+                m.init_map_uri.as_deref(),
+                Some("https://cdn.example.com/live/1080p/init/main_init.mp4")
+            );
+            assert_eq!(m.segments.len(), 1);
+            assert_eq!(
+                m.segments[0].uri,
+                "https://cdn.example.com/live/1080p/seg_10.m4s"
+            );
+        }
+        _ => panic!("expected media playlist"),
+    }
+
+    // Build synthetic CMAF init segment (`ftyp` + `moov` with H.264 track 1 + AAC track 2)
+    let ftyp = mp4_box(b"ftyp", b"iso5\x00\x00\x00\x01iso6mp41");
+
+    // Video trak (track_id = 1, timescale = 90000, avc1 + avcC)
+    let mut tkhd_v = vec![0u8; 84];
+    tkhd_v[12..16].copy_from_slice(&1u32.to_be_bytes());
+    let mut mdhd_v = vec![0u8; 24];
+    mdhd_v[12..16].copy_from_slice(&90_000u32.to_be_bytes());
+    let mut hdlr_v = vec![0u8; 25];
+    hdlr_v[8..12].copy_from_slice(b"vide");
+    let sps = vec![0x67, 0x64, 0x00, 0x28];
+    let pps = vec![0x68, 0xEE, 0x3C, 0x80];
+    let mut avcc_body = vec![1, 0x64, 0x00, 0x28, 0xFF, 0xE1];
+    avcc_body.extend_from_slice(&(sps.len() as u16).to_be_bytes());
+    avcc_body.extend_from_slice(&sps);
+    avcc_body.push(1);
+    avcc_body.extend_from_slice(&(pps.len() as u16).to_be_bytes());
+    avcc_body.extend_from_slice(&pps);
+    let mut avc1_body = vec![0u8; 78];
+    avc1_body[24..26].copy_from_slice(&1920u16.to_be_bytes());
+    avc1_body[26..28].copy_from_slice(&1080u16.to_be_bytes());
+    avc1_body.extend_from_slice(&mp4_box(b"avcC", &avcc_body));
+    let mut stsd_v = vec![0u8; 8];
+    stsd_v[4..8].copy_from_slice(&1u32.to_be_bytes());
+    stsd_v.extend_from_slice(&mp4_box(b"avc1", &avc1_body));
+    let mut mdia_v = Vec::new();
+    mdia_v.extend_from_slice(&mp4_box(b"mdhd", &mdhd_v));
+    mdia_v.extend_from_slice(&mp4_box(b"hdlr", &hdlr_v));
+    mdia_v.extend_from_slice(&mp4_box(b"minf", &mp4_box(b"stbl", &mp4_box(b"stsd", &stsd_v))));
+    let mut trak_v = Vec::new();
+    trak_v.extend_from_slice(&mp4_box(b"tkhd", &tkhd_v));
+    trak_v.extend_from_slice(&mp4_box(b"mdia", &mdia_v));
+
+    // Audio trak (track_id = 2, timescale = 48000, mp4a + esds with 48kHz stereo AAC-LC ASC 0x11 0x90)
+    let mut tkhd_a = vec![0u8; 84];
+    tkhd_a[12..16].copy_from_slice(&2u32.to_be_bytes());
+    let mut mdhd_a = vec![0u8; 24];
+    mdhd_a[12..16].copy_from_slice(&48_000u32.to_be_bytes());
+    let mut hdlr_a = vec![0u8; 25];
+    hdlr_a[8..12].copy_from_slice(b"soun");
+    let mut esds_body = vec![0u8; 4]; // fullbox version/flags
+    // ES_Descriptor (0x03) -> DecoderConfigDescriptor (0x04) -> DecoderSpecificInfo (0x05) = [0x11, 0x90]
+    esds_body.extend_from_slice(&[
+        0x03, 22, 0x00, 0x02, 0x00,
+        0x04, 17, 0x40, 0x15, 0x00, 0x00, 0x00, 0x00, 0x01, 0xF4, 0x00, 0x00, 0x01, 0xF4, 0x00,
+        0x05, 2, 0x11, 0x90,
+    ]);
+    let mut mp4a_body = vec![0u8; 28];
+    mp4a_body[16..18].copy_from_slice(&2u16.to_be_bytes());
+    mp4a_body[18..20].copy_from_slice(&16u16.to_be_bytes());
+    mp4a_body[24..28].copy_from_slice(&(48_000u32 << 16).to_be_bytes());
+    mp4a_body.extend_from_slice(&mp4_box(b"esds", &esds_body));
+    let mut stsd_a = vec![0u8; 8];
+    stsd_a[4..8].copy_from_slice(&1u32.to_be_bytes());
+    stsd_a.extend_from_slice(&mp4_box(b"mp4a", &mp4a_body));
+    let mut mdia_a = Vec::new();
+    mdia_a.extend_from_slice(&mp4_box(b"mdhd", &mdhd_a));
+    mdia_a.extend_from_slice(&mp4_box(b"hdlr", &hdlr_a));
+    mdia_a.extend_from_slice(&mp4_box(b"minf", &mp4_box(b"stbl", &mp4_box(b"stsd", &stsd_a))));
+    let mut trak_a = Vec::new();
+    trak_a.extend_from_slice(&mp4_box(b"tkhd", &tkhd_a));
+    trak_a.extend_from_slice(&mp4_box(b"mdia", &mdia_a));
+
+    let mut moov_body = Vec::new();
+    moov_body.extend_from_slice(&mp4_box(b"trak", &trak_v));
+    moov_body.extend_from_slice(&mp4_box(b"trak", &trak_a));
+    let mut init_seg = ftyp;
+    init_seg.extend_from_slice(&mp4_box(b"moov", &moov_body));
+
+    // Build synthetic media fragment (`moof` + `mdat`) with 1 video IDR frame + 1 AAC frame
+    let vid_sample = vec![0x00, 0x00, 0x00, 0x04, 0x65, 0x88, 0x84, 0x21];
+    let aud_sample = vec![0x21, 0x10, 0x04, 0x60, 0x8C, 0x1C];
+
+    let build_moof = |vid_data_off: i32, aud_data_off: i32| -> Vec<u8> {
+        let mut tfhd_v = vec![0u8; 8];
+        tfhd_v[4..8].copy_from_slice(&1u32.to_be_bytes());
+        let mut tfdt_v = vec![0u8; 8];
+        tfdt_v[4..8].copy_from_slice(&90_000u32.to_be_bytes());
+        let mut trun_v = vec![0x00, 0x00, 0x03, 0x01]; // data_offset + sample_dur + sample_size
+        trun_v.extend_from_slice(&1u32.to_be_bytes());
+        trun_v.extend_from_slice(&vid_data_off.to_be_bytes());
+        trun_v.extend_from_slice(&3000u32.to_be_bytes());
+        trun_v.extend_from_slice(&(vid_sample.len() as u32).to_be_bytes());
+        let mut traf_v = Vec::new();
+        traf_v.extend_from_slice(&mp4_box(b"tfhd", &tfhd_v));
+        traf_v.extend_from_slice(&mp4_box(b"tfdt", &tfdt_v));
+        traf_v.extend_from_slice(&mp4_box(b"trun", &trun_v));
+
+        let mut tfhd_a = vec![0u8; 8];
+        tfhd_a[4..8].copy_from_slice(&2u32.to_be_bytes());
+        let mut tfdt_a = vec![0u8; 8];
+        tfdt_a[4..8].copy_from_slice(&48_000u32.to_be_bytes());
+        let mut trun_a = vec![0x00, 0x00, 0x03, 0x01];
+        trun_a.extend_from_slice(&1u32.to_be_bytes());
+        trun_a.extend_from_slice(&aud_data_off.to_be_bytes());
+        trun_a.extend_from_slice(&1024u32.to_be_bytes());
+        trun_a.extend_from_slice(&(aud_sample.len() as u32).to_be_bytes());
+        let mut traf_a = Vec::new();
+        traf_a.extend_from_slice(&mp4_box(b"tfhd", &tfhd_a));
+        traf_a.extend_from_slice(&mp4_box(b"tfdt", &tfdt_a));
+        traf_a.extend_from_slice(&mp4_box(b"trun", &trun_a));
+
+        let mut moof_body = Vec::new();
+        moof_body.extend_from_slice(&mp4_box(b"traf", &traf_v));
+        moof_body.extend_from_slice(&mp4_box(b"traf", &traf_a));
+        mp4_box(b"moof", &moof_body)
+    };
+
+    let moof_len = build_moof(0, 0).len() as i32;
+    let moof = build_moof(moof_len + 8, moof_len + 8 + vid_sample.len() as i32);
+    let mut mdat_payload = Vec::new();
+    mdat_payload.extend_from_slice(&vid_sample);
+    mdat_payload.extend_from_slice(&aud_sample);
+    let mdat = mp4_box(b"mdat", &mdat_payload);
+
+    let mut sess = TsMediaSession::new("https://cdn.example.com/live/1080p/index.m3u8", 500.0);
+    let ev1 = sess.push_chunk(&init_seg);
+    assert!(ev1.is_empty());
+
+    let mut frag = moof;
+    frag.extend_from_slice(&mdat);
+    let ev2 = sess.push_chunk(&frag);
+    assert!(
+        !ev2.iter().any(|e| matches!(e, ferrite_media::PipelineEvent::FallbackToNativePlayer(_))),
+        "CMAF fMP4 must decode natively without fallback"
+    );
+    let vframe = ev2
+        .iter()
+        .find_map(|e| match e {
+            ferrite_media::PipelineEvent::VideoFrame(vf) => Some(vf),
+            _ => None,
+        })
+        .expect("expected decoded fMP4 VideoFrame");
+    assert_eq!(vframe.codec, VideoCodec::H264);
+    assert!(vframe.is_keyframe);
+    assert_eq!(vframe.pts_90k, 90_000);
+    let vf_fmt = vframe.new_format.as_ref().expect("expected initial VideoFormat");
+    assert_eq!((vf_fmt.width, vf_fmt.height), (1920, 1080));
+    assert_eq!(vf_fmt.parameter_sets.len(), 2);
+
+    let aframe = ev2
+        .iter()
+        .find_map(|e| match e {
+            ferrite_media::PipelineEvent::AudioFrame(af) => Some(af),
+            _ => None,
+        })
+        .expect("expected decoded fMP4 AudioFrame");
+    assert_eq!(aframe.codec, AudioCodec::AacLc);
+    assert_eq!(aframe.pts_90k, 90_000);
+    assert_eq!(aframe.data, aud_sample);
+    let af_fmt = aframe.new_format.as_ref().expect("expected initial AudioFormat");
+    assert_eq!((af_fmt.sample_rate, af_fmt.channels), (48_000, 2));
+    assert_eq!(af_fmt.magic_cookie, vec![0x11, 0x90]);
+}
+

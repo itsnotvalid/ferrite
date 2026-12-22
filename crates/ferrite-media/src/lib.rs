@@ -5,6 +5,7 @@ pub mod audio;
 pub mod bitreader;
 pub mod containers;
 pub mod flv;
+pub mod fmp4;
 pub mod hls;
 pub mod mpv_backend;
 pub mod pipeline;
@@ -29,6 +30,7 @@ pub use containers::{
     VIDEO_EXTENSIONS, VVC_ENABLED,
 };
 pub use flv::FlvDemuxer;
+pub use fmp4::{looks_like_fmp4, Fmp4Demuxer};
 pub use hls::{
     list_hls_resolutions, list_hls_resolutions_from_manifest, parse_hls_manifest,
     parse_hls_subtitle_renditions, resolve_relative_url, select_best_variant,

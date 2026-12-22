@@ -1,0 +1,1075 @@
+// SPDX-License-Identifier: LicenseRef-MITNC-1.0
+// Copyright (c) 2026 James Ng
+//
+// Pure-Rust streaming ISO-BMFF / CMAF Fragmented MP4 (`fMP4`) demuxer for HLS `#EXT-X-MAP`
+// (`ftyp` + `moov` init segments followed by `styp`/`moof` + `mdat` media fragments).
+// Produces the exact same `PipelineEvent::{VideoFrame, AudioFrame}` stream as `MpegTsDemuxer`
+// and `FlvDemuxer`, enabling native VideoToolbox / MediaCodec / D3D11 / GStreamer playback
+// of modern CMAF / fMP4 HLS broadcasts without falling back to AVPlayer / ExoPlayer.
+
+use std::collections::HashMap;
+
+use crate::audio::{AudioCodec, AudioFormat, NormalizedAudioFrame};
+use crate::pipeline::PipelineEvent;
+use crate::video::{
+    HdrFormat, HdrStaticMetadata, NormalizedVideoFrame, VideoCodec, VideoColorimetry, VideoFormat,
+};
+
+const MAX_FMP4_BUFFER_BYTES: usize = 32 * 1024 * 1024;
+
+#[derive(Debug, Clone)]
+struct TrackDefaults {
+    default_sample_duration: u32,
+    default_sample_size: u32,
+    default_sample_flags: u32,
+}
+
+impl Default for TrackDefaults {
+    fn default() -> Self {
+        Self {
+            default_sample_duration: 0,
+            default_sample_size: 0,
+            default_sample_flags: 0,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+enum TrackKind {
+    Video {
+        format: VideoFormat,
+        nal_length_size: usize,
+        emitted_format: bool,
+    },
+    Audio {
+        format: AudioFormat,
+        emitted_format: bool,
+    },
+}
+
+#[derive(Debug, Clone)]
+struct TrackInfo {
+    track_id: u32,
+    timescale: u32,
+    defaults: TrackDefaults,
+    kind: TrackKind,
+}
+
+#[derive(Debug, Clone)]
+struct PendingSample {
+    track_id: u32,
+    offset_in_moof_base: i64,
+    size: usize,
+    pts_90k: i64,
+    dts_90k: i64,
+    is_keyframe: bool,
+}
+
+#[derive(Debug, Clone)]
+struct PendingFragment {
+    moof_size: usize,
+    samples: Vec<PendingSample>,
+}
+
+/// Returns `true` if `buf` begins with a valid ISO-BMFF / CMAF top-level box header
+/// (`ftyp`, `styp`, `moov`, `moof`, `sidx`, `prft`, `free`, `skip`, `mdat`).
+pub fn looks_like_fmp4(buf: &[u8]) -> bool {
+    if buf.len() < 8 {
+        return false;
+    }
+    let size = u32::from_be_bytes([buf[0], buf[1], buf[2], buf[3]]);
+    if size != 1 && size < 8 {
+        return false;
+    }
+    matches!(
+        &buf[4..8],
+        b"ftyp" | b"styp" | b"moov" | b"moof" | b"sidx" | b"prft" | b"emsg"
+    )
+}
+
+/// Streaming ISO-BMFF / CMAF fMP4 demuxer.
+pub struct Fmp4Demuxer {
+    buf: Vec<u8>,
+    tracks: HashMap<u32, TrackInfo>,
+    pending_moof: Option<PendingFragment>,
+    pub fragments_processed: u64,
+}
+
+impl Default for Fmp4Demuxer {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Fmp4Demuxer {
+    pub fn new() -> Self {
+        Self {
+            buf: Vec::with_capacity(64 * 1024),
+            tracks: HashMap::new(),
+            pending_moof: None,
+            fragments_processed: 0,
+        }
+    }
+
+    /// Resets fragment state on HLS discontinuity while preserving `moov` track configs
+    /// (unless a new `moov` init segment arrives and replaces them).
+    pub fn notify_discontinuity(&mut self) {
+        self.pending_moof = None;
+        self.buf.clear();
+    }
+
+    pub fn push_bytes(&mut self, chunk: &[u8]) -> Vec<PipelineEvent> {
+        let mut events = Vec::new();
+        if chunk.is_empty() {
+            return events;
+        }
+        if self.buf.len().saturating_add(chunk.len()) > MAX_FMP4_BUFFER_BYTES {
+            self.buf.clear();
+            self.pending_moof = None;
+        }
+        self.buf.extend_from_slice(chunk);
+
+        let mut cursor = 0usize;
+        while self.buf.len().saturating_sub(cursor) >= 8 {
+            let slice = &self.buf[cursor..];
+            let Some((box_type, header_len, total_len)) = parse_box_header(slice) else {
+                // Corrupt header: advance 1 byte to resync or drop buffer if unrecoverable
+                cursor += 1;
+                continue;
+            };
+            if total_len > MAX_FMP4_BUFFER_BYTES {
+                self.buf.clear();
+                self.pending_moof = None;
+                return events;
+            }
+            if slice.len() < total_len {
+                break;
+            }
+
+            let box_bytes = &self.buf[cursor..cursor + total_len];
+            let payload = &box_bytes[header_len..];
+
+            match &box_type {
+                b"moov" => {
+                    Self::parse_moov_into(&mut self.tracks, payload);
+                    self.pending_moof = None;
+                }
+                b"moof" => {
+                    self.pending_moof = Some(Self::parse_moof_from(&self.tracks, payload, total_len));
+                }
+                b"mdat" => {
+                    if let Some(frag) = self.pending_moof.take() {
+                        Self::emit_fragment_samples_into(
+                            &mut self.tracks,
+                            &frag,
+                            box_bytes,
+                            header_len,
+                            &mut events,
+                        );
+                        self.fragments_processed = self.fragments_processed.saturating_add(1);
+                    }
+                }
+                _ => {
+                    // Skip `ftyp`, `styp`, `sidx`, `prft`, `emsg`, `free`, `skip`, `mfra`, etc.
+                }
+            }
+
+            cursor += total_len;
+        }
+
+        if cursor > 0 {
+            self.buf.drain(..cursor);
+        }
+
+        events
+    }
+
+    fn parse_moov_into(tracks: &mut HashMap<u32, TrackInfo>, payload: &[u8]) {
+        let mut trex_defaults: HashMap<u32, TrackDefaults> = HashMap::new();
+        let mut new_tracks: HashMap<u32, TrackInfo> = HashMap::new();
+
+        for (btype, body) in iter_child_boxes(payload) {
+            if &btype == b"mvex" {
+                for (mtype, mbody) in iter_child_boxes(body) {
+                    if &mtype == b"trex" && mbody.len() >= 24 {
+                        let track_id = be_u32(&mbody[4..8]);
+                        let def_dur = be_u32(&mbody[12..16]);
+                        let def_size = be_u32(&mbody[16..20]);
+                        let def_flags = be_u32(&mbody[20..24]);
+                        trex_defaults.insert(
+                            track_id,
+                            TrackDefaults {
+                                default_sample_duration: def_dur,
+                                default_sample_size: def_size,
+                                default_sample_flags: def_flags,
+                            },
+                        );
+                    }
+                }
+            } else if &btype == b"trak" {
+                if let Some(track) = parse_trak(body) {
+                    new_tracks.insert(track.track_id, track);
+                }
+            }
+        }
+
+        for (tid, defs) in trex_defaults {
+            if let Some(tr) = new_tracks.get_mut(&tid) {
+                tr.defaults = defs;
+            }
+        }
+
+        if !new_tracks.is_empty() {
+            *tracks = new_tracks;
+        }
+    }
+
+    fn parse_moof_from(
+        tracks: &HashMap<u32, TrackInfo>,
+        payload: &[u8],
+        moof_size: usize,
+    ) -> PendingFragment {
+        let mut samples = Vec::new();
+
+        for (btype, body) in iter_child_boxes(payload) {
+            if &btype != b"traf" {
+                continue;
+            }
+
+            let mut track_id: u32 = 0;
+            let mut tf_def_dur: Option<u32> = None;
+            let mut tf_def_size: Option<u32> = None;
+            let mut tf_def_flags: Option<u32> = None;
+            let mut base_decode_time: u64 = 0;
+            let mut trun_boxes: Vec<&[u8]> = Vec::new();
+
+            for (ttype, tbody) in iter_child_boxes(body) {
+                match &ttype {
+                    b"tfhd" if tbody.len() >= 8 => {
+                        let flags = be_u24(&tbody[1..4]);
+                        track_id = be_u32(&tbody[4..8]);
+                        let mut off = 8usize;
+                        if (flags & 0x000001) != 0 {
+                            off += 8; // base-data-offset
+                        }
+                        if (flags & 0x000002) != 0 {
+                            off += 4; // sample-description-index
+                        }
+                        if (flags & 0x000008) != 0 && off + 4 <= tbody.len() {
+                            tf_def_dur = Some(be_u32(&tbody[off..off + 4]));
+                            off += 4;
+                        }
+                        if (flags & 0x000010) != 0 && off + 4 <= tbody.len() {
+                            tf_def_size = Some(be_u32(&tbody[off..off + 4]));
+                            off += 4;
+                        }
+                        if (flags & 0x000020) != 0 && off + 4 <= tbody.len() {
+                            tf_def_flags = Some(be_u32(&tbody[off..off + 4]));
+                        }
+                    }
+                    b"tfdt" if tbody.len() >= 8 => {
+                        let version = tbody[0];
+                        if version == 1 && tbody.len() >= 12 {
+                            base_decode_time = be_u64(&tbody[4..12]);
+                        } else {
+                            base_decode_time = be_u32(&tbody[4..8]) as u64;
+                        }
+                    }
+                    b"trun" => {
+                        trun_boxes.push(tbody);
+                    }
+                    _ => {}
+                }
+            }
+
+            let Some(track) = tracks.get(&track_id) else {
+                continue;
+            };
+            let timescale = track.timescale.max(1) as u64;
+            let def_dur = tf_def_dur.unwrap_or(track.defaults.default_sample_duration);
+            let def_size = tf_def_size.unwrap_or(track.defaults.default_sample_size);
+            let def_flags = tf_def_flags.unwrap_or(track.defaults.default_sample_flags);
+            let is_video = matches!(track.kind, TrackKind::Video { .. });
+
+            let mut cur_dts = base_decode_time;
+            let mut running_offset: i64 = (moof_size as i64) + 8;
+
+            for tbody in trun_boxes {
+                if tbody.len() < 8 {
+                    continue;
+                }
+                let version = tbody[0];
+                let flags = be_u24(&tbody[1..4]);
+                let sample_count = be_u32(&tbody[4..8]) as usize;
+                let mut off = 8usize;
+
+                if (flags & 0x000001) != 0 {
+                    if off + 4 > tbody.len() {
+                        continue;
+                    }
+                    let data_offset = i32::from_be_bytes([
+                        tbody[off],
+                        tbody[off + 1],
+                        tbody[off + 2],
+                        tbody[off + 3],
+                    ]) as i64;
+                    running_offset = data_offset;
+                    off += 4;
+                }
+
+                let first_sample_flags = if (flags & 0x000004) != 0 {
+                    if off + 4 > tbody.len() {
+                        continue;
+                    }
+                    let f = be_u32(&tbody[off..off + 4]);
+                    off += 4;
+                    Some(f)
+                } else {
+                    None
+                };
+
+                let has_dur = (flags & 0x000100) != 0;
+                let has_size = (flags & 0x000200) != 0;
+                let has_flags = (flags & 0x000400) != 0;
+                let has_cto = (flags & 0x000800) != 0;
+
+                for idx in 0..sample_count {
+                    let dur = if has_dur {
+                        if off + 4 > tbody.len() {
+                            break;
+                        }
+                        let v = be_u32(&tbody[off..off + 4]);
+                        off += 4;
+                        v
+                    } else {
+                        def_dur
+                    };
+
+                    let size = if has_size {
+                        if off + 4 > tbody.len() {
+                            break;
+                        }
+                        let v = be_u32(&tbody[off..off + 4]) as usize;
+                        off += 4;
+                        v
+                    } else {
+                        def_size as usize
+                    };
+
+                    let sflags = if has_flags {
+                        if off + 4 > tbody.len() {
+                            break;
+                        }
+                        let v = be_u32(&tbody[off..off + 4]);
+                        off += 4;
+                        v
+                    } else if idx == 0 {
+                        first_sample_flags.unwrap_or(def_flags)
+                    } else {
+                        def_flags
+                    };
+
+                    let cto: i64 = if has_cto {
+                        if off + 4 > tbody.len() {
+                            break;
+                        }
+                        let v = if version == 0 {
+                            be_u32(&tbody[off..off + 4]) as i64
+                        } else {
+                            i32::from_be_bytes([
+                                tbody[off],
+                                tbody[off + 1],
+                                tbody[off + 2],
+                                tbody[off + 3],
+                            ]) as i64
+                        };
+                        off += 4;
+                        v
+                    } else {
+                        0
+                    };
+
+                    let dts_90k = ((cur_dts as i128 * 90_000) / timescale as i128) as i64;
+                    let pts_ticks = (cur_dts as i128) + (cto as i128);
+                    let pts_90k = ((pts_ticks * 90_000) / timescale as i128) as i64;
+
+                    // ISO-BMFF sample_flags: bit 16 (`0x0001_0000`) is `sample_is_non_sync_sample`,
+                    // bits 24..26 (`sample_depends_on == 2`) indicates independent sync frame.
+                    let is_keyframe = if !is_video {
+                        true
+                    } else if has_flags || first_sample_flags.is_some() || def_flags != 0 {
+                        let non_sync = (sflags & 0x0001_0000) != 0;
+                        let depends_on = (sflags >> 24) & 0x03;
+                        !non_sync && (depends_on == 2 || depends_on == 0)
+                    } else {
+                        idx == 0
+                    };
+
+                    samples.push(PendingSample {
+                        track_id,
+                        offset_in_moof_base: running_offset,
+                        size,
+                        pts_90k,
+                        dts_90k,
+                        is_keyframe,
+                    });
+
+                    running_offset += size as i64;
+                    cur_dts = cur_dts.saturating_add(dur as u64);
+                }
+            }
+        }
+
+        // Interleave multi-track samples in decode timestamp order
+        samples.sort_by_key(|s| (s.dts_90k, s.offset_in_moof_base));
+
+        PendingFragment { moof_size, samples }
+    }
+
+    fn emit_fragment_samples_into(
+        tracks: &mut HashMap<u32, TrackInfo>,
+        frag: &PendingFragment,
+        mdat_box: &[u8],
+        mdat_header_len: usize,
+        events: &mut Vec<PipelineEvent>,
+    ) {
+        for s in &frag.samples {
+            if s.size == 0 {
+                continue;
+            }
+            // `offset_in_moof_base` is relative to the start of the `moof` box.
+            // The `mdat` box begins immediately at `frag.moof_size`.
+            let rel_in_mdat_box = s.offset_in_moof_base - (frag.moof_size as i64);
+            if rel_in_mdat_box < (mdat_header_len as i64) {
+                continue;
+            }
+            let start = rel_in_mdat_box as usize;
+            let Some(end) = start.checked_add(s.size) else {
+                continue;
+            };
+            if end > mdat_box.len() {
+                continue;
+            }
+            let sample_bytes = &mdat_box[start..end];
+
+            let Some(track) = tracks.get_mut(&s.track_id) else {
+                continue;
+            };
+
+            match &mut track.kind {
+                TrackKind::Video {
+                    format,
+                    nal_length_size,
+                    emitted_format,
+                } => {
+                    let avcc_hvcc_data = if format.codec == VideoCodec::Av1 {
+                        sample_bytes.to_vec()
+                    } else {
+                        normalize_nal_lengths_to_4byte(sample_bytes, *nal_length_size)
+                    };
+                    if avcc_hvcc_data.is_empty() {
+                        continue;
+                    }
+                    let is_kf = s.is_keyframe
+                        || (format.codec != VideoCodec::Av1
+                            && avcc_contains_idr(&avcc_hvcc_data, format.codec));
+
+                    let new_format = if !*emitted_format {
+                        *emitted_format = true;
+                        Some(format.clone())
+                    } else {
+                        None
+                    };
+
+                    events.push(PipelineEvent::VideoFrame(NormalizedVideoFrame {
+                        codec: format.codec,
+                        avcc_hvcc_data,
+                        pts_90k: s.pts_90k,
+                        dts_90k: s.dts_90k,
+                        is_keyframe: is_kf,
+                        new_format,
+                    }));
+                }
+                TrackKind::Audio {
+                    format,
+                    emitted_format,
+                } => {
+                    let new_format = if !*emitted_format {
+                        *emitted_format = true;
+                        Some(format.clone())
+                    } else {
+                        None
+                    };
+                    events.push(PipelineEvent::AudioFrame(NormalizedAudioFrame {
+                        codec: format.codec,
+                        data: sample_bytes.to_vec(),
+                        pts_90k: s.pts_90k,
+                        sample_count: format.samples_per_frame,
+                        new_format,
+                    }));
+                }
+            }
+        }
+    }
+}
+
+// ============================================================================
+// ISO-BMFF Box Parsers (`trak` / `mdia` / `stsd` / `avcC` / `hvcC` / `esds`)
+// ============================================================================
+
+fn parse_box_header(buf: &[u8]) -> Option<([u8; 4], usize, usize)> {
+    if buf.len() < 8 {
+        return None;
+    }
+    let size32 = be_u32(&buf[0..4]);
+    let btype = [buf[4], buf[5], buf[6], buf[7]];
+    if size32 == 1 {
+        if buf.len() < 16 {
+            return None;
+        }
+        let size64 = be_u64(&buf[8..16]);
+        let total = usize::try_from(size64).ok()?;
+        if total < 16 {
+            return None;
+        }
+        Some((btype, 16, total))
+    } else if size32 == 0 {
+        Some((btype, 8, buf.len()))
+    } else {
+        let total = size32 as usize;
+        if total < 8 {
+            return None;
+        }
+        Some((btype, 8, total))
+    }
+}
+
+fn iter_child_boxes(mut buf: &[u8]) -> Vec<([u8; 4], &[u8])> {
+    let mut out = Vec::new();
+    while buf.len() >= 8 {
+        let Some((btype, hdr, total)) = parse_box_header(buf) else {
+            break;
+        };
+        if total > buf.len() {
+            break;
+        }
+        out.push((btype, &buf[hdr..total]));
+        buf = &buf[total..];
+    }
+    out
+}
+
+fn parse_trak(trak_body: &[u8]) -> Option<TrackInfo> {
+    let mut track_id: u32 = 0;
+    let mut timescale: u32 = 90_000;
+    let mut handler_type: [u8; 4] = [0; 4];
+    let mut stsd_body: Option<&[u8]> = None;
+
+    for (btype, body) in iter_child_boxes(trak_body) {
+        if &btype == b"tkhd" && body.len() >= 20 {
+            let version = body[0];
+            track_id = if version == 1 && body.len() >= 28 {
+                be_u32(&body[20..24])
+            } else {
+                be_u32(&body[12..16])
+            };
+        } else if &btype == b"mdia" {
+            for (mtype, mbody) in iter_child_boxes(body) {
+                match &mtype {
+                    b"mdhd" if mbody.len() >= 20 => {
+                        let version = mbody[0];
+                        timescale = if version == 1 && mbody.len() >= 24 {
+                            be_u32(&mbody[20..24])
+                        } else {
+                            be_u32(&mbody[12..16])
+                        };
+                    }
+                    b"hdlr" if mbody.len() >= 12 => {
+                        handler_type.copy_from_slice(&mbody[8..12]);
+                    }
+                    b"minf" => {
+                        for (minf_t, minf_b) in iter_child_boxes(mbody) {
+                            if &minf_t == b"stbl" {
+                                for (st_t, st_b) in iter_child_boxes(minf_b) {
+                                    if &st_t == b"stsd" {
+                                        stsd_body = Some(st_b);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    if track_id == 0 {
+        return None;
+    }
+    let stsd = stsd_body?;
+    if stsd.len() < 16 {
+        return None;
+    }
+    let entries_buf = &stsd[8..];
+    let (entry_type, entry_body) = iter_child_boxes(entries_buf).into_iter().next()?;
+
+    if &handler_type == b"vide" {
+        let (fmt, nal_len_size) = parse_video_sample_entry(&entry_type, entry_body)?;
+        Some(TrackInfo {
+            track_id,
+            timescale: timescale.max(1),
+            defaults: TrackDefaults::default(),
+            kind: TrackKind::Video {
+                format: fmt,
+                nal_length_size: nal_len_size,
+                emitted_format: false,
+            },
+        })
+    } else if &handler_type == b"soun" {
+        let fmt = parse_audio_sample_entry(&entry_type, entry_body)?;
+        Some(TrackInfo {
+            track_id,
+            timescale: timescale.max(1),
+            defaults: TrackDefaults::default(),
+            kind: TrackKind::Audio {
+                format: fmt,
+                emitted_format: false,
+            },
+        })
+    } else {
+        None
+    }
+}
+
+fn parse_video_sample_entry(entry_type: &[u8; 4], body: &[u8]) -> Option<(VideoFormat, usize)> {
+    // VisualSampleEntry fixed fields are 78 bytes before child boxes:
+    // 6 reserved + 2 data_ref_idx + 16 pre_defined/reserved + 2 width + 2 height + 50 misc = 78
+    if body.len() < 78 {
+        return None;
+    }
+    let width = u16::from_be_bytes([body[24], body[25]]) as u32;
+    let height = u16::from_be_bytes([body[26], body[27]]) as u32;
+    let children = &body[78..];
+
+    let mut codec = match entry_type {
+        b"avc1" | b"avc3" => VideoCodec::H264,
+        b"hvc1" | b"hev1" | b"dvh1" | b"dvhe" => VideoCodec::Hevc,
+        b"av01" | b"dav1" => VideoCodec::Av1,
+        _ => return None,
+    };
+
+    let mut nal_length_size = 4usize;
+    let mut profile_idc = 0u8;
+    let mut level_idc = 0u8;
+    let mut bit_depth = 8u8;
+    let mut parameter_sets: Vec<Vec<u8>> = Vec::new();
+    let mut colorimetry = VideoColorimetry {
+        color_primaries: 1,
+        transfer_characteristics: 1,
+        matrix_coefficients: 1,
+        full_range: false,
+    };
+    let mut hdr_static = HdrStaticMetadata::default();
+    let mut dovi_profile: Option<u8> = None;
+
+    for (ctype, cbody) in iter_child_boxes(children) {
+        match &ctype {
+            b"avcC" if cbody.len() >= 7 => {
+                codec = VideoCodec::H264;
+                profile_idc = cbody[1];
+                level_idc = cbody[3];
+                nal_length_size = ((cbody[4] & 0x03) as usize) + 1;
+                let num_sps = (cbody[5] & 0x1F) as usize;
+                let mut pos = 6usize;
+                for _ in 0..num_sps {
+                    if pos + 2 > cbody.len() {
+                        break;
+                    }
+                    let len = u16::from_be_bytes([cbody[pos], cbody[pos + 1]]) as usize;
+                    pos += 2;
+                    if pos + len <= cbody.len() {
+                        parameter_sets.push(cbody[pos..pos + len].to_vec());
+                        pos += len;
+                    }
+                }
+                if pos < cbody.len() {
+                    let num_pps = cbody[pos] as usize;
+                    pos += 1;
+                    for _ in 0..num_pps {
+                        if pos + 2 > cbody.len() {
+                            break;
+                        }
+                        let len = u16::from_be_bytes([cbody[pos], cbody[pos + 1]]) as usize;
+                        pos += 2;
+                        if pos + len <= cbody.len() {
+                            parameter_sets.push(cbody[pos..pos + len].to_vec());
+                            pos += len;
+                        }
+                    }
+                }
+            }
+            b"hvcC" if cbody.len() >= 23 => {
+                codec = VideoCodec::Hevc;
+                profile_idc = cbody[1] & 0x1F;
+                level_idc = cbody[12];
+                bit_depth = (cbody[17] & 0x07).saturating_add(8);
+                nal_length_size = ((cbody[21] & 0x03) as usize) + 1;
+                let num_arrays = cbody[22] as usize;
+                let mut pos = 23usize;
+                for _ in 0..num_arrays {
+                    if pos + 3 > cbody.len() {
+                        break;
+                    }
+                    let nal_type = cbody[pos] & 0x3F;
+                    let num_nalus = u16::from_be_bytes([cbody[pos + 1], cbody[pos + 2]]) as usize;
+                    pos += 3;
+                    for _ in 0..num_nalus {
+                        if pos + 2 > cbody.len() {
+                            break;
+                        }
+                        let len = u16::from_be_bytes([cbody[pos], cbody[pos + 1]]) as usize;
+                        pos += 2;
+                        if pos + len <= cbody.len() {
+                            // Keep VPS (32), SPS (33), PPS (34)
+                            if matches!(nal_type, 32 | 33 | 34) {
+                                parameter_sets.push(cbody[pos..pos + len].to_vec());
+                            }
+                            pos += len;
+                        }
+                    }
+                }
+            }
+            b"av1C" if cbody.len() >= 4 => {
+                codec = VideoCodec::Av1;
+                profile_idc = (cbody[1] >> 5) & 0x07;
+                level_idc = cbody[1] & 0x1F;
+                let high_bitdepth = (cbody[2] & 0x40) != 0;
+                let twelve_bit = (cbody[2] & 0x20) != 0;
+                bit_depth = if twelve_bit {
+                    12
+                } else if high_bitdepth {
+                    10
+                } else {
+                    8
+                };
+                if cbody.len() > 4 {
+                    parameter_sets.push(cbody[4..].to_vec());
+                }
+            }
+            b"colr" if cbody.len() >= 11 && &cbody[0..4] == b"nclx" => {
+                colorimetry.color_primaries = u16::from_be_bytes([cbody[4], cbody[5]]) as u8;
+                colorimetry.transfer_characteristics =
+                    u16::from_be_bytes([cbody[6], cbody[7]]) as u8;
+                colorimetry.matrix_coefficients = u16::from_be_bytes([cbody[8], cbody[9]]) as u8;
+                colorimetry.full_range = (cbody[10] & 0x80) != 0;
+            }
+            b"mdcv" if cbody.len() >= 24 => {
+                let mut mdcv_24b = [0u8; 24];
+                mdcv_24b.copy_from_slice(&cbody[0..24]);
+                hdr_static.mdcv_24b = Some(mdcv_24b);
+                hdr_static.max_mastering_luminance_nits = be_u32(&cbody[16..20]) / 10_000;
+                hdr_static.min_mastering_luminance_0_0001_nits = be_u32(&cbody[20..24]);
+            }
+            b"clli" if cbody.len() >= 4 => {
+                hdr_static.max_cll = u16::from_be_bytes([cbody[0], cbody[1]]);
+                hdr_static.max_fall = u16::from_be_bytes([cbody[2], cbody[3]]);
+            }
+            b"dvcC" | b"dvvC" | b"dvwC" if cbody.len() >= 4 => {
+                let prof = (cbody[2] >> 1) & 0x7F;
+                dovi_profile = Some(prof);
+            }
+            _ => {}
+        }
+    }
+
+    let hdr_format = if let Some(p) = dovi_profile {
+        if crate::video::is_supported_single_layer_dovi_profile(Some(p)) {
+            HdrFormat::DolbyVision
+        } else if colorimetry.transfer_characteristics == 16 {
+            HdrFormat::Hdr10
+        } else {
+            HdrFormat::Sdr
+        }
+    } else if colorimetry.transfer_characteristics == 16 {
+        HdrFormat::Hdr10
+    } else if colorimetry.transfer_characteristics == 18 {
+        HdrFormat::Hlg
+    } else {
+        HdrFormat::Sdr
+    };
+
+    if hdr_format.is_hdr() && bit_depth < 10 {
+        bit_depth = 10;
+    }
+
+    Some((
+        VideoFormat {
+            codec,
+            width,
+            height,
+            bit_depth,
+            is_interlaced: false,
+            profile_idc,
+            level_idc,
+            hdr_format,
+            dolby_vision_profile: dovi_profile,
+            colorimetry,
+            hdr_static,
+            parameter_sets,
+        },
+        nal_length_size,
+    ))
+}
+
+fn parse_audio_sample_entry(entry_type: &[u8; 4], body: &[u8]) -> Option<AudioFormat> {
+    // AudioSampleEntry fixed header is 28 bytes before child boxes:
+    // 6 reserved + 2 data_ref_idx + 8 reserved + 2 channelcount + 2 samplesize + 4 pre_defined + 4 samplerate(16.16)
+    if body.len() < 28 {
+        return None;
+    }
+    let mut channels = u16::from_be_bytes([body[16], body[17]]) as u8;
+    let bit_depth = u16::from_be_bytes([body[18], body[19]]) as u8;
+    let mut sample_rate = (be_u32(&body[24..28]) >> 16) as u32;
+    let children = &body[28..];
+
+    match entry_type {
+        b"mp4a" => {
+            let mut magic_cookie = Vec::new();
+            for (ctype, cbody) in iter_child_boxes(children) {
+                if &ctype == b"esds" && cbody.len() > 4 {
+                    if let Some(asc) = extract_asc_from_esds(&cbody[4..]) {
+                        magic_cookie = asc;
+                    }
+                }
+            }
+            let mut codec = AudioCodec::AacLc;
+            if magic_cookie.len() >= 2 {
+                let aot = (magic_cookie[0] >> 3) & 0x1F;
+                if aot == 5 {
+                    codec = AudioCodec::HeAacV1;
+                } else if aot == 29 {
+                    codec = AudioCodec::HeAacV2;
+                }
+                let sr_idx = (((magic_cookie[0] & 0x07) << 1) | ((magic_cookie[1] >> 7) & 0x01)) as usize;
+                const SR_TABLE: [u32; 13] = [
+                    96000, 88200, 64000, 48000, 44100, 32000, 24000, 22050, 16000, 12000, 11025,
+                    8000, 7350,
+                ];
+                if sr_idx < SR_TABLE.len() {
+                    sample_rate = SR_TABLE[sr_idx];
+                }
+                let ch_cfg = (magic_cookie[1] >> 3) & 0x0F;
+                if ch_cfg > 0 {
+                    channels = if ch_cfg == 7 { 8 } else { ch_cfg };
+                }
+            } else {
+                // Synthesize a standard 2-byte AAC-LC ASC if `esds` was omitted
+                let sr_idx: u8 = match sample_rate {
+                    44100 => 4,
+                    32000 => 5,
+                    _ => 3, // 48000
+                };
+                let ch = channels.clamp(1, 6);
+                magic_cookie = vec![(2 << 3) | (sr_idx >> 1), ((sr_idx & 1) << 7) | (ch << 3)];
+            }
+            Some(AudioFormat {
+                codec,
+                sample_rate: if sample_rate == 0 { 48_000 } else { sample_rate },
+                channels: channels.max(1),
+                bit_depth: if bit_depth == 0 { 16 } else { bit_depth },
+                samples_per_frame: 1024,
+                magic_cookie,
+            })
+        }
+        b"ac-3" => {
+            let mut cookie = Vec::new();
+            for (ctype, cbody) in iter_child_boxes(children) {
+                if &ctype == b"dac3" {
+                    cookie = cbody.to_vec();
+                }
+            }
+            Some(AudioFormat {
+                codec: AudioCodec::Ac3,
+                sample_rate: if sample_rate == 0 { 48_000 } else { sample_rate },
+                channels: channels.max(2),
+                bit_depth: 16,
+                samples_per_frame: 1536,
+                magic_cookie: cookie,
+            })
+        }
+        b"ec-3" => {
+            let mut cookie = Vec::new();
+            for (ctype, cbody) in iter_child_boxes(children) {
+                if &ctype == b"dec3" {
+                    cookie = cbody.to_vec();
+                }
+            }
+            Some(AudioFormat {
+                codec: AudioCodec::Eac3,
+                sample_rate: if sample_rate == 0 { 48_000 } else { sample_rate },
+                channels: channels.max(2),
+                bit_depth: 16,
+                samples_per_frame: 1536,
+                magic_cookie: cookie,
+            })
+        }
+        b"Opus" => {
+            let mut cookie = Vec::new();
+            for (ctype, cbody) in iter_child_boxes(children) {
+                if &ctype == b"dOps" && cbody.len() >= 11 {
+                    // Convert MP4 `dOps` to standard 19-byte `OpusHead`
+                    let mut head = Vec::with_capacity(19);
+                    head.extend_from_slice(b"OpusHead");
+                    head.push(1);
+                    head.push(cbody[1]);
+                    head.extend_from_slice(&cbody[2..4]);
+                    head.extend_from_slice(&cbody[4..8]);
+                    head.extend_from_slice(&cbody[8..10]);
+                    head.push(cbody[10]);
+                    cookie = head;
+                }
+            }
+            Some(AudioFormat {
+                codec: AudioCodec::Opus,
+                sample_rate: 48_000,
+                channels: channels.max(2),
+                bit_depth: 16,
+                samples_per_frame: 960,
+                magic_cookie: cookie,
+            })
+        }
+        _ => None,
+    }
+}
+
+/// Extracts ISO 14496-3 `AudioSpecificConfig` (tag `0x05`) from an `esds` descriptor payload.
+fn extract_asc_from_esds(mut data: &[u8]) -> Option<Vec<u8>> {
+    while !data.is_empty() {
+        let tag = data[0];
+        data = &data[1..];
+        let mut len: usize = 0;
+        for _ in 0..4 {
+            if data.is_empty() {
+                return None;
+            }
+            let b = data[0];
+            data = &data[1..];
+            len = (len << 7) | ((b & 0x7F) as usize);
+            if (b & 0x80) == 0 {
+                break;
+            }
+        }
+        if len > data.len() {
+            return None;
+        }
+        let body = &data[..len];
+        match tag {
+            0x03 => {
+                // ES_Descriptor: 2-byte ES_ID + 1-byte flags + optional fields
+                if body.len() < 3 {
+                    return None;
+                }
+                let flags = body[2];
+                let mut off = 3usize;
+                if (flags & 0x80) != 0 {
+                    off += 2;
+                }
+                if (flags & 0x40) != 0 && off < body.len() {
+                    let url_len = body[off] as usize;
+                    off += 1 + url_len;
+                }
+                if (flags & 0x20) != 0 {
+                    off += 2;
+                }
+                if off <= body.len() {
+                    if let Some(asc) = extract_asc_from_esds(&body[off..]) {
+                        return Some(asc);
+                    }
+                }
+            }
+            0x04 => {
+                // DecoderConfigDescriptor: 13-byte fixed header before child descriptors
+                if body.len() > 13 {
+                    if let Some(asc) = extract_asc_from_esds(&body[13..]) {
+                        return Some(asc);
+                    }
+                }
+            }
+            0x05 => {
+                return Some(body.to_vec());
+            }
+            _ => {}
+        }
+        data = &data[len..];
+    }
+    None
+}
+
+fn normalize_nal_lengths_to_4byte(sample: &[u8], nal_length_size: usize) -> Vec<u8> {
+    if nal_length_size == 4 {
+        return sample.to_vec();
+    }
+    if nal_length_size == 0 || nal_length_size > 4 {
+        return Vec::new();
+    }
+    let mut out = Vec::with_capacity(sample.len() + 16);
+    let mut pos = 0usize;
+    while pos + nal_length_size <= sample.len() {
+        let mut nal_len: usize = 0;
+        for i in 0..nal_length_size {
+            nal_len = (nal_len << 8) | (sample[pos + i] as usize);
+        }
+        pos += nal_length_size;
+        if nal_len == 0 || pos + nal_len > sample.len() {
+            break;
+        }
+        out.extend_from_slice(&(nal_len as u32).to_be_bytes());
+        out.extend_from_slice(&sample[pos..pos + nal_len]);
+        pos += nal_len;
+    }
+    out
+}
+
+fn avcc_contains_idr(avcc: &[u8], codec: VideoCodec) -> bool {
+    let mut pos = 0usize;
+    while pos + 4 <= avcc.len() {
+        let len = be_u32(&avcc[pos..pos + 4]) as usize;
+        pos += 4;
+        if len == 0 || pos + len > avcc.len() {
+            break;
+        }
+        let b0 = avcc[pos];
+        match codec {
+            VideoCodec::H264 => {
+                if (b0 & 0x1F) == 5 {
+                    return true;
+                }
+            }
+            VideoCodec::Hevc => {
+                let nal_type = (b0 >> 1) & 0x3F;
+                if (16..=21).contains(&nal_type) {
+                    return true;
+                }
+            }
+            VideoCodec::Av1 => return true,
+        }
+        pos += len;
+    }
+    false
+}
+
+#[inline]
+fn be_u24(b: &[u8]) -> u32 {
+    ((b[0] as u32) << 16) | ((b[1] as u32) << 8) | (b[2] as u32)
+}
+
+#[inline]
+fn be_u32(b: &[u8]) -> u32 {
+    u32::from_be_bytes([b[0], b[1], b[2], b[3]])
+}
+
+#[inline]
+fn be_u64(b: &[u8]) -> u64 {
+    u64::from_be_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]])
+}

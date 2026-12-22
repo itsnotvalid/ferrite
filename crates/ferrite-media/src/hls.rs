@@ -182,6 +182,7 @@ pub struct HlsMediaPlaylist {
     pub is_endlist: bool,
     pub is_encrypted: bool,
     pub has_fmp4_init_map: bool,
+    pub init_map_uri: Option<String>,
     pub segments: Vec<HlsSegment>,
 }
 
@@ -271,6 +272,7 @@ pub fn parse_hls_manifest(base_url: &str, text: &str) -> HlsManifest {
         let mut is_endlist = false;
         let mut is_encrypted = false;
         let mut has_fmp4_init_map = false;
+        let mut init_map_uri: Option<String> = None;
         let mut segments = Vec::new();
 
         let mut next_seq = 0u64;
@@ -319,8 +321,16 @@ pub fn parse_hls_manifest(base_url: &str, text: &str) -> HlsManifest {
                 }
                 continue;
             }
-            if line.starts_with("#EXT-X-MAP:") {
+            if let Some(v) = line.strip_prefix("#EXT-X-MAP:") {
                 has_fmp4_init_map = true;
+                for (k, val) in split_hls_attributes(v) {
+                    if k == "URI" {
+                        let raw_uri = val.trim_matches('"').trim();
+                        if !raw_uri.is_empty() {
+                            init_map_uri = Some(resolve_relative_url(base_url, raw_uri));
+                        }
+                    }
+                }
                 continue;
             }
             if let Some(v) = line.strip_prefix("#EXTINF:") {
@@ -353,6 +363,7 @@ pub fn parse_hls_manifest(base_url: &str, text: &str) -> HlsManifest {
             is_endlist,
             is_encrypted,
             has_fmp4_init_map,
+            init_map_uri,
             segments,
         })
     }

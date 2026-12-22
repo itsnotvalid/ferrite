@@ -394,6 +394,7 @@ class FerriteCodecEngine(private val appContext: Context) {
         if (hlsHandle == 0L) return
         try {
             var manifestUrl = initialManifestUrl
+            var fetchedInitMapUri: String? = null
             while (running.get() && !Thread.currentThread().isInterrupted) {
                 val (effectiveUrl, rawBytes) = fetchWithFinalUrl(manifestUrl, userAgent, referer)
                 manifestUrl = effectiveUrl
@@ -460,6 +461,17 @@ class FerriteCodecEngine(private val appContext: Context) {
                         return
                     }
                     "segments" -> {
+                        val initMapUri = action.optString("initMapUri", "").takeIf { it.isNotBlank() && it != "null" }
+                        if (initMapUri != null && initMapUri != fetchedInitMapUri) {
+                            runCatching {
+                                val initBytes = fetchWithHeaders(initMapUri, userAgent, referer)
+                                val hInit = sessionHandle
+                                if (hInit != 0L && initBytes.isNotEmpty()) {
+                                    NativeBridge.nativeSessionPush(hInit, initBytes, 0, initBytes.size)
+                                    fetchedInitMapUri = initMapUri
+                                }
+                            }
+                        }
                         val segs = action.optJSONArray("segments")
                         val count = segs?.length() ?: 0
                         for (i in 0 until count) {

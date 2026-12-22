@@ -6,40 +6,75 @@ import SwiftUI
 import AppKit
 #endif
 
-// MARK: - Apple Liquid Glass Design System (macOS, iOS, iPadOS, tvOS)
+// MARK: - Apple Liquid Glass Design System (macOS 26, iOS 26, iPadOS 26, tvOS 26 + graceful 14–18 fallback)
 //
-// Follows Apple Human Interface Guidelines for Liquid Glass surfaces:
-// - Concentric continuous squircle & capsule geometry
-// - Native `.glassEffect(...)` on OS 26+ SDKs with multi-layer translucent material,
-//   top-left specular rim refraction, inner luminance highlight, and soft depth shadow
-//   fallback on macOS 14–15, iOS 17–18, and tvOS 17–18.
+// Follows Apple Developer Documentation ("Adopting Liquid Glass" & "Applying Liquid Glass to custom views"):
+// - Uses native `.glassEffect(.regular / .clear, in: shape)` on macOS 26+ / iOS 26+ / iPadOS 26+ / tvOS 26+
+//   (`Glass.clear` for media-overlay player chrome; `Glass.regular` for navigation bars, sidebars, and cards)
+// - Combines adjacent controls inside `GlassEffectContainer(spacing:)` (`LiquidGlassGroup`) so glass shapes
+//   share a unified refraction pass and morph cleanly via `.glassEffectID(_:in:)`
+// - Applies native `.buttonStyle(.glass)` / `.buttonStyle(.glassProminent)` on OS 26+
+// - Falls back cleanly to `.ultraThinMaterial` + concentric specular rim on macOS 14–15 / iOS 17–18 / tvOS 17–18.
+
+public enum LiquidGlassVariant: Sendable {
+    /// Standard Liquid Glass for navigation bars, toolbars, cards, and popovers.
+    case regular
+    /// High-translucency Liquid Glass recommended by Apple HIG for controls floating over video/media.
+    case clear
+}
+
+/// Wraps adjacent Liquid Glass elements in Apple's native `GlassEffectContainer` on OS 26+
+/// so overlapping or neighboring glass controls blend, refract together, and morph smoothly.
+public struct LiquidGlassGroup<Content: View>: View {
+    public var spacing: CGFloat
+    @ViewBuilder public let content: () -> Content
+
+    public init(spacing: CGFloat = 12, @ViewBuilder content: @escaping () -> Content) {
+        self.spacing = spacing
+        self.content = content
+    }
+
+    public var body: some View {
+        #if compiler(>=6.2)
+        if #available(macOS 26.0, iOS 26.0, tvOS 26.0, *) {
+            GlassEffectContainer(spacing: spacing) {
+                content()
+            }
+        } else {
+            content()
+        }
+        #else
+        content()
+        #endif
+    }
+}
 
 public struct LiquidGlassCardModifier: ViewModifier {
     public var cornerRadius: CGFloat
     public var tint: Color?
     public var interactive: Bool
+    public var variant: LiquidGlassVariant
 
-    public init(cornerRadius: CGFloat = 18, tint: Color? = nil, interactive: Bool = false) {
+    public init(
+        cornerRadius: CGFloat = 18,
+        tint: Color? = nil,
+        interactive: Bool = false,
+        variant: LiquidGlassVariant = .regular
+    ) {
         self.cornerRadius = cornerRadius
         self.tint = tint
         self.interactive = interactive
+        self.variant = variant
     }
 
     public func body(content: Content) -> some View {
         let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
         #if compiler(>=6.2)
         if #available(macOS 26.0, iOS 26.0, tvOS 26.0, *) {
-            if let tint {
-                content.glassEffect(
-                    interactive ? .regular.tint(tint).interactive() : .regular.tint(tint),
-                    in: shape
-                )
-            } else {
-                content.glassEffect(
-                    interactive ? .regular.interactive() : .regular,
-                    in: shape
-                )
-            }
+            let base: Glass = (variant == .clear) ? .clear : .regular
+            let tinted: Glass = tint.map { base.tint($0) } ?? base
+            let configured: Glass = interactive ? tinted.interactive() : tinted
+            content.glassEffect(configured, in: shape)
         } else {
             fallbackBody(content: content, shape: shape)
         }
@@ -53,9 +88,9 @@ public struct LiquidGlassCardModifier: ViewModifier {
         content
             .background {
                 ZStack {
-                    shape.fill(.ultraThinMaterial)
+                    shape.fill(variant == .clear ? .thinMaterial : .ultraThinMaterial)
                     if let tint {
-                        shape.fill(tint.opacity(0.11))
+                        shape.fill(tint.opacity(0.12))
                     }
                     shape.fill(
                         LinearGradient(
@@ -91,27 +126,26 @@ public struct LiquidGlassCardModifier: ViewModifier {
 public struct LiquidGlassCapsuleModifier: ViewModifier {
     public var tint: Color?
     public var interactive: Bool
+    public var variant: LiquidGlassVariant
 
-    public init(tint: Color? = nil, interactive: Bool = true) {
+    public init(
+        tint: Color? = nil,
+        interactive: Bool = true,
+        variant: LiquidGlassVariant = .regular
+    ) {
         self.tint = tint
         self.interactive = interactive
+        self.variant = variant
     }
 
     public func body(content: Content) -> some View {
         let shape = Capsule(style: .continuous)
         #if compiler(>=6.2)
         if #available(macOS 26.0, iOS 26.0, tvOS 26.0, *) {
-            if let tint {
-                content.glassEffect(
-                    interactive ? .regular.tint(tint).interactive() : .regular.tint(tint),
-                    in: shape
-                )
-            } else {
-                content.glassEffect(
-                    interactive ? .regular.interactive() : .regular,
-                    in: shape
-                )
-            }
+            let base: Glass = (variant == .clear) ? .clear : .regular
+            let tinted: Glass = tint.map { base.tint($0) } ?? base
+            let configured: Glass = interactive ? tinted.interactive() : tinted
+            content.glassEffect(configured, in: shape)
         } else {
             fallbackBody(content: content, shape: shape)
         }
@@ -125,7 +159,7 @@ public struct LiquidGlassCapsuleModifier: ViewModifier {
         content
             .background {
                 ZStack {
-                    shape.fill(.ultraThinMaterial)
+                    shape.fill(variant == .clear ? .thinMaterial : .ultraThinMaterial)
                     if let tint {
                         shape.fill(tint.opacity(0.18))
                     }
@@ -162,13 +196,82 @@ public extension View {
     func liquidGlassCard(
         cornerRadius: CGFloat = 18,
         tint: Color? = nil,
-        interactive: Bool = false
+        interactive: Bool = false,
+        variant: LiquidGlassVariant = .regular
     ) -> some View {
-        modifier(LiquidGlassCardModifier(cornerRadius: cornerRadius, tint: tint, interactive: interactive))
+        modifier(
+            LiquidGlassCardModifier(
+                cornerRadius: cornerRadius,
+                tint: tint,
+                interactive: interactive,
+                variant: variant
+            )
+        )
     }
 
-    func liquidGlassCapsule(tint: Color? = nil, interactive: Bool = true) -> some View {
-        modifier(LiquidGlassCapsuleModifier(tint: tint, interactive: interactive))
+    func liquidGlassCapsule(
+        tint: Color? = nil,
+        interactive: Bool = true,
+        variant: LiquidGlassVariant = .regular
+    ) -> some View {
+        modifier(
+            LiquidGlassCapsuleModifier(
+                tint: tint,
+                interactive: interactive,
+                variant: variant
+            )
+        )
+    }
+
+    /// Associates a morphing Liquid Glass identity on OS 26+ (or matchedGeometryEffect on OS 14–18).
+    @ViewBuilder
+    func liquidGlassMorphID<ID: Hashable & Sendable>(_ id: ID, in namespace: Namespace.ID) -> some View {
+        #if compiler(>=6.2)
+        if #available(macOS 26.0, iOS 26.0, tvOS 26.0, *) {
+            self.glassEffectID(id, in: namespace)
+        } else {
+            self.matchedGeometryEffect(id: id, in: namespace)
+        }
+        #else
+        self.matchedGeometryEffect(id: id, in: namespace)
+        #endif
+    }
+
+    /// Applies Apple's native `.buttonStyle(.glass)` / `.buttonStyle(.glassProminent)` on OS 26+,
+    /// falling back to bordered / borderedProminent on OS 14–18.
+    @ViewBuilder
+    func ferriteGlassButton(prominent: Bool = false) -> some View {
+        #if compiler(>=6.2)
+        if #available(macOS 26.0, iOS 26.0, tvOS 26.0, *) {
+            if prominent {
+                self.buttonStyle(.glassProminent)
+            } else {
+                self.buttonStyle(.glass)
+            }
+        } else {
+            if prominent {
+                self.buttonStyle(.borderedProminent)
+            } else {
+                self.buttonStyle(.bordered)
+            }
+        }
+        #else
+        if prominent {
+            self.buttonStyle(.borderedProminent)
+        } else {
+            self.buttonStyle(.bordered)
+        }
+        #endif
+    }
+
+    /// Adds native iPadOS/iOS trackpad hover lift/highlight feedback where supported.
+    @ViewBuilder
+    func ferritePointerHover() -> some View {
+        #if os(iOS)
+        self.hoverEffect(.highlight)
+        #else
+        self
+        #endif
     }
 }
 

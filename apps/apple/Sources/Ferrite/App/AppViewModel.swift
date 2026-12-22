@@ -647,7 +647,55 @@ public final class AppViewModel {
 
     public func deletePlaylist(_ playlist: PlaylistSummary) {
         catalog?.deletePlaylist(playlistId: playlist.id)
+        if selectedPlaylistId == playlist.id {
+            selectedPlaylistId = nil
+        }
         reloadAll()
+    }
+
+    public func updateLiveFeed(
+        _ playlist: PlaylistSummary,
+        name: String,
+        urlString: String,
+        epgUrlString: String?
+    ) async {
+        guard let catalog else { return }
+        let trimmedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        let finalName = trimmedName.isEmpty ? playlist.name : trimmedName
+        let trimmedUrl = urlString.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let url = URL(string: trimmedUrl), Self.isSafeHttpURL(url) else {
+            bannerError = "Invalid Live Feed URL (only http:// and https:// are supported)"
+            return
+        }
+        do {
+            let sum = try await catalog.importPlaylistFromURL(
+                existingId: playlist.id,
+                name: finalName,
+                url: url
+            )
+            selectedPlaylistId = sum.id
+            reloadAll()
+            let trimmedEpg = epgUrlString?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            if !trimmedEpg.isEmpty {
+                await syncEPGURLs([trimmedEpg])
+            } else {
+                autoSyncPlaylistEPG(sum)
+            }
+        } catch {
+            bannerError = error.localizedDescription
+        }
+    }
+
+    public func copyTextToClipboard(_ text: String) {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        #if os(macOS)
+        let pb = NSPasteboard.general
+        pb.clearContents()
+        pb.setString(trimmed, forType: .string)
+        #elseif os(iOS)
+        UIPasteboard.general.string = trimmed
+        #endif
     }
 
     private func autoSyncPlaylistEPG(_ summary: PlaylistSummary) {

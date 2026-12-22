@@ -208,6 +208,7 @@ public struct HlsIngestResponse: Decodable, Sendable {
     public let reason: String?
     public let targetDuration: Double?
     public let isEndlist: Bool?
+    public let initMapUri: String?
     public let segments: [HlsSegmentItem]?
 }
 

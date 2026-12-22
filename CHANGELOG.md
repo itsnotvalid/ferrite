@@ -12,6 +12,30 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) pair
 
 ---
 
+## [v0.3.0-pre.5] — 2026-12-22 (Pre-release)
+
+**Tag:** `v0.3.0-pre.5` · **Compare:** [`v0.3.0-pre.4...v0.3.0-pre.5`](https://github.com/ngjames/ferrite/compare/v0.3.0-pre.4...v0.3.0-pre.5)
+
+Native pure-Rust **CMAF / fMP4 HLS** demuxer (eliminating `fmp4_hls` fallback), native **Apple OS 26 Liquid Glass** (`GlassEffectContainer`, `Glass.regular` / `Glass.clear`, `glassEffectID`, `.buttonStyle(.glass)` built with Xcode 26 / `macos-26` SDK), native **iPadOS** `.sidebarAdaptable` floating tab bar UI, restored **Live Feed** add/edit/sync/remove controls, reachable scrollable top navigation tabs (fixing Settings access from Live TV), **Right-Click / Long-Press Copy Stream Link** menus, **3-second idle HUD auto-fade**, **960×600 non-stretching M3U8 player viewports**, and platform-HIG transition animations.
+
+### Release Highlights
+
+#### Media Engine (`ferrite-media`, `ferrite-ffi`, All Platforms)
+- **Pure-Rust CMAF / fMP4 HLS Demuxer (`crates/ferrite-media/src/fmp4.rs`)**: Implemented streaming ISO-BMFF (`ftyp`/`moov`/`avcC`/`hvcC`/`av1C`/`esds`/`dac3`/`dec3`/`dOps`/`colr`/`mdcv`/`clli` + `moof`/`mdat`) demuxing directly inside `TsMediaSession`; parsed `#EXT-X-MAP:URI="..."` into `initMapUri` across `ferrite-media`, `ferrite-ffi`, Apple, Android, Linux, and Windows so modern CMAF fMP4 HLS broadcasts decode natively on Rust + hardware decoders without falling back (`fmp4_hls`).
+- **Rust-Core Playback Retention & Streaming HLS**: Stopped bypassing Rust-core for `.m3u8`/`.ts`/`.flv`/UDP streams in the Video tab on Apple & Android; tracked final redirected HLS manifest URLs (`mResp.url` / `conn.url`) for relative segment resolution; switched HLS segment fetching from full-segment buffering to 32 KiB incremental streaming (`URLSession.bytes` / `streamSegmentToSession`); raised startup watchdog from `3.5s`/`3.8s` to `10s`.
+
+#### Apple Native Liquid Glass & iPadOS UI
+- **Native Apple Liquid Glass (`macos-26` / Xcode 26 SDK)**: Upgraded CI to `macos-26` so `#if compiler(>=6.2)` compiles native `.glassEffect(.regular / .clear, in:)`, `GlassEffectContainer` (`LiquidGlassGroup`), `.glassEffectID`, and `.buttonStyle(.glass)` into shipped macOS/iOS/iPadOS/tvOS binaries; applied `Glass.clear` over floating video HUDs per Apple HIG.
+- **Native iPadOS UI**: Added iPadOS 18+/26+ `TabView` with `.tabViewStyle(.sidebarAdaptable)` (floating Liquid Glass top tab bar morphing into a collapsible sidebar), `.hoverEffect(.highlight)` pointer hover, and adaptive Split View / Stage Manager layout.
+
+#### Live TV UX, Context Menus, Idle HUD Fade & Minimum Window Layout
+- **Live Feeds Add / Edit / Sync / Remove & Reachable Settings Tab**: Always display the **Live Feeds** sidebar section with **+ Add Feed**, **Edit Feed** sheet (rename, change M3U/M3U8 & EPG URLs, re-sync in place), **Sync**, and **Remove** controls; made the top Liquid Glass tab bar horizontally scrollable so **Settings** and all 7 tabs remain clickable even at `960×600`.
+- **Right-Click / Long-Press Copy Stream Link**: Added Live TV channel `.contextMenu` on Apple (Copy Stream Link, Play, Multi-View, Favorites, Edit Live Feed), long-press menu on Android, and Copy Link button on Linux.
+- **3-Second Idle Player HUD Auto-Fade & Non-Stretching `960×600` Viewport**: Added 3s mouse/touch/remote idle fade-out on Apple, Android, and Windows fullscreen; moved Apple player HUDs into non-expanding `.overlay` containers over `.clipped()` video stages with horizontally scrollable control decks, and wrapped Linux GTK 4 control bars in horizontal `GtkScrolledWindow`s.
+- **Platform-HIG Transition Animations**: Added Apple fluid spring tab/fullscreen transitions with morphing active tab capsule, Material 3 Expressive spring transitions on Android, and responsive UI feedback.
+
+---
+
 ## [v0.3.0-pre.4] — 2026-12-22 (Pre-release)
 
 **Tag:** `v0.3.0-pre.4` · **Compare:** [`v0.3.0-pre.3...v0.3.0-pre.4`](https://github.com/ngjames/ferrite/compare/v0.3.0-pre.3...v0.3.0-pre.4)

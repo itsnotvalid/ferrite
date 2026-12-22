@@ -1377,11 +1377,6 @@ pub unsafe extern "C" fn ferrite_hls_session_ingest_with_options_json(
                         "{\"kind\":\"fallback\",\"reason\":\"encrypted_hls\"}".to_string(),
                     );
                 }
-                if media.has_fmp4_init_map {
-                    return into_c_string(
-                        "{\"kind\":\"fallback\",\"reason\":\"fmp4_hls\"}".to_string(),
-                    );
-                }
 
                 let h = &mut *handle;
                 h.tracker.ingest_playlist(&media);
@@ -1390,6 +1385,8 @@ pub unsafe extern "C" fn ferrite_hls_session_ingest_with_options_json(
                 out.push_str(&format!("{:.3}", media.target_duration_secs));
                 out.push_str(",\"isEndlist\":");
                 out.push_str(if media.is_endlist { "true" } else { "false" });
+                out.push_str(",\"initMapUri\":");
+                push_json_opt_str(&mut out, media.init_map_uri.as_deref());
                 out.push_str(",\"segments\":[");
                 let mut first = true;
                 while let Some(seg) = h.tracker.pop_next_segment() {
