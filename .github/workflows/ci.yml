@@ -50,9 +50,13 @@ jobs:
             "https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-${{ matrix.appimage_arch }}.AppImage" \
             -o /usr/local/bin/appimagetool
           sudo chmod +x /usr/local/bin/appimagetool
-      - name: Run Rust workspace unit tests
-        run: cargo test --workspace
-      - name: Verify C-ABI (`ferrite.h`) and Android JVM JNI (`NativeBridge`)
+      - name: Run Core & Linux unit tests
+        run: cargo test --workspace --lib --bins
+      - name: Run Core & Media integration tests (incl. opt-in codecs)
+        run: |
+          cargo test --workspace --tests
+          cargo test -p ferrite-media --features "vvc,patent-hdr"
+      - name: Run C-ABI (`ferrite.h`) and Android JVM JNI (`NativeBridge`) functional tests
         run: |
           cargo build --release -p ferrite-ffi
           clang -Wall -Wextra -Werror \
@@ -104,15 +108,50 @@ jobs:
           if (-not (Test-Path "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe")) {
             choco install innosetup --no-progress -y
           }
-      - name: Run Windows unit tests
+      - name: Run Core & Windows unit tests
         shell: pwsh
         run: |
-          cargo test -p ferrite-media
-          $out = cargo test -p ferrite-windows 2>&1 | Tee-Object -Variable testOut
+          $testOut = cargo test -p ferrite-core -p ferrite-media -p ferrite-ffi -p ferrite-windows --lib --bins 2>&1 | Tee-Object -Variable testOut
           if ($LASTEXITCODE -ne 0) {
             $testOut | Select-String -Pattern "error(\[|:)|FAILED|panicked" | Select-Object -Last 25 | ForEach-Object {
               Write-Host "::error::$($_.Line)"
             }
+            exit $LASTEXITCODE
+          }
+      - name: Run Core & Media integration tests (incl. opt-in codecs)
+        shell: pwsh
+        run: |
+          $testOut = cargo test -p ferrite-core -p ferrite-media -p ferrite-ffi --tests 2>&1 | Tee-Object -Variable testOut
+          if ($LASTEXITCODE -ne 0) {
+            $testOut | Select-String -Pattern "error(\[|:)|FAILED|panicked" | Select-Object -Last 25 | ForEach-Object {
+              Write-Host "::error::$($_.Line)"
+            }
+            exit $LASTEXITCODE
+          }
+          $codecOut = cargo test -p ferrite-media --features "vvc,patent-hdr" 2>&1 | Tee-Object -Variable codecOut
+          if ($LASTEXITCODE -ne 0) {
+            $codecOut | Select-String -Pattern "error(\[|:)|FAILED|panicked" | Select-Object -Last 25 | ForEach-Object {
+              Write-Host "::error::$($_.Line)"
+            }
+            exit $LASTEXITCODE
+          }
+      - name: Run Windows C-ABI (`ferrite.h`) functional test
+        shell: pwsh
+        run: |
+          cargo build --release -p ferrite-ffi
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $cOut = clang -Wall -Wextra -Werror `
+            -Iapps/apple/Sources/CFerrite/include `
+            crates/ferrite-ffi/tests/c_abi_smoke.c `
+            target/release/ferrite_ffi.dll.lib `
+            -o target/release/c_abi_smoke.exe 2>&1 | Tee-Object -Variable cOut
+          if ($LASTEXITCODE -ne 0) {
+            $cOut | Select-Object -Last 25 | ForEach-Object { Write-Host "::error::$_" }
+            exit $LASTEXITCODE
+          }
+          & .\target\release\c_abi_smoke.exe
+          if ($LASTEXITCODE -ne 0) {
+            Write-Host "::error::Windows c_abi_smoke.exe failed with exit code $LASTEXITCODE"
             exit $LASTEXITCODE
           }
       - name: Build Windows x86_64 & ARM64 Installers and Portable ZIPs
@@ -141,6 +180,24 @@ jobs:
           targets: aarch64-apple-darwin,x86_64-apple-darwin,aarch64-apple-ios,aarch64-apple-ios-sim,x86_64-apple-ios
       - name: Install nightly rust-src for Apple TV (tvOS) cross-std
         run: rustup toolchain install nightly --profile minimal --component rust-src
+      - name: Run Core & Media unit tests (macOS)
+        run: |
+          set -o pipefail
+          if ! cargo test -p ferrite-core -p ferrite-media -p ferrite-ffi --lib --bins 2>&1 | tee /tmp/apple-unit.log; then
+            grep -E "(error(\[|:)|FAILED|panicked)" /tmp/apple-unit.log | tail -n 25 | while IFS= read -r line; do
+              echo "::error::$line"
+            done
+            exit 1
+          fi
+      - name: Run Core & Media integration tests (macOS, incl. opt-in codecs)
+        run: |
+          set -o pipefail
+          if ! (cargo test -p ferrite-core -p ferrite-media -p ferrite-ffi --tests && cargo test -p ferrite-media --features "vvc,patent-hdr") 2>&1 | tee /tmp/apple-int.log; then
+            grep -E "(error(\[|:)|FAILED|panicked)" /tmp/apple-int.log | tail -n 25 | while IFS= read -r line; do
+              echo "::error::$line"
+            done
+            exit 1
+          fi
       - name: Build macOS (arm64, x86_64, Universal) DMGs, XCFramework & iOS/tvOS IPAs
         run: |
           chmod +x ./scripts/build-apple.sh
@@ -155,6 +212,28 @@ jobs:
             exit 1
           fi
           ls -lh dist/
+      - name: Run Apple Swift unit & functional tests (`swift test`)
+        run: |
+          set -o pipefail
+          if ! swift test --package-path apps/apple 2>&1 | tee /tmp/apple-swift-test.log; then
+            grep -E "(error:|Test Case.*failed|XCTAssert|fatal)" /tmp/apple-swift-test.log | tail -n 25 | while IFS= read -r line; do
+              echo "::error::$line"
+            done
+            tail -n 15 /tmp/apple-swift-test.log | while IFS= read -r line; do
+              echo "::error::TAIL: $line"
+            done
+            exit 1
+          fi
+      - name: Run macOS C-ABI (`ferrite.h`) functional test
+        run: |
+          set -o pipefail
+          clang -Wall -Wextra -Werror \
+            -Iapps/apple/Sources/CFerrite/include \
+            crates/ferrite-ffi/tests/c_abi_smoke.c \
+            target/apple-universal/release/libferrite_ffi.a \
+            -lsqlite3 -lz \
+            -o target/apple-universal/release/c_abi_smoke
+          ./target/apple-universal/release/c_abi_smoke
       - name: Upload Apple Packages (macOS DMGs, iOS IPA, tvOS IPA, XCFramework)
         uses: actions/upload-artifact@v4
         with:
@@ -181,6 +260,29 @@ jobs:
       - uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: "8.10.2"
+      - name: Install host SQLite headers for Core & JNI test verification
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq libsqlite3-dev zlib1g-dev
+      - name: Run Core & Media unit & integration tests (incl. opt-in codecs)
+        run: |
+          cargo test -p ferrite-core -p ferrite-media -p ferrite-ffi --lib --tests
+          cargo test -p ferrite-media --features "vvc,patent-hdr"
+      - name: Run Android Kotlin unit & functional tests (`testDebugUnitTest`)
+        run: |
+          set -o pipefail
+          if ! gradle -p apps/android testDebugUnitTest --info 2>&1 | tee /tmp/android-unit-test.log; then
+            grep -E "(^e:|FAILURE:|FAILED|error:|Execution failed|BUILD FAILED)" /tmp/android-unit-test.log | tail -n 25 | while IFS= read -r line; do
+              echo "::error::$line"
+            done
+            exit 1
+          fi
+      - name: Run Android JVM JNI (`NativeBridge`) functional test
+        run: |
+          cargo build --release -p ferrite-ffi
+          mkdir -p target/jni-test
+          javac -d target/jni-test crates/ferrite-ffi/tests/NativeBridge.java
+          java -ea -Djava.library.path="$PWD/target/release" -cp target/jni-test io.ngjames.ferrite.NativeBridge
       - name: Build Rust NDK JNI & Android/TV Split + Universal Release APKs
         run: |
           curl -fsSL https://www.sqlite.org/2024/sqlite-amalgamation-3460100.zip -o /tmp/sqlite.zip

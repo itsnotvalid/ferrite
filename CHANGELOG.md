@@ -40,8 +40,9 @@ Platform-native Human Interface Guidelines UI revamp (**Apple Liquid Glass**, **
 - **Explicit `Full Screen` & `Exit Full Screen` Controls**: Decoupled player chrome fullscreen from OS/window-manager maximize/fullscreen events (`NSWindow.didEnterFullScreenNotification` on macOS, `notify::fullscreened` on Linux) and provided explicit **Full Screen** and floating **Exit Full Screen** buttons across all platforms.
 - **HLS Variant & FTS5 Consistency Fixes**: Fixed VP9 Profile 2 (`vp09`) HDR10 variant eligibility and audio-only variant exclusion in `ferrite-media/src/hls.rs`; purged `media_items_fts` and `collection_items` rows on media/share deletion in `ferrite-core/src/library.rs`; added `#KODIPROP` and Kodi pipe-header (`|User-Agent=...&Referer=...`) parsing in `playlist.rs`; and preserved primary SONAME `dlerror()` diagnostics in `apps/linux/src/dl.rs`.
 
-#### Tests
+#### Tests & CI
 - Added `crates/ferrite-core/tests/ui_revamp_and_vod_integration_tests.rs` and `crates/ferrite-media/tests/hls_resolution_and_format_stats_tests.rs`, expanded `apps/windows/src/state.rs`, `apps/linux/src/{dl,gst_media,gtk_ui}.rs`, `crates/ferrite-ffi/tests/c_abi_smoke.c`, `crates/ferrite-ffi/tests/NativeBridge.java`, `apps/apple/Tests/FerriteSecurityTests/SecurityAuditTests.swift`, and `apps/android/app/src/test/java/io/ngjames/ferrite/SecurityAuditTests.kt`.
+- **Multi-OS GitHub Actions Test Matrix (`.github/workflows/ci.yml`, `apps/apple/Package.swift`)**: Wired unit tests (`--lib --bins`), integration tests (`--tests` + opt-in `vvc,patent-hdr` codecs), and platform functional tests (`c_abi_smoke.c`, `NativeBridge.java` JVM JNI, `swift test` `FerriteSecurityTests` on macOS, and Gradle `testDebugUnitTest` `SecurityAuditTests.kt` on Android) across Core Rust and every OS runner (`Linux x86_64/arm64`, `Windows x86_64/ARM64`, `Apple macOS/iOS/tvOS`, and `Android & Android TV`), plus guarded `.listStyle(.sidebar)` for tvOS (`MainWorkspaceView.swift`).
 
 ---
 

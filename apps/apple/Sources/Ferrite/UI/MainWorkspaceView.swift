@@ -537,7 +537,11 @@ public struct MainWorkspaceView: View {
                 }
             }
         }
+        #if !os(tvOS)
         .listStyle(.sidebar)
+        #else
+        .listStyle(.grouped)
+        #endif
     }
 
     // MARK: - Column 2: Searchable & M3U8-Filterable Channel List

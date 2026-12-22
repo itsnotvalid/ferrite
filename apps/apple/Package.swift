@@ -50,6 +50,11 @@ let package = Package(
             name: "FerriteAppMain",
             dependencies: ["Ferrite"],
             path: "Sources/FerriteAppMain"
+        ),
+        .testTarget(
+            name: "FerriteSecurityTests",
+            dependencies: ["Ferrite"],
+            path: "Tests/FerriteSecurityTests"
         )
     ]
 )
