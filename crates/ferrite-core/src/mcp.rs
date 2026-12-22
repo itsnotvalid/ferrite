@@ -232,7 +232,7 @@ pub struct McpSharedContext {
     pub player: Mutex<McpPlayerSnapshot>,
     pub cast: crate::cast::CastManager,
     commands: Mutex<VecDeque<String>>,
-    sse_clients: Mutex<Vec<TcpStream>>,
+    sse_clients: Mutex<Vec<(u64, TcpStream)>>,
     pub bind_addr: String,
     pub port: u16,
     pub allow_lan: bool,
@@ -329,7 +329,9 @@ impl McpSharedContext {
             return;
         }
         let frame = format!("event: message\ndata: {}\n\n", json_rpc_payload);
-        clients.retain_mut(|stream| stream.write_all(frame.as_bytes()).is_ok() && stream.flush().is_ok());
+        clients.retain_mut(|(_, stream)| {
+            stream.write_all(frame.as_bytes()).is_ok() && stream.flush().is_ok()
+        });
     }
 }
 
@@ -460,7 +462,7 @@ impl McpServer {
                     }
                 }
                 if let Ok(mut clients) = w_ctx.sse_clients.lock() {
-                    for s in clients.drain(..) {
+                    for (_, s) in clients.drain(..) {
                         let _ = s.shutdown(Shutdown::Both);
                     }
                 }
@@ -915,16 +917,47 @@ fn handle_http_connection(stream: TcpStream, ctx: &Arc<McpSharedContext>, stop: 
             && (path_only == "/sse" || (path_only == "/mcp" && accept_sse))
         {
             const MAX_CONCURRENT_SSE_CLIENTS: usize = 8;
-            let sse_count = ctx.sse_clients.lock().map(|l| l.len()).unwrap_or(MAX_CONCURRENT_SSE_CLIENTS);
-            if sse_count >= MAX_CONCURRENT_SSE_CLIENTS {
-                let busy = format!(
-                    "HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\n{}\r\n{{\"error\":\"sse_capacity_exceeded\"}}",
-                    cors
+            static SSE_CLIENT_ID: std::sync::atomic::AtomicU64 =
+                std::sync::atomic::AtomicU64::new(1);
+
+            struct SseClientGuard<'a> {
+                ctx: &'a McpSharedContext,
+                id: u64,
+            }
+            impl Drop for SseClientGuard<'_> {
+                fn drop(&mut self) {
+                    if let Ok(mut list) = self.ctx.sse_clients.lock() {
+                        list.retain(|(cid, _)| *cid != self.id);
+                    }
+                }
+            }
+
+            let Ok(client_clone) = write_stream.try_clone() else {
+                break;
+            };
+            let client_id = SSE_CLIENT_ID.fetch_add(1, Ordering::Relaxed);
+            let admitted = match ctx.sse_clients.lock() {
+                Ok(mut list) if list.len() < MAX_CONCURRENT_SSE_CLIENTS => {
+                    list.push((client_id, client_clone));
+                    true
+                }
+                _ => false,
+            };
+            if !admitted {
+                let _ = write_http_json_with_headers(
+                    &mut write_stream,
+                    "503 Service Unavailable",
+                    "{\"error\":\"sse_capacity_exceeded\"}",
+                    true,
+                    &cors,
                 );
-                let _ = write_stream.write_all(busy.as_bytes());
-                let _ = write_stream.flush();
                 break;
             }
+            let _sse_guard = SseClientGuard {
+                ctx: ctx.as_ref(),
+                id: client_id,
+            };
+
             let sse_hdr = format!(
                 "HTTP/1.1 200 OK\r\n\
                  Content-Type: text/event-stream\r\n\
@@ -937,11 +970,6 @@ fn handle_http_connection(stream: TcpStream, ctx: &Arc<McpSharedContext>, stop: 
             );
             if write_stream.write_all(sse_hdr.as_bytes()).is_err() || write_stream.flush().is_err() {
                 break;
-            }
-            if let Ok(client_clone) = write_stream.try_clone() {
-                if let Ok(mut list) = ctx.sse_clients.lock() {
-                    list.push(client_clone);
-                }
             }
             while !stop.load(Ordering::Relaxed) {
                 thread::sleep(Duration::from_secs(12));
