@@ -348,8 +348,10 @@ public struct MediaLibraryView: View {
                         }
 
                         Button {
+                            let cat = viewModel.catalog
+                            let itemId = item.id
                             Task.detached {
-                                _ = try? viewModel.catalog?.enrichMediaItem(id: item.id)
+                                _ = try? cat?.enrichMediaItem(id: itemId)
                                 await MainActor.run {
                                     viewModel.universal.reloadAll(catalog: viewModel.catalog)
                                 }
@@ -443,8 +445,10 @@ public struct MediaLibraryView: View {
                     TextField("Search movie or TV episode...", text: $openSubsQuery)
                     #endif
                     Button("Search") {
+                        let cat = viewModel.catalog
+                        let query = openSubsQuery
                         Task.detached {
-                            let res = (try? viewModel.catalog?.searchOpenSubtitles(query: openSubsQuery)) ?? []
+                            let res = (try? cat?.searchOpenSubtitles(query: query)) ?? []
                             await MainActor.run { viewModel.universal.subtitleCandidates = res }
                         }
                     }
@@ -461,11 +465,15 @@ public struct MediaLibraryView: View {
                         }
                         Spacer()
                         Button("Use") {
+                            let cat = viewModel.catalog
+                            let candId = cand.id
+                            let candRelease = cand.release
+                            let candLang = cand.language
                             Task.detached {
-                                if let srt = viewModel.catalog?.downloadOpenSubtitlesText(idOrUrl: cand.id) {
+                                if let srt = cat?.downloadOpenSubtitlesText(idOrUrl: candId) {
                                     await MainActor.run {
-                                        viewModel.player.loadExternalSubtitleText(srt, label: cand.release, language: cand.language)
-                                        viewModel.universal.statusToast = "Loaded subtitle: \(cand.release)"
+                                        viewModel.player.loadExternalSubtitleText(srt, label: candRelease, language: candLang)
+                                        viewModel.universal.statusToast = "Loaded subtitle: \(candRelease)"
                                         showOpenSubsSheet = false
                                     }
                                 }
@@ -489,11 +497,14 @@ public struct MediaLibraryView: View {
     private func playMediaItem(_ item: MediaItemRecord) {
         viewModel.universal.activeMediaItem = item
         playRawStream(url: item.streamUrl, title: item.cleanTitle)
+        let cat = viewModel.catalog
+        let itemId = item.id
+        let pct = Float(item.progressFraction * 100.0)
         Task.detached {
-            if let segs = try? viewModel.catalog?.resolveSkipSegments(itemId: item.id) {
+            if let segs = try? cat?.resolveSkipSegments(itemId: itemId) {
                 await MainActor.run { viewModel.universal.activeSkipSegments = segs }
             }
-            _ = viewModel.catalog?.traktScrobble(itemId: item.id, action: "start", progressPct: Float(item.progressFraction * 100.0))
+            _ = cat?.traktScrobble(itemId: itemId, action: "start", progressPct: pct)
         }
     }
 
@@ -600,9 +611,11 @@ public struct FilesAndSharesView: View {
                             Spacer()
                             Button("Scan") {
                                 scanMessage = "Scanning \(share.name)..."
+                                let cat = viewModel.catalog
+                                let shareId = share.id
                                 Task.detached {
                                     do {
-                                        let sum = try viewModel.catalog?.scanMediaShare(id: share.id)
+                                        let sum = try cat?.scanMediaShare(id: shareId)
                                         await MainActor.run {
                                             scanMessage = sum?.message ?? "Scan completed"
                                             viewModel.universal.reloadAll(catalog: viewModel.catalog)

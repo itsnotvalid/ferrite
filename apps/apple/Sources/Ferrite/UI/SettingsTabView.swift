@@ -55,8 +55,9 @@ public struct SettingsTabView: View {
                         .foregroundStyle(.secondary)
 
                     Button("Discover LAN Ferrite TVs") {
+                        let cat = viewModel.catalog
                         Task.detached {
-                            let peers = viewModel.catalog?.discoverSendToTvPeers() ?? []
+                            let peers = cat?.discoverSendToTvPeers() ?? []
                             await MainActor.run {
                                 viewModel.universal.sendToTvPeers = peers
                                 backupStatus = peers.isEmpty ? "No Ferrite TV peers found on LAN" : "Found \(peers.count) TV receiver(s)"
@@ -77,8 +78,9 @@ public struct SettingsTabView: View {
                                     backupStatus = "Start playing a video or channel first"
                                     return
                                 }
+                                let cat = viewModel.catalog
                                 Task.detached {
-                                    let res = (try? viewModel.catalog?.pushToTvPeer(endpoint: peer.endpointUrl, url: ch.activeUrl, title: ch.name)) != nil
+                                    let res = (try? cat?.pushToTvPeer(endpoint: peer.endpointUrl, url: ch.activeUrl, title: ch.name)) != nil
                                     await MainActor.run {
                                         backupStatus = res ? "Sent '\(ch.name)' to \(peer.name)" : "Failed sending to \(peer.name)"
                                     }
