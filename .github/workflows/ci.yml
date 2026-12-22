@@ -271,9 +271,12 @@ jobs:
       - name: Run Android Kotlin unit & functional tests (`testDebugUnitTest`)
         run: |
           set -o pipefail
-          if ! gradle -p apps/android testDebugUnitTest --info 2>&1 | tee /tmp/android-unit-test.log; then
-            grep -E "(^e:|FAILURE:|FAILED|error:|Execution failed|BUILD FAILED)" /tmp/android-unit-test.log | tail -n 25 | while IFS= read -r line; do
+          if ! gradle -p apps/android testDebugUnitTest --console=plain 2>&1 | tee /tmp/android-unit-test.log; then
+            grep -E "(e: |FAILURE:|FAILED|error:|Unresolved|Type mismatch|Execution failed|BUILD FAILED)" /tmp/android-unit-test.log | tail -n 30 | while IFS= read -r line; do
               echo "::error::$line"
+            done
+            tail -n 20 /tmp/android-unit-test.log | while IFS= read -r line; do
+              echo "::error::TAIL: $line"
             done
             exit 1
           fi

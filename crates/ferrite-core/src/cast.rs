@@ -1126,10 +1126,12 @@ fn http_request_raw(
     }
     req.push_str("\r\n");
 
-    stream.write_all(req.as_bytes()).map_err(|e| e.to_string())?;
+    let mut full_req = req.into_bytes();
     if !body.is_empty() {
-        stream.write_all(body).map_err(|e| e.to_string())?;
+        full_req.extend_from_slice(body);
     }
+    stream.write_all(&full_req).map_err(|e| e.to_string())?;
+    let _ = stream.flush();
 
     let mut resp = Vec::with_capacity(2048);
     let _ = stream.take(512 * 1024).read_to_end(&mut resp);
@@ -1237,12 +1239,47 @@ mod tests {
         thread::spawn(move || {
             for conn in srv.incoming().flatten() {
                 let mut c = conn;
-                let mut buf = [0u8; 4096];
-                let n = c.read(&mut buf).unwrap_or(0);
-                if n == 0 {
+                let _ = c.set_read_timeout(Some(Duration::from_secs(2)));
+                let mut req_buf = Vec::new();
+                let mut chunk = [0u8; 4096];
+                let mut expected_total: Option<usize> = None;
+                loop {
+                    match c.read(&mut chunk) {
+                        Ok(0) => break,
+                        Ok(n) => {
+                            req_buf.extend_from_slice(&chunk[..n]);
+                            if expected_total.is_none() {
+                                if let Some(hdr_end) =
+                                    req_buf.windows(4).position(|w| w == b"\r\n\r\n")
+                                {
+                                    let hdrs = String::from_utf8_lossy(&req_buf[..hdr_end]);
+                                    let content_len = hdrs
+                                        .lines()
+                                        .find_map(|l| {
+                                            let (k, v) = l.split_once(':')?;
+                                            if k.eq_ignore_ascii_case("content-length") {
+                                                v.trim().parse::<usize>().ok()
+                                            } else {
+                                                None
+                                            }
+                                        })
+                                        .unwrap_or(0);
+                                    expected_total = Some(hdr_end + 4 + content_len);
+                                }
+                            }
+                            if let Some(total) = expected_total {
+                                if req_buf.len() >= total {
+                                    break;
+                                }
+                            }
+                        }
+                        Err(_) => break,
+                    }
+                }
+                if req_buf.is_empty() {
                     continue;
                 }
-                let req = String::from_utf8_lossy(&buf[..n]);
+                let req = String::from_utf8_lossy(&req_buf);
                 let first_line = req.lines().next().unwrap_or("").to_string();
                 actions_clone.lock().unwrap().push(first_line.clone());
 
@@ -1274,6 +1311,8 @@ mod tests {
                 } else {
                     let _ = c.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n");
                 }
+                let _ = c.flush();
+                let _ = c.shutdown(std::net::Shutdown::Write);
             }
         });
 
