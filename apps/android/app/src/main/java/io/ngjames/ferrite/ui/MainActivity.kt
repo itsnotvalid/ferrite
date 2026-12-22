@@ -764,9 +764,9 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun schedulePlayerChromeAutoHide() {
-        uiHandler.removeCallbacks(hudAutoHideRunnable)
+        mainHandler.removeCallbacks(hudAutoHideRunnable)
         if ((isFullscreen || !isWorkspaceVisible) && player.isPlaying) {
-            uiHandler.postDelayed(hudAutoHideRunnable, 3_000L)
+            mainHandler.postDelayed(hudAutoHideRunnable, 3_000L)
         }
     }
 
@@ -859,7 +859,7 @@ class MainActivity : AppCompatActivity() {
             override fun onSingleTapConfirmed(e: MotionEvent): Boolean {
                 if (isFullscreen) {
                     if (exitFullscreenBadge.visibility == View.VISIBLE && player.isPlaying) {
-                        uiHandler.removeCallbacks(hudAutoHideRunnable)
+                        mainHandler.removeCallbacks(hudAutoHideRunnable)
                         exitFullscreenBadge.animate().alpha(0f).setDuration(220L).withEndAction {
                             exitFullscreenBadge.visibility = View.GONE
                             exitFullscreenBadge.alpha = 1f
