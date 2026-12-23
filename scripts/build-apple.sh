@@ -138,6 +138,17 @@ package_macos_app_and_dmg() {
     cp "$bin_path" "$app_dir/Contents/MacOS/Ferrite"
     chmod +x "$app_dir/Contents/MacOS/Ferrite"
     cp "$ROOT_DIR/apps/apple/Info.plist" "$app_dir/Contents/Info.plist"
+    plutil -lint "$app_dir/Contents/Info.plist"
+    python3 - "$app_dir/Contents/Info.plist" <<'PY'
+import plistlib, sys
+with open(sys.argv[1], "rb") as f:
+    pl = plistlib.load(f)
+ats = pl.get("NSAppTransportSecurity", {})
+assert ats.get("NSAllowsArbitraryLoads") is True, f"NSAllowsArbitraryLoads not true: {ats}"
+forbidden = {"NSAllowsLocalNetworking", "NSAllowsArbitraryLoadsForMedia", "NSAllowsArbitraryLoadsInMedia", "NSAllowsArbitraryLoadsInWebContent"}
+overlap = forbidden.intersection(ats.keys())
+assert not overlap, f"Conflicting ATS sibling keys disable NSAllowsArbitraryLoads on macOS 10.12+/iOS 10+: {overlap}"
+PY
     cp "$icns_file" "$app_dir/Contents/Resources/AppIcon.icns"
     printf "APPL????" > "$app_dir/Contents/PkgInfo"
 

@@ -2,7 +2,7 @@
 
 [![License: MITNC-1.0](https://img.shields.io/badge/License-MITNC--1.0-red.svg)](LICENSE)
 [![Repository: ngjames/ferrite](https://img.shields.io/badge/GitHub-ngjames%2Fferrite-181717?logo=github)](https://github.com/ngjames/ferrite)
-[![Latest Build: v0.3.0-pre.8](https://img.shields.io/badge/Latest%20Build-v0.3.0--pre.8-blue?logo=github)](https://github.com/ngjames/ferrite/releases/tag/v0.3.0-pre.8)
+[![Latest Build: v0.3.0-pre.9](https://img.shields.io/badge/Latest%20Build-v0.3.0--pre.9-blue?logo=github)](https://github.com/ngjames/ferrite/releases/tag/v0.3.0-pre.9)
 
 **Ferrite** is a fast, lightweight, 100% free & source-available **Universal Media & IPTV Player** (inspired by **Infuse** and **IINA** — zero Pro paywall, zero tracking, zero telemetry) powered by a **high-efficiency SIMD & pure-Rust crate-accelerated engine** (`memchr`, `bytes`, `crc32fast`, `rustc-hash`, `symphonia`, `serde_json`, `flate2`, `quick-xml`, `sha2`, `base64`) paired with native hardware- and software-accelerated UI clients across **macOS, iOS, iPadOS, Apple TV (tvOS), Android, Android TV, Windows, and Linux**.
 
@@ -10,51 +10,51 @@ For deep-dive system diagrams, crate boundaries, container/bitstream normalizers
 
 ---
 
-## Downloads (Latest Build: `v0.3.0-pre.8`)
+## Downloads (Latest Build: `v0.3.0-pre.9`)
 
-> **Latest Pre-release:** **[Ferrite `v0.3.0-pre.8`](https://github.com/ngjames/ferrite/releases/tag/v0.3.0-pre.8)** · [All Releases](https://github.com/ngjames/ferrite/releases) · [Changelog](CHANGELOG.md)
+> **Latest Pre-release:** **[Ferrite `v0.3.0-pre.9`](https://github.com/ngjames/ferrite/releases/tag/v0.3.0-pre.9)** · [All Releases](https://github.com/ngjames/ferrite/releases) · [Changelog](CHANGELOG.md)
 
 ### Apple (macOS, iOS / iPadOS & Apple TV)
 
-| Platform | Architecture / Target | Format | Direct Download (`v0.3.0-pre.8`) |
+| Platform | Architecture / Target | Format | Direct Download (`v0.3.0-pre.9`) |
 | :--- | :--- | :--- | :--- |
-| **macOS 14+** | Apple Silicon (`arm64`) | `.dmg` | [Ferrite-0.3.0-macos-arm64.dmg](https://github.com/ngjames/ferrite/releases/download/v0.3.0-pre.8/Ferrite-0.3.0-macos-arm64.dmg) |
-| **macOS 14+** | Intel (`x86_64`) | `.dmg` | [Ferrite-0.3.0-macos-x86_64.dmg](https://github.com/ngjames/ferrite/releases/download/v0.3.0-pre.8/Ferrite-0.3.0-macos-x86_64.dmg) |
-| **macOS 14+** | Universal (`arm64` + `x86_64`) | `.dmg` | [Ferrite-0.3.0-macos-universal.dmg](https://github.com/ngjames/ferrite/releases/download/v0.3.0-pre.8/Ferrite-0.3.0-macos-universal.dmg) |
-| **iOS & iPadOS 17+** | `arm64` | `.ipa` | [Ferrite-0.3.0-ios-arm64.ipa](https://github.com/ngjames/ferrite/releases/download/v0.3.0-pre.8/Ferrite-0.3.0-ios-arm64.ipa) |
-| **Apple TV (`tvOS 17+`)** | `arm64` | `.ipa` | [Ferrite-0.3.0-tvos-arm64.ipa](https://github.com/ngjames/ferrite/releases/download/v0.3.0-pre.8/Ferrite-0.3.0-tvos-arm64.ipa) |
-| **Apple SDK (Developers)** | macOS / iOS / tvOS | `.xcframework.zip` | [Ferrite-0.3.0-FerriteFFI.xcframework.zip](https://github.com/ngjames/ferrite/releases/download/v0.3.0-pre.8/Ferrite-0.3.0-FerriteFFI.xcframework.zip) |
+| **macOS 14+** | Apple Silicon (`arm64`) | `.dmg` | [Ferrite-0.3.0-macos-arm64.dmg](https://github.com/ngjames/ferrite/releases/download/v0.3.0-pre.9/Ferrite-0.3.0-macos-arm64.dmg) |
+| **macOS 14+** | Intel (`x86_64`) | `.dmg` | [Ferrite-0.3.0-macos-x86_64.dmg](https://github.com/ngjames/ferrite/releases/download/v0.3.0-pre.9/Ferrite-0.3.0-macos-x86_64.dmg) |
+| **macOS 14+** | Universal (`arm64` + `x86_64`) | `.dmg` | [Ferrite-0.3.0-macos-universal.dmg](https://github.com/ngjames/ferrite/releases/download/v0.3.0-pre.9/Ferrite-0.3.0-macos-universal.dmg) |
+| **iOS & iPadOS 17+** | `arm64` | `.ipa` | [Ferrite-0.3.0-ios-arm64.ipa](https://github.com/ngjames/ferrite/releases/download/v0.3.0-pre.9/Ferrite-0.3.0-ios-arm64.ipa) |
+| **Apple TV (`tvOS 17+`)** | `arm64` | `.ipa` | [Ferrite-0.3.0-tvos-arm64.ipa](https://github.com/ngjames/ferrite/releases/download/v0.3.0-pre.9/Ferrite-0.3.0-tvos-arm64.ipa) |
+| **Apple SDK (Developers)** | macOS / iOS / tvOS | `.xcframework.zip` | [Ferrite-0.3.0-FerriteFFI.xcframework.zip](https://github.com/ngjames/ferrite/releases/download/v0.3.0-pre.9/Ferrite-0.3.0-FerriteFFI.xcframework.zip) |
 
 ### Windows (Windows 10 / 11)
 
-| Platform | Architecture | Format | Direct Download (`v0.3.0-pre.8`) |
+| Platform | Architecture | Format | Direct Download (`v0.3.0-pre.9`) |
 | :--- | :--- | :--- | :--- |
-| **Windows 10 / 11** | `x86_64` | Installer (`Setup.exe`) | [Ferrite-0.3.0-windows-x86_64-setup.exe](https://github.com/ngjames/ferrite/releases/download/v0.3.0-pre.8/Ferrite-0.3.0-windows-x86_64-setup.exe) |
-| **Windows 10 / 11** | `x86_64` | Portable (`.zip`) | [Ferrite-0.3.0-windows-x86_64-portable.zip](https://github.com/ngjames/ferrite/releases/download/v0.3.0-pre.8/Ferrite-0.3.0-windows-x86_64-portable.zip) |
-| **Windows 10 / 11** | `ARM64` | Installer (`Setup.exe`) | [Ferrite-0.3.0-windows-arm64-setup.exe](https://github.com/ngjames/ferrite/releases/download/v0.3.0-pre.8/Ferrite-0.3.0-windows-arm64-setup.exe) |
-| **Windows 10 / 11** | `ARM64` | Portable (`.zip`) | [Ferrite-0.3.0-windows-arm64-portable.zip](https://github.com/ngjames/ferrite/releases/download/v0.3.0-pre.8/Ferrite-0.3.0-windows-arm64-portable.zip) |
+| **Windows 10 / 11** | `x86_64` | Installer (`Setup.exe`) | [Ferrite-0.3.0-windows-x86_64-setup.exe](https://github.com/ngjames/ferrite/releases/download/v0.3.0-pre.9/Ferrite-0.3.0-windows-x86_64-setup.exe) |
+| **Windows 10 / 11** | `x86_64` | Portable (`.zip`) | [Ferrite-0.3.0-windows-x86_64-portable.zip](https://github.com/ngjames/ferrite/releases/download/v0.3.0-pre.9/Ferrite-0.3.0-windows-x86_64-portable.zip) |
+| **Windows 10 / 11** | `ARM64` | Installer (`Setup.exe`) | [Ferrite-0.3.0-windows-arm64-setup.exe](https://github.com/ngjames/ferrite/releases/download/v0.3.0-pre.9/Ferrite-0.3.0-windows-arm64-setup.exe) |
+| **Windows 10 / 11** | `ARM64` | Portable (`.zip`) | [Ferrite-0.3.0-windows-arm64-portable.zip](https://github.com/ngjames/ferrite/releases/download/v0.3.0-pre.9/Ferrite-0.3.0-windows-arm64-portable.zip) |
 
 ### Linux Desktop (Wayland & X11)
 
 | Architecture | Debian / Ubuntu (`.deb`) | Fedora / RHEL (`.rpm`) | Universal (`.AppImage`) | Portable (`.tar.gz`) |
 | :--- | :--- | :--- | :--- | :--- |
-| **`x86_64` (`amd64`)** | [ferrite_0.3.0_amd64.deb](https://github.com/ngjames/ferrite/releases/download/v0.3.0-pre.8/ferrite_0.3.0_amd64.deb) | [ferrite-0.3.0-1.x86_64.rpm](https://github.com/ngjames/ferrite/releases/download/v0.3.0-pre.8/ferrite-0.3.0-1.x86_64.rpm) | [Ferrite-0.3.0-linux-x86_64.AppImage](https://github.com/ngjames/ferrite/releases/download/v0.3.0-pre.8/Ferrite-0.3.0-linux-x86_64.AppImage) | [Ferrite-0.3.0-linux-x86_64.tar.gz](https://github.com/ngjames/ferrite/releases/download/v0.3.0-pre.8/Ferrite-0.3.0-linux-x86_64.tar.gz) |
-| **`arm64` (`aarch64`)** | [ferrite_0.3.0_arm64.deb](https://github.com/ngjames/ferrite/releases/download/v0.3.0-pre.8/ferrite_0.3.0_arm64.deb) | [ferrite-0.3.0-1.aarch64.rpm](https://github.com/ngjames/ferrite/releases/download/v0.3.0-pre.8/ferrite-0.3.0-1.aarch64.rpm) | [Ferrite-0.3.0-linux-aarch64.AppImage](https://github.com/ngjames/ferrite/releases/download/v0.3.0-pre.8/Ferrite-0.3.0-linux-aarch64.AppImage) | [Ferrite-0.3.0-linux-arm64.tar.gz](https://github.com/ngjames/ferrite/releases/download/v0.3.0-pre.8/Ferrite-0.3.0-linux-arm64.tar.gz) |
+| **`x86_64` (`amd64`)** | [ferrite_0.3.0_amd64.deb](https://github.com/ngjames/ferrite/releases/download/v0.3.0-pre.9/ferrite_0.3.0_amd64.deb) | [ferrite-0.3.0-1.x86_64.rpm](https://github.com/ngjames/ferrite/releases/download/v0.3.0-pre.9/ferrite-0.3.0-1.x86_64.rpm) | [Ferrite-0.3.0-linux-x86_64.AppImage](https://github.com/ngjames/ferrite/releases/download/v0.3.0-pre.9/Ferrite-0.3.0-linux-x86_64.AppImage) | [Ferrite-0.3.0-linux-x86_64.tar.gz](https://github.com/ngjames/ferrite/releases/download/v0.3.0-pre.9/Ferrite-0.3.0-linux-x86_64.tar.gz) |
+| **`arm64` (`aarch64`)** | [ferrite_0.3.0_arm64.deb](https://github.com/ngjames/ferrite/releases/download/v0.3.0-pre.9/ferrite_0.3.0_arm64.deb) | [ferrite-0.3.0-1.aarch64.rpm](https://github.com/ngjames/ferrite/releases/download/v0.3.0-pre.9/ferrite-0.3.0-1.aarch64.rpm) | [Ferrite-0.3.0-linux-aarch64.AppImage](https://github.com/ngjames/ferrite/releases/download/v0.3.0-pre.9/Ferrite-0.3.0-linux-aarch64.AppImage) | [Ferrite-0.3.0-linux-arm64.tar.gz](https://github.com/ngjames/ferrite/releases/download/v0.3.0-pre.9/Ferrite-0.3.0-linux-arm64.tar.gz) |
 
 ### Android & Android TV (`API 26–35`)
 
-| Platform | ABI / Architecture | Format | Direct Download (`v0.3.0-pre.8`) |
+| Platform | ABI / Architecture | Format | Direct Download (`v0.3.0-pre.9`) |
 | :--- | :--- | :--- | :--- |
-| **Android / Android TV** | `arm64-v8a` (64-bit ARM — Recommended) | `.apk` | [Ferrite-0.3.0-android-arm64-v8a.apk](https://github.com/ngjames/ferrite/releases/download/v0.3.0-pre.8/Ferrite-0.3.0-android-arm64-v8a.apk) |
-| **Android / Android TV** | `armeabi-v7a` (32-bit ARM) | `.apk` | [Ferrite-0.3.0-android-armeabi-v7a.apk](https://github.com/ngjames/ferrite/releases/download/v0.3.0-pre.8/Ferrite-0.3.0-android-armeabi-v7a.apk) |
-| **Android / Android TV** | `x86_64` (Emulators / Chromebooks) | `.apk` | [Ferrite-0.3.0-android-x86_64.apk](https://github.com/ngjames/ferrite/releases/download/v0.3.0-pre.8/Ferrite-0.3.0-android-x86_64.apk) |
-| **Android / Android TV** | Universal (All ABIs) | `.apk` | [Ferrite-0.3.0-android-universal.apk](https://github.com/ngjames/ferrite/releases/download/v0.3.0-pre.8/Ferrite-0.3.0-android-universal.apk) |
+| **Android / Android TV** | `arm64-v8a` (64-bit ARM — Recommended) | `.apk` | [Ferrite-0.3.0-android-arm64-v8a.apk](https://github.com/ngjames/ferrite/releases/download/v0.3.0-pre.9/Ferrite-0.3.0-android-arm64-v8a.apk) |
+| **Android / Android TV** | `armeabi-v7a` (32-bit ARM) | `.apk` | [Ferrite-0.3.0-android-armeabi-v7a.apk](https://github.com/ngjames/ferrite/releases/download/v0.3.0-pre.9/Ferrite-0.3.0-android-armeabi-v7a.apk) |
+| **Android / Android TV** | `x86_64` (Emulators / Chromebooks) | `.apk` | [Ferrite-0.3.0-android-x86_64.apk](https://github.com/ngjames/ferrite/releases/download/v0.3.0-pre.9/Ferrite-0.3.0-android-x86_64.apk) |
+| **Android / Android TV** | Universal (All ABIs) | `.apk` | [Ferrite-0.3.0-android-universal.apk](https://github.com/ngjames/ferrite/releases/download/v0.3.0-pre.9/Ferrite-0.3.0-android-universal.apk) |
 
 ---
 
 ## Table of Contents
 
-1. [Downloads (Latest Build: `v0.3.0-pre.8`)](#downloads-latest-build-v030-pre8)
+1. [Downloads (Latest Build: `v0.3.0-pre.9`)](#downloads-latest-build-v030-pre9)
 2. [Supported Platforms & Native Clients](#supported-platforms--native-clients)
 3. [Feature Overview (Existing & v0.3 Universal Media Player)](#feature-overview-existing--added)
    - [IPTV Sources, Xtream Codes & Living-Room LAN Drop](#1-iptv-sources-xtream-codes--living-room-lan-drop)

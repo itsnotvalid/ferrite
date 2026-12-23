@@ -36,11 +36,9 @@
     <string>Ferrite uses your local network to receive UDP/RTP multicast IPTV streams and host the Apple TV LAN playlist importer.</string>
     <key>NSAppTransportSecurity</key>
     <dict>
+        <!-- Must be the sole global ATS exception key: Apple ATS ignores NSAllowsArbitraryLoads
+             on macOS 10.12+ / iOS 10+ whenever NSAllowsLocalNetworking or NSAllowsArbitraryLoadsForMedia is present. -->
         <key>NSAllowsArbitraryLoads</key>
-        <true/>
-        <key>NSAllowsArbitraryLoadsInMedia</key>
-        <true/>
-        <key>NSAllowsLocalNetworking</key>
         <true/>
     </dict>
 </dict>

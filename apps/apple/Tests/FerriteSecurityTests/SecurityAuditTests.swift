@@ -101,19 +101,33 @@ final class SecurityAuditTests: XCTestCase {
 
     func testAppleInfoPlistPermitsHTTPStreamsUnderATS() throws {
         let testFileURL = URL(fileURLWithPath: #filePath)
-        let infoPlistURL = testFileURL
+        let appleDir = testFileURL
             .deletingLastPathComponent() // FerriteSecurityTests
             .deletingLastPathComponent() // Tests
             .deletingLastPathComponent() // apple
-            .appendingPathComponent("Info.plist")
+        let infoPlistURL = appleDir.appendingPathComponent("Info.plist")
         let data = try Data(contentsOf: infoPlistURL)
         let plist = try XCTUnwrap(
             PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any]
         )
         let ats = try XCTUnwrap(plist["NSAppTransportSecurity"] as? [String: Any])
         XCTAssertEqual(ats["NSAllowsArbitraryLoads"] as? Bool, true)
-        XCTAssertEqual(ats["NSAllowsArbitraryLoadsInMedia"] as? Bool, true)
-        XCTAssertEqual(ats["NSAllowsLocalNetworking"] as? Bool, true)
+        // Apple ATS ignores NSAllowsArbitraryLoads on macOS 10.12+ / iOS 10+ / tvOS 10+
+        // whenever any sibling global exception key is also present.
+        XCTAssertNil(ats["NSAllowsLocalNetworking"], "NSAllowsLocalNetworking disables NSAllowsArbitraryLoads on macOS 10.12+/iOS 10+")
+        XCTAssertNil(ats["NSAllowsArbitraryLoadsForMedia"], "NSAllowsArbitraryLoadsForMedia disables NSAllowsArbitraryLoads for URLSession")
+        XCTAssertNil(ats["NSAllowsArbitraryLoadsInMedia"])
+        XCTAssertNil(ats["NSAllowsArbitraryLoadsInWebContent"])
+        XCTAssertEqual(Array(ats.keys), ["NSAllowsArbitraryLoads"])
+
+        // Also enforce the exact same ATS rule across all 3 targets in apps/apple/project.yml
+        let projectYml = try String(contentsOf: appleDir.appendingPathComponent("project.yml"), encoding: .utf8)
+        let arbitraryCount = projectYml.components(separatedBy: "NSAllowsArbitraryLoads: true").count - 1
+        XCTAssertEqual(arbitraryCount, 3, "All 3 Apple targets (macOS, iOS, tvOS) must set NSAllowsArbitraryLoads: true")
+        XCTAssertFalse(projectYml.contains("NSAllowsLocalNetworking"), "project.yml must not include NSAllowsLocalNetworking alongside NSAllowsArbitraryLoads")
+        XCTAssertFalse(projectYml.contains("NSAllowsArbitraryLoadsForMedia"))
+        XCTAssertFalse(projectYml.contains("NSAllowsArbitraryLoadsInMedia"))
+        XCTAssertFalse(projectYml.contains("NSAllowsArbitraryLoadsInWebContent"))
     }
 
     #if os(macOS)

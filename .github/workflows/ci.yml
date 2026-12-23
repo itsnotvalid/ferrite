@@ -300,6 +300,9 @@ jobs:
             done
             exit 1
           fi
+
+          chmod +x ./scripts/verify-macos-ats.sh
+          ./scripts/verify-macos-ats.sh
       - name: 4. Build macOS (arm64, x86_64, Universal) DMGs, XCFramework & iOS/iPadOS/tvOS IPAs
         run: |
           chmod +x ./scripts/build-apple.sh

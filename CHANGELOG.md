@@ -12,6 +12,24 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) pair
 
 ---
 
+## [v0.3.0-pre.9] — 2026-12-23 (Pre-release)
+
+**Tag:** `v0.3.0-pre.9` · **Compare:** [`v0.3.0-pre.8...v0.3.0-pre.9`](https://github.com/ngjames/ferrite/compare/v0.3.0-pre.8...v0.3.0-pre.9)
+
+Thoroughly resolves Apple App Transport Security (ATS) `-1022` blocking on remote `http://` IPTV/HLS streams and adds a live macOS CFNetwork runtime verification suite in CI.
+
+### Release Highlights
+
+#### Apple ATS Fix (`apps/apple/Info.plist`, `apps/apple/project.yml`, `scripts/build-apple.sh`)
+- **Removed Conflicting ATS Sibling Keys**: On macOS 10.12+ / iOS 10+ / tvOS 10+, Apple's App Transport Security **ignores `NSAllowsArbitraryLoads`** (defaulting back to `NO`) whenever `NSAllowsLocalNetworking` or `NSAllowsArbitraryLoadsForMedia` is also present in `NSAppTransportSecurity`. Removed those conflicting sibling keys across `Info.plist` and all 3 targets in `project.yml` so `NSAllowsArbitraryLoads: true` is the sole ATS key and actually takes effect for remote `http://` domains, IPv4/IPv6 literals, `URLSession`, and `AVFoundation` (while keeping the non-blocking 3.5-second unencrypted HTTP toast warning).
+- **Build-Time Plist Guard (`scripts/build-apple.sh`)**: Added `plutil -lint` and an ATS key assertion on every packaged `Ferrite.app/Contents/Info.plist`.
+
+#### Live macOS CFNetwork ATS Runtime Test & XCTest Enforcement
+- **Live macOS ATS Functional Probe (`scripts/verify-macos-ats.sh`, `.github/workflows/ci.yml`)**: Runs on `macos-26` CI against real `.app` bundles: verifies a negative-control bundle with `NSAllowsArbitraryLoads + NSAllowsLocalNetworking` IS rejected with `-1022` (`NSURLErrorAppTransportSecurityRequiresSecureConnection`), and verifies a bundle using the production `apps/apple/Info.plist` permits remote HTTP domains, remote HTTP IPv4 literals, and local HTTP M3U8 servers (`HTTP 200 OK`) with zero `-1022` errors.
+- **Strict XCTest ATS Policy Guard (`SecurityAuditTests.swift`)**: Enforces `Array(ats.keys) == ["NSAllowsArbitraryLoads"]` on `Info.plist` and checks all 3 targets in `project.yml` so conflicting ATS sibling keys can never regress.
+
+---
+
 ## [v0.3.0-pre.8] — 2026-12-23 (Pre-release)
 
 **Tag:** `v0.3.0-pre.8` · **Compare:** [`v0.3.0-pre.7...v0.3.0-pre.8`](https://github.com/ngjames/ferrite/compare/v0.3.0-pre.7...v0.3.0-pre.8)
