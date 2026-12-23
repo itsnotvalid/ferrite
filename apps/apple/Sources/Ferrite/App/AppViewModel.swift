@@ -629,8 +629,8 @@ public final class AppViewModel {
     public func refreshPlaylist(_ playlist: PlaylistSummary) async {
         guard let catalog,
               let src = playlist.sourceUrl,
-              Self.isSafeHttpURL(src),
-              let url = URL(string: src)
+              let url = URL(string: src),
+              Self.isSafeHttpURL(url)
         else { return }
         if playlist.sourceKind == "m3u" {
             do {
@@ -1252,7 +1252,8 @@ public final class AppViewModel {
         case "play_catchup":
             guard let cid = cmd.channelId,
                   let catchupURL = cmd.catchupUrl,
-                  Self.isSafeHttpURL(catchupURL)
+                  let parsedCatchupURL = URL(string: catchupURL),
+                  Self.isSafeHttpURL(parsedCatchupURL)
             else { return }
             let found = channels.first(where: { $0.id == cid })
                 ?? (try? catalog?.listChannels(playlistId: nil, groupName: nil, favoritesOnly: false))?

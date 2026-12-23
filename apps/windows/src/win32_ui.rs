@@ -354,6 +354,7 @@ extern "system" {
         u_elapse: UINT,
         lp_timer_func: *const c_void,
     ) -> usize;
+    fn KillTimer(h_wnd: HWND, u_id_event: usize) -> BOOL;
     fn GetKeyState(n_virt_key: i32) -> i16;
     fn OpenClipboard(h_wnd_new_owner: HWND) -> BOOL;
     fn CloseClipboard() -> BOOL;

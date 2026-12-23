@@ -245,7 +245,7 @@ class MainActivity : AppCompatActivity() {
                 val headStr = if (headRead > 0) String(headBytes, 0, headRead, Charsets.UTF_8) else ""
                 if (headStr.trimStart().startsWith("#EXTM3U", ignoreCase = true)) {
                     val rawBytes = contentResolver.openInputStream(uri)?.use { stream ->
-                        CatalogRepository.readBoundedResponse(stream, maxBytes = 16 * 1024 * 1024)
+                        CatalogRepository.readBoundedResponse(stream)
                     } ?: ByteArray(0)
                     val raw = String(rawBytes, Charsets.UTF_8)
                     catalog.importPlaylistText(name = "Local M3U/M3U8", rawText = raw)
