@@ -119,6 +119,7 @@ final class SecurityAuditTests: XCTestCase {
     #if os(macOS)
     @MainActor
     func testMacWindowChromePolicyEnablesNativeLiquidGlassToolbarAndBackgroundDrag() {
+        _ = NSApplication.shared
         let win = NSWindow(
             contentRect: NSRect(x: 0, y: 0, width: 1024, height: 680),
             styleMask: [.titled, .closable, .miniaturizable, .resizable],

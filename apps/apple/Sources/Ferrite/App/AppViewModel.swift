@@ -556,7 +556,7 @@ public final class AppViewModel {
         return true
     }
 
-    public static func isUnencryptedHTTPURL(_ url: URL) -> Bool {
+    public nonisolated static func isUnencryptedHTTPURL(_ url: URL) -> Bool {
         guard let scheme = url.scheme?.lowercased(),
               scheme == "http",
               let host = url.host,
