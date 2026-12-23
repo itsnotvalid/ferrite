@@ -241,10 +241,16 @@ public final class HybridPlayerCoordinator: Identifiable {
         context: CatchupPlaybackContext
     ) {
         smartRouteTask?.cancel()
+        isVodPlayback = false
+        activeMediaItemId = nil
+        pendingVodSeekMs = 0
+        attemptedRouteIndices.removeAll()
+        availableHlsVariants = []
         currentChannel = channel
         availableRoutes = routes
         let chosenIdx = min(max(0, channel.preferredStreamIdx), max(0, routes.count - 1))
         activeRouteIndex = chosenIdx
+        attemptedRouteIndices.insert(chosenIdx)
         activeCatchup = context
 
         let ua = routes.indices.contains(chosenIdx)
@@ -888,10 +894,10 @@ public final class HybridPlayerCoordinator: Identifiable {
             && enginePreference != .forceRust
             && !avTransportBlocked
         guard canUseAV, let url = activeAttemptURL else {
-            errorMessage = avTransportBlocked
+            let msg = avTransportBlocked
                 ? "Rust engine unable to decode stream (\(reason)); AVPlayer fallback skipped to honor proxy / IP stack."
                 : "Rust engine unable to decode stream (\(reason))"
-            isLoading = false
+            handleTerminalStreamFailure(msg)
             return
         }
         launchAVPlayer(url: url, userAgent: activeUserAgent, referer: activeReferer, reason: reason)

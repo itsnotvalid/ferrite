@@ -561,6 +561,10 @@ public final class RustCatalogBridge: @unchecked Sendable {
     }
 
     private func fetchUTF8Text(from url: URL, timeout: TimeInterval) async throws -> String {
+        let scheme = url.scheme?.lowercased() ?? ""
+        guard scheme == "http" || scheme == "https" else {
+            throw CatalogBridgeError.networkError("Only http:// and https:// URLs are permitted")
+        }
         var req = URLRequest(url: url)
         req.timeoutInterval = timeout
         req.setValue(FerritePlatform.defaultUserAgent, forHTTPHeaderField: "User-Agent")

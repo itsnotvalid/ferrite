@@ -150,6 +150,8 @@ class FerriteCodecEngine(private val appContext: Context) {
     private var multicastLock: WifiManager.MulticastLock? = null
 
     @Volatile private var sessionHandle: Long = 0L
+    private val sessionLock = Any()
+    @Volatile private var activeHttpConn: java.net.HttpURLConnection? = null
     @Volatile private var latestPlayedPtsUs: Long = Long.MIN_VALUE
     @Volatile private var highestQueuedPtsUs: Long = Long.MIN_VALUE
     @Volatile private var isHlsStream: Boolean = false
@@ -208,7 +210,7 @@ class FerriteCodecEngine(private val appContext: Context) {
         paused.set(false)
         val startNs = System.nanoTime()
 
-        if (routeMode == NativeBridge.ROUTE_RUST_UDP_RTP) {
+        val createdHandle: Long = if (routeMode == NativeBridge.ROUTE_RUST_UDP_RTP) {
             acquireMulticastLockIfNeeded()
             val udpHandle = NativeBridge.nativeSessionStartUdpWithIpStack(url, targetBufferMs, activeIpStackMode)
             if (udpHandle == 0L) {
@@ -216,14 +218,23 @@ class FerriteCodecEngine(private val appContext: Context) {
                 listener?.onStreamError("Unable to bind UDP/RTP multicast socket ($activeIpStackMode) for $url")
                 return
             }
-            sessionHandle = udpHandle
+            udpHandle
         } else {
-            sessionHandle = NativeBridge.nativeSessionCreate(url, targetBufferMs)
-            startNetworkFeeder(url, routeMode, userAgent, referer)
+            NativeBridge.nativeSessionCreate(url, targetBufferMs)
+        }
+        synchronized(sessionLock) {
+            sessionHandle = createdHandle
+        }
+        if (routeMode != NativeBridge.ROUTE_RUST_UDP_RTP) {
+            startNetworkFeeder(url, routeMode, userAgent, referer, createdHandle)
         }
 
-        if (!subtitlesEnabled && sessionHandle != 0L) {
-            NativeBridge.nativeSessionSelectSubtitleTrack(sessionHandle, -1)
+        if (!subtitlesEnabled && createdHandle != 0L) {
+            synchronized(sessionLock) {
+                if (sessionHandle == createdHandle) {
+                    NativeBridge.nativeSessionSelectSubtitleTrack(createdHandle, -1)
+                }
+            }
         }
 
         decoderThread = Thread({
@@ -242,37 +253,40 @@ class FerriteCodecEngine(private val appContext: Context) {
         }
     }
 
-    fun getAudioTracksJson(): String {
+    fun getAudioTracksJson(): String = synchronized(sessionLock) {
         val h = sessionHandle
-        return if (h != 0L) NativeBridge.nativeSessionGetAudioTracksJson(h) else "{\"selectedIndex\":0,\"tracks\":[]}"
+        if (h != 0L) NativeBridge.nativeSessionGetAudioTracksJson(h) else "{\"selectedIndex\":0,\"tracks\":[]}"
     }
 
-    fun selectAudioTrack(index: Int): Boolean {
+    fun selectAudioTrack(index: Int): Boolean = synchronized(sessionLock) {
         val h = sessionHandle
         if (h == 0L || index < 0) return false
         val rc = NativeBridge.nativeSessionSelectAudioTrack(h, index)
         if (rc == 0) {
             try { audioTrack?.flush() } catch (_: Throwable) {}
-            return true
+            true
+        } else {
+            false
         }
-        return false
     }
 
-    fun getSubtitleTracksJson(): String {
+    fun getSubtitleTracksJson(): String = synchronized(sessionLock) {
         val h = sessionHandle
-        return if (h != 0L) NativeBridge.nativeSessionGetSubtitleTracksJson(h) else "{\"selectedIndex\":-1,\"tracks\":[]}"
+        if (h != 0L) NativeBridge.nativeSessionGetSubtitleTracksJson(h) else "{\"selectedIndex\":-1,\"tracks\":[]}"
     }
 
     fun selectSubtitleTrack(index: Int): Boolean {
-        val h = sessionHandle
-        if (index < 0) {
-            subtitlesEnabled = false
-            activeSubtitleTrackIdx = -1
-            if (h != 0L) NativeBridge.nativeSessionSelectSubtitleTrack(h, -1)
-        } else {
-            subtitlesEnabled = true
-            activeSubtitleTrackIdx = index
-            if (h != 0L) NativeBridge.nativeSessionSelectSubtitleTrack(h, index)
+        synchronized(sessionLock) {
+            val h = sessionHandle
+            if (index < 0) {
+                subtitlesEnabled = false
+                activeSubtitleTrackIdx = -1
+                if (h != 0L) NativeBridge.nativeSessionSelectSubtitleTrack(h, -1)
+            } else {
+                subtitlesEnabled = true
+                activeSubtitleTrackIdx = index
+                if (h != 0L) NativeBridge.nativeSessionSelectSubtitleTrack(h, index)
+            }
         }
         synchronized(subtitleCues) { subtitleCues.clear() }
         return true
@@ -306,6 +320,19 @@ class FerriteCodecEngine(private val appContext: Context) {
 
     fun stop() {
         running.set(false)
+        paused.set(false)
+        val connToClose = activeHttpConn
+        activeHttpConn = null
+        if (connToClose != null) {
+            Thread({ try { connToClose.disconnect() } catch (_: Throwable) {} }, "ferrite-conn-close").start()
+        }
+        try {
+            audioTrack?.let {
+                it.pause()
+                it.flush()
+                it.stop()
+            }
+        } catch (_: Throwable) {}
         networkThread?.interrupt()
         decoderThread?.interrupt()
         val netT = networkThread
@@ -322,21 +349,35 @@ class FerriteCodecEngine(private val appContext: Context) {
         hlsSubtitleRenditions = emptyList()
         synchronized(fetchedVttUrls) { fetchedVttUrls.clear() }
 
-        val h = sessionHandle
-        sessionHandle = 0L
-        if (!workersStillAlive) {
-            releaseCodecs()
-            if (h != 0L) {
-                NativeBridge.nativeSessionDestroy(h)
+        val oldHandle: Long
+        val oldVideo: MediaCodec?
+        val oldAudio: MediaCodec?
+        val oldTrack: AudioTrack?
+        synchronized(sessionLock) {
+            oldHandle = sessionHandle
+            sessionHandle = 0L
+            oldVideo = videoCodec
+            videoCodec = null
+            oldAudio = audioCodec
+            audioCodec = null
+            oldTrack = audioTrack
+            audioTrack = null
+        }
+        val releaseSnapshot = {
+            try { oldVideo?.run { stop(); release() } } catch (_: Throwable) {}
+            try { oldAudio?.run { stop(); release() } } catch (_: Throwable) {}
+            try { oldTrack?.run { stop(); release() } } catch (_: Throwable) {}
+            if (oldHandle != 0L) {
+                NativeBridge.nativeSessionDestroy(oldHandle)
             }
+        }
+        if (!workersStillAlive) {
+            releaseSnapshot()
         } else {
             Thread({
                 try { netT?.join(10_000) } catch (_: InterruptedException) {}
                 try { decT?.join(10_000) } catch (_: InterruptedException) {}
-                releaseCodecs()
-                if (h != 0L) {
-                    NativeBridge.nativeSessionDestroy(h)
-                }
+                releaseSnapshot()
             }, "ferrite-teardown-reaper").start()
         }
     }
@@ -345,17 +386,18 @@ class FerriteCodecEngine(private val appContext: Context) {
         urlStr: String,
         routeMode: Int,
         userAgent: String?,
-        referer: String?
+        referer: String?,
+        expectedHandle: Long
     ) {
         networkThread = Thread({
             try {
                 if (routeMode == NativeBridge.ROUTE_RUST_HLS) {
                     runHlsLoop(urlStr, userAgent, referer)
                 } else {
-                    runContinuousHttpPush(urlStr, userAgent, referer)
+                    runContinuousHttpPush(urlStr, userAgent, referer, expectedHandle)
                 }
             } catch (t: Throwable) {
-                if (running.get()) {
+                if (running.get() && sessionHandle == expectedHandle) {
                     listener?.onStreamError(t.message ?: "Network stream interrupted")
                 }
             }
@@ -380,7 +422,12 @@ class FerriteCodecEngine(private val appContext: Context) {
         }
     }
 
-    private fun runContinuousHttpPush(urlStr: String, userAgent: String?, referer: String?) {
+    private fun runContinuousHttpPush(
+        urlStr: String,
+        userAgent: String?,
+        referer: String?,
+        expectedHandle: Long
+    ) {
         val conn = CatalogRepository.openConnectionWithPolicy(
             urlStr = urlStr,
             timeoutMs = 12_000,
@@ -390,10 +437,13 @@ class FerriteCodecEngine(private val appContext: Context) {
             userAgent = userAgent,
             referer = referer
         )
+        activeHttpConn = conn
         try {
             val code = conn.responseCode
             if (code !in 200..299) {
-                listener?.onStreamError("Stream HTTP $code")
+                if (running.get() && sessionHandle == expectedHandle) {
+                    listener?.onStreamError("Stream HTTP $code")
+                }
                 return
             }
             val ct = conn.contentType?.lowercase() ?: ""
@@ -407,20 +457,21 @@ class FerriteCodecEngine(private val appContext: Context) {
 
             val buf = ByteArray(32_768)
             conn.inputStream.use { input ->
-                while (running.get() && !Thread.currentThread().isInterrupted) {
+                while (running.get() && !Thread.currentThread().isInterrupted && sessionHandle == expectedHandle) {
                     waitForBufferHeadroom(6_000.0)
-                    if (!running.get() || Thread.currentThread().isInterrupted) break
+                    if (!running.get() || Thread.currentThread().isInterrupted || sessionHandle != expectedHandle) break
                     val n = input.read(buf)
                     if (n < 0) break
-                    val h = sessionHandle
-                    if (n > 0 && h != 0L) {
-                        NativeBridge.nativeSessionPush(h, buf, 0, n)
+                    if (n > 0 && sessionHandle == expectedHandle && expectedHandle != 0L) {
+                        NativeBridge.nativeSessionPush(expectedHandle, buf, 0, n)
                     }
                 }
             }
-            val h = sessionHandle
-            if (h != 0L) NativeBridge.nativeSessionFlush(h)
+            if (sessionHandle == expectedHandle && expectedHandle != 0L) {
+                NativeBridge.nativeSessionFlush(expectedHandle)
+            }
         } finally {
+            if (activeHttpConn === conn) activeHttpConn = null
             conn.disconnect()
         }
     }
@@ -639,6 +690,7 @@ class FerriteCodecEngine(private val appContext: Context) {
             userAgent = userAgent,
             referer = referer
         )
+        activeHttpConn = conn
         try {
             val code = conn.responseCode
             if (code !in 200..299) return
@@ -648,20 +700,19 @@ class FerriteCodecEngine(private val appContext: Context) {
             }
             val buf = ByteArray(32 * 1024)
             conn.inputStream.use { input ->
-                while (running.get() && !Thread.currentThread().isInterrupted) {
+                while (running.get() && !Thread.currentThread().isInterrupted && sessionHandle == h0) {
                     val n = input.read(buf)
                     if (n <= 0) break
-                    val h = sessionHandle
-                    if (h != 0L) {
-                        NativeBridge.nativeSessionPush(h, buf, 0, n)
+                    if (h0 != 0L && sessionHandle == h0) {
+                        NativeBridge.nativeSessionPush(h0, buf, 0, n)
                     }
                 }
             }
-            val hEnd = sessionHandle
-            if (hEnd != 0L) {
-                NativeBridge.nativeSessionFlush(hEnd)
+            if (h0 != 0L && sessionHandle == h0) {
+                NativeBridge.nativeSessionFlush(h0)
             }
         } finally {
+            if (activeHttpConn === conn) activeHttpConn = null
             conn.disconnect()
         }
     }
@@ -1275,13 +1326,19 @@ class FerriteCodecEngine(private val appContext: Context) {
                     setInteger(MediaFormat.KEY_LOW_LATENCY, 1)
                 }
             }
-            val codec = MediaCodec.createByCodecName(selected.name)
-            codec.configure(fmt, surface, null, 0)
-            codec.start()
-            videoCodec = codec
-            activeDecoderIsSoftware = selected.isSoftware
-            activeDecoderCodecName = selected.name
-            true
+            var codec: MediaCodec? = null
+            try {
+                codec = MediaCodec.createByCodecName(selected.name)
+                codec.configure(fmt, surface, null, 0)
+                codec.start()
+                videoCodec = codec
+                activeDecoderIsSoftware = selected.isSoftware
+                activeDecoderCodecName = selected.name
+                true
+            } catch (_: Throwable) {
+                try { codec?.release() } catch (_: Throwable) {}
+                false
+            }
         } catch (_: Throwable) {
             false
         }
@@ -1377,6 +1434,7 @@ class FerriteCodecEngine(private val appContext: Context) {
 
         val candidates = listOfNotNull(primaryMime, fallbackMime)
         for (mime in candidates) {
+            var ac: MediaCodec? = null
             try {
                 val fmt = MediaFormat.createAudioFormat(mime, sampleRate, channels).apply {
                     if (csd0 != null && csd0.isNotEmpty()) {
@@ -1389,22 +1447,25 @@ class FerriteCodecEngine(private val appContext: Context) {
                         setByteBuffer("csd-2", csd2)
                     }
                 }
-                val ac = MediaCodec.createDecoderByType(mime)
+                ac = MediaCodec.createDecoderByType(mime)
                 ac.configure(fmt, null, null, 0)
                 ac.start()
                 audioCodec = ac
                 ensurePcmAudioTrack(sampleRate, channels)
                 return "$label · ${sampleRate / 1000} kHz · ${channels}ch"
             } catch (_: Throwable) {
+                try { ac?.release() } catch (_: Throwable) {}
                 continue
             }
         }
         return "$label (enable HDMI passthrough or FFmpeg)"
     }
 
-    private fun ensurePassthroughAudioTrack(encoding: Int, sampleRate: Int, channels: Int): Boolean =
-        try {
-            audioTrack?.run { stop(); release() }
+    private fun ensurePassthroughAudioTrack(encoding: Int, sampleRate: Int, channels: Int): Boolean {
+        try { audioTrack?.run { stop(); release() } } catch (_: Throwable) {}
+        audioTrack = null
+        var track: AudioTrack? = null
+        return try {
             val chMask = when (channels) {
                 1 -> AudioFormat.CHANNEL_OUT_MONO
                 6 -> AudioFormat.CHANNEL_OUT_5POINT1
@@ -1412,7 +1473,7 @@ class FerriteCodecEngine(private val appContext: Context) {
                 else -> AudioFormat.CHANNEL_OUT_STEREO
             }
             val minBuf = AudioTrack.getMinBufferSize(sampleRate, chMask, encoding).coerceAtLeast(16_384)
-            val track = AudioTrack.Builder()
+            track = AudioTrack.Builder()
                 .setAudioAttributes(
                     AudioAttributes.Builder()
                         .setUsage(AudioAttributes.USAGE_MEDIA)
@@ -1433,8 +1494,11 @@ class FerriteCodecEngine(private val appContext: Context) {
             audioTrack = track
             true
         } catch (_: Throwable) {
+            try { track?.release() } catch (_: Throwable) {}
+            audioTrack = null
             false
         }
+    }
 
     private fun ensurePcmAudioTrack(sampleRate: Int, channels: Int) {
         try { audioTrack?.run { stop(); release() } } catch (_: Throwable) {}
@@ -1446,11 +1510,12 @@ class FerriteCodecEngine(private val appContext: Context) {
             8 -> AudioFormat.CHANNEL_OUT_7POINT1_SURROUND
             else -> AudioFormat.CHANNEL_OUT_STEREO
         }
+        var track: AudioTrack? = null
         try {
             val minBuf = AudioTrack.getMinBufferSize(safeRate, chMask, AudioFormat.ENCODING_PCM_16BIT)
                 .coerceAtLeast(8192)
 
-            val track = AudioTrack.Builder()
+            track = AudioTrack.Builder()
                 .setAudioAttributes(
                     AudioAttributes.Builder()
                         .setUsage(AudioAttributes.USAGE_MEDIA)
@@ -1472,6 +1537,7 @@ class FerriteCodecEngine(private val appContext: Context) {
             track.play()
             audioTrack = track
         } catch (_: Throwable) {
+            try { track?.release() } catch (_: Throwable) {}
             audioTrack = null
         }
     }

@@ -724,6 +724,12 @@ pub fn connect_via_http_connect_proxy(
             "Invalid target host in HTTP CONNECT",
         ));
     }
+    if matches!(proxy.scheme, ProxyScheme::Https) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "HTTPS proxy CONNECT requires a TLS-capable transport; refusing plaintext Proxy-Authorization transmission",
+        ));
+    }
     let start = Instant::now();
     let (mut stream, proxy_info) =
         connect_tcp_with_stack(&proxy.host, proxy.port, ip_mode, timeout)?;
@@ -756,6 +762,12 @@ pub fn connect_via_http_connect_proxy(
         if resp_buf.ends_with(b"\r\n\r\n") {
             break;
         }
+    }
+    if !resp_buf.ends_with(b"\r\n\r\n") {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "HTTP CONNECT proxy response headers exceeded 8192-byte limit",
+        ));
     }
     let header_text = String::from_utf8_lossy(&resp_buf);
     let first_line = header_text.lines().next().unwrap_or("");
@@ -799,13 +811,17 @@ pub fn connect_stream_with_policy(
             ProxyScheme::Socks5 | ProxyScheme::Socks5RemoteDns => {
                 connect_via_socks5(p, target_host, target_port, policy.ip_stack, timeout)
             }
-            ProxyScheme::Http | ProxyScheme::Https => connect_via_http_connect_proxy(
+            ProxyScheme::Http => connect_via_http_connect_proxy(
                 p,
                 target_host,
                 target_port,
                 policy.ip_stack,
                 timeout,
             ),
+            ProxyScheme::Https => Err(std::io::Error::new(
+                std::io::ErrorKind::Unsupported,
+                "HTTPS proxy is not supported on raw plaintext TCP streams; use HTTP/SOCKS5 proxy or system TLS client",
+            )),
         }
     };
 
@@ -1247,6 +1263,7 @@ fn probe_single_stream_url(
 #[derive(Debug, Clone)]
 pub struct ParsedHttpUrl {
     pub is_https: bool,
+    pub userinfo: Option<String>,
     pub host: String,
     pub port: u16,
     pub path_and_query: String,
@@ -1258,27 +1275,81 @@ impl ParsedHttpUrl {
         if trimmed.contains(['\r', '\n', '\0', ' ', '\t']) {
             return Err("Invalid control or whitespace character in HTTP URL".to_string());
         }
-        let (is_https, rest) = if let Some(r) = trimmed.strip_prefix("https://") {
-            (true, r)
-        } else if let Some(r) = trimmed.strip_prefix("http://") {
-            (false, r)
+        let (is_https, rest) = if trimmed.len() >= 8 && trimmed[..8].eq_ignore_ascii_case("https://")
+        {
+            (true, &trimmed[8..])
+        } else if trimmed.len() >= 7 && trimmed[..7].eq_ignore_ascii_case("http://") {
+            (false, &trimmed[7..])
         } else {
             return Err(format!("Unsupported HTTP URL: {}", raw));
         };
 
-        let (authority, path_q) = match rest.find('/') {
-            Some(idx) => (&rest[..idx], &rest[idx..]),
-            None => (rest, "/"),
+        // Strip any URL fragment before parsing authority/path so `#@host` cannot spoof authority.
+        let before_frag = match rest.find('#') {
+            Some(idx) => &rest[..idx],
+            None => rest,
         };
-        let host_port = authority.rsplit_once('@').map(|(_, hp)| hp).unwrap_or(authority);
+
+        // RFC 3986: authority terminates at the earliest of '/', '?', or end-of-string.
+        let delim = before_frag.find(['/', '?']);
+        let (authority, path_q) = match delim {
+            Some(idx) if before_frag.as_bytes()[idx] == b'/' => {
+                (&before_frag[..idx], before_frag[idx..].to_string())
+            }
+            Some(idx) => (&before_frag[..idx], format!("/{}", &before_frag[idx..])),
+            None => (before_frag, "/".to_string()),
+        };
+
+        if authority.contains('\\') {
+            return Err("Backslash not permitted in HTTP URL authority".to_string());
+        }
+
+        let (userinfo, host_port) = match authority.rsplit_once('@') {
+            Some((ui, hp)) => (Some(ui.to_string()), hp),
+            None => (None, authority),
+        };
+        if host_port.contains(['/', '?', '#', '@', '\\']) {
+            return Err("Invalid character in HTTP URL host".to_string());
+        }
         let (host, port) = split_host_port(host_port, if is_https { 443 } else { 80 })?;
 
         Ok(Self {
             is_https,
+            userinfo,
             host,
             port,
-            path_and_query: path_q.to_string(),
+            path_and_query: path_q,
         })
+    }
+
+    pub fn has_userinfo(&self) -> bool {
+        self.userinfo.is_some()
+    }
+
+    /// Reconstructs a canonical RFC 3986 URL matching the exact parsed scheme, host, port, and path.
+    pub fn canonical_url(&self) -> String {
+        let scheme = if self.is_https { "https" } else { "http" };
+        let default_port = if self.is_https { 443 } else { 80 };
+        let host_fmt = if self.host.contains(':') && !self.host.starts_with('[') {
+            format!("[{}]", self.host)
+        } else {
+            self.host.clone()
+        };
+        let mut out = format!("{}://", scheme);
+        if let Some(ref ui) = self.userinfo {
+            out.push_str(ui);
+            out.push('@');
+        }
+        out.push_str(&host_fmt);
+        if self.port != default_port {
+            out.push(':');
+            out.push_str(&self.port.to_string());
+        }
+        if !self.path_and_query.starts_with('/') {
+            out.push('/');
+        }
+        out.push_str(&self.path_and_query);
+        out
     }
 }
 

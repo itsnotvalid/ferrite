@@ -215,7 +215,14 @@ class HybridAndroidPlayer(private val context: Context) : FerriteCodecEngine.Lis
                 val dur = p.duration.takeIf { it != C.TIME_UNSET && it > 0L } ?: 0L
                 val itemId = currentMediaItemId
                 if (isVodSession && itemId != null && itemId > 0L && dur > 0L) {
-                    runCatching { catalogRef?.updateMediaProgress(itemId, curPos, dur) }
+                    val cat = catalogRef
+                    if (cat != null && !probeExecutor.isShutdown) {
+                        runCatching {
+                            probeExecutor.execute {
+                                runCatching { cat.updateMediaProgress(itemId, curPos, dur) }
+                            }
+                        }
+                    }
                 }
                 stats = stats.copy(
                     videoCodec = vCodec,
@@ -486,6 +493,14 @@ class HybridAndroidPlayer(private val context: Context) : FerriteCodecEngine.Lis
         discoveredExoHeights = emptyList()
         stats = PlaybackStats()
         onStateChanged?.invoke(stats, null)
+    }
+
+    fun release() {
+        stop()
+        try {
+            probeExecutor.shutdownNow()
+            probeExecutor.awaitTermination(500, java.util.concurrent.TimeUnit.MILLISECONDS)
+        } catch (_: Throwable) {}
     }
 
     private fun startUrl(url: String, userAgent: String?, referer: String?) {

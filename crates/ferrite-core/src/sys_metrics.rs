@@ -101,10 +101,10 @@ fn read_process_cpu_secs() -> Option<f64> {
 #[cfg(any(target_os = "linux", target_os = "android"))]
 fn clock_ticks_per_sec() -> f64 {
     extern "C" {
-        fn sysconf(name: i32) -> i64;
+        fn sysconf(name: std::ffi::c_int) -> std::ffi::c_long;
     }
     // _SC_CLK_TCK is 2 on Linux/Android across x86_64, aarch64, arm, riscv.
-    const SC_CLK_TCK: i32 = 2;
+    const SC_CLK_TCK: std::ffi::c_int = 2;
     let v = unsafe { sysconf(SC_CLK_TCK) };
     if v > 0 {
         v as f64

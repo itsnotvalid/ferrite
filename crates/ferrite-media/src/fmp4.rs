@@ -171,7 +171,7 @@ impl Fmp4Demuxer {
 
         while mdat.next_sample_idx < mdat.samples.len() {
             let s = &mdat.samples[mdat.next_sample_idx];
-            if s.size == 0 {
+            if s.size == 0 || s.size > MAX_FMP4_BUFFER_BYTES {
                 mdat.next_sample_idx += 1;
                 continue;
             }
@@ -224,6 +224,11 @@ impl Fmp4Demuxer {
                 self.fragments_processed = self.fragments_processed.saturating_add(1);
             }
             true
+        } else if self.buf.len() > MAX_FMP4_BUFFER_BYTES {
+            // Protect against OOM if a malformed moof/mdat stalls drainage.
+            self.buf.clear();
+            self.pending_moof = None;
+            true
         } else {
             self.active_mdat = Some(mdat);
             false
@@ -235,11 +240,13 @@ impl Fmp4Demuxer {
         if chunk.is_empty() {
             return events;
         }
-        if self.active_mdat.is_none()
-            && self.buf.len().saturating_add(chunk.len()) > MAX_FMP4_BUFFER_BYTES
-        {
+        if self.buf.len().saturating_add(chunk.len()) > MAX_FMP4_BUFFER_BYTES {
             self.buf.clear();
             self.pending_moof = None;
+            self.active_mdat = None;
+            if chunk.len() > MAX_FMP4_BUFFER_BYTES {
+                return events;
+            }
         }
         self.buf.extend_from_slice(chunk);
 
@@ -253,13 +260,20 @@ impl Fmp4Demuxer {
 
             while self.buf.len().saturating_sub(cursor) >= 8 {
                 let slice = &self.buf[cursor..];
-                if slice.len() < 16 && be_u32(slice) == 1 {
+                let raw_size32 = be_u32(slice);
+                if slice.len() < 16 && raw_size32 == 1 {
                     break; // Extended box length spans chunks.
                 }
-                let Some((box_type, header_len, total_len)) = parse_box_header(slice) else {
+                let Some((box_type, header_len, parsed_total_len)) = parse_box_header(slice) else {
                     // Corrupt header: advance 1 byte to resync or drop buffer if unrecoverable
                     cursor += 1;
                     continue;
+                };
+                // Top-level streaming `mdat` with size32 == 0 extends to EOF across future chunks.
+                let total_len = if &box_type == b"mdat" && raw_size32 == 0 {
+                    usize::MAX
+                } else {
+                    parsed_total_len
                 };
 
                 if &box_type == b"mdat" {
@@ -272,7 +286,7 @@ impl Fmp4Demuxer {
                         self.active_mdat = None;
                         return events;
                     }
-                    if slice.len() >= total_len {
+                    if total_len != usize::MAX && slice.len() >= total_len {
                         let box_bytes = &self.buf[cursor..cursor + total_len];
                         if let Some(frag) = self.pending_moof.take() {
                             Self::emit_fragment_samples_into(
@@ -1117,15 +1131,25 @@ fn parse_audio_sample_entry(entry_type: &[u8; 4], body: &[u8]) -> Option<AudioFo
             let mut cookie = Vec::new();
             for (ctype, cbody) in child_boxes(children)? {
                 if &ctype == b"dOps" && cbody.len() >= 11 {
-                    // Convert MP4 `dOps` to standard 19-byte `OpusHead`
-                    let mut head = Vec::with_capacity(19);
+                    // Convert MP4 `dOps` (big-endian fields) to RFC 7845 `OpusHead` (little-endian fields).
+                    let pre_skip = u16::from_be_bytes([cbody[2], cbody[3]]);
+                    let input_sr = u32::from_be_bytes([cbody[4], cbody[5], cbody[6], cbody[7]]);
+                    let output_gain = i16::from_be_bytes([cbody[8], cbody[9]]);
+                    let mapping_family = cbody[10];
+                    let extra_mapping = if mapping_family != 0 && cbody.len() > 11 {
+                        &cbody[11..]
+                    } else {
+                        &[]
+                    };
+                    let mut head = Vec::with_capacity(19 + extra_mapping.len());
                     head.extend_from_slice(b"OpusHead");
                     head.push(1);
                     head.push(cbody[1]);
-                    head.extend_from_slice(&cbody[2..4]);
-                    head.extend_from_slice(&cbody[4..8]);
-                    head.extend_from_slice(&cbody[8..10]);
-                    head.push(cbody[10]);
+                    head.extend_from_slice(&pre_skip.to_le_bytes());
+                    head.extend_from_slice(&input_sr.to_le_bytes());
+                    head.extend_from_slice(&output_gain.to_le_bytes());
+                    head.push(mapping_family);
+                    head.extend_from_slice(extra_mapping);
                     cookie = head;
                 }
             }
@@ -1146,7 +1170,16 @@ fn parse_audio_sample_entry(entry_type: &[u8; 4], body: &[u8]) -> Option<AudioFo
 }
 
 /// Extracts ISO 14496-3 `AudioSpecificConfig` (tag `0x05`) from an `esds` descriptor payload.
-fn extract_asc_from_esds(mut data: &[u8]) -> Option<Vec<u8>> {
+fn extract_asc_from_esds(data: &[u8]) -> Option<Vec<u8>> {
+    extract_asc_from_esds_depth(data, 0)
+}
+
+fn extract_asc_from_esds_depth(mut data: &[u8], depth: usize) -> Option<Vec<u8>> {
+    // ISO 14496-1 hierarchy is ES_Descriptor (0x03) -> DecoderConfigDescriptor (0x04) -> DecoderSpecificInfo (0x05).
+    // Bound recursion strictly so crafted nested descriptors cannot overflow the call stack.
+    if depth > 8 {
+        return None;
+    }
     while !data.is_empty() {
         let tag = data[0];
         data = &data[1..];
@@ -1185,7 +1218,7 @@ fn extract_asc_from_esds(mut data: &[u8]) -> Option<Vec<u8>> {
                     off += 2;
                 }
                 if off <= body.len() {
-                    if let Some(asc) = extract_asc_from_esds(&body[off..]) {
+                    if let Some(asc) = extract_asc_from_esds_depth(&body[off..], depth + 1) {
                         return Some(asc);
                     }
                 }
@@ -1193,7 +1226,7 @@ fn extract_asc_from_esds(mut data: &[u8]) -> Option<Vec<u8>> {
             0x04 => {
                 // DecoderConfigDescriptor: 13-byte fixed header before child descriptors
                 if body.len() > 13 {
-                    if let Some(asc) = extract_asc_from_esds(&body[13..]) {
+                    if let Some(asc) = extract_asc_from_esds_depth(&body[13..], depth + 1) {
                         return Some(asc);
                     }
                 }
@@ -1223,7 +1256,7 @@ fn normalize_nal_lengths_to_4byte(sample: &[u8], nal_length_size: usize) -> Vec<
             nal_len = (nal_len << 8) | (sample[pos + i] as usize);
         }
         pos += nal_length_size;
-        if nal_len == 0 || pos + nal_len > sample.len() {
+        if nal_len == 0 || nal_len > sample.len() - pos {
             break;
         }
         out.extend_from_slice(&(nal_len as u32).to_be_bytes());
@@ -1238,7 +1271,7 @@ fn avcc_contains_idr(avcc: &[u8], codec: VideoCodec) -> bool {
     while pos + 4 <= avcc.len() {
         let len = be_u32(&avcc[pos..pos + 4]) as usize;
         pos += 4;
-        if len == 0 || pos + len > avcc.len() {
+        if len == 0 || len > avcc.len() - pos {
             break;
         }
         let b0 = avcc[pos];

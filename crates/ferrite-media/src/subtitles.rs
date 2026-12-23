@@ -675,16 +675,21 @@ pub fn parse_timestamp_ms(tok: &str) -> Option<i64> {
 
     let parts: Vec<&str> = hms_part.split(':').collect();
     let total_secs: i64 = match parts.as_slice() {
-        [mm, ss] => mm.parse::<i64>().ok()? * 60 + ss.parse::<i64>().ok()?,
-        [hh, mm, ss] => {
-            hh.parse::<i64>().ok()?.checked_mul(3600)?
-                + mm.parse::<i64>().ok()? * 60
-                + ss.parse::<i64>().ok()?
-        }
+        [mm, ss] => mm
+            .parse::<i64>()
+            .ok()?
+            .checked_mul(60)?
+            .checked_add(ss.parse::<i64>().ok()?)?,
+        [hh, mm, ss] => hh
+            .parse::<i64>()
+            .ok()?
+            .checked_mul(3600)?
+            .checked_add(mm.parse::<i64>().ok()?.checked_mul(60)?)?
+            .checked_add(ss.parse::<i64>().ok()?)?,
         _ => return None,
     };
 
-    Some(total_secs * 1000 + millis)
+    total_secs.checked_mul(1000)?.checked_add(millis)
 }
 
 /// Strips `<c.color>`, `<i>`, `<b>`, `<font>`, `<v Speaker>`, and `{\an8}` markup tags
@@ -980,12 +985,15 @@ impl Cea608Decoder {
     }
 
     fn push_char(&mut self, ch: char) {
+        const MAX_CEA608_LINE_CHARS: usize = 128;
         let lines = self.target_lines_mut();
         if lines.is_empty() {
             lines.push(String::new());
         }
         if let Some(last) = lines.last_mut() {
-            last.push(ch);
+            if last.chars().count() < MAX_CEA608_LINE_CHARS {
+                last.push(ch);
+            }
         }
     }
 

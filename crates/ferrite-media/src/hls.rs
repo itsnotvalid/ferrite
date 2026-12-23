@@ -278,7 +278,9 @@ pub fn parse_hls_manifest(base_url: &str, text: &str) -> HlsManifest {
                                 height = h.parse::<u32>().ok();
                             }
                         }
-                        "FRAME-RATE" => frame_rate = v.parse::<f32>().ok(),
+                        "FRAME-RATE" => {
+                            frame_rate = v.parse::<f32>().ok().filter(|f| f.is_finite() && *f > 0.0)
+                        }
                         "CODECS" => codecs = Some(v.trim_matches('"').to_string()),
                         "AUDIO" => has_external_audio = external_audio.contains(v.trim_matches('"')),
                         "VIDEO-RANGE" => video_range = Some(v.trim_matches('"').to_uppercase()),
@@ -330,7 +332,9 @@ pub fn parse_hls_manifest(base_url: &str, text: &str) -> HlsManifest {
             }
             if let Some(v) = line.strip_prefix("#EXT-X-TARGETDURATION:") {
                 if let Ok(td) = v.trim().parse::<f64>() {
-                    target_duration_secs = td.max(0.5);
+                    if td.is_finite() && td > 0.0 {
+                        target_duration_secs = td.clamp(0.5, 3600.0);
+                    }
                 }
                 continue;
             }
@@ -393,7 +397,12 @@ pub fn parse_hls_manifest(base_url: &str, text: &str) -> HlsManifest {
             }
             if let Some(v) = line.strip_prefix("#EXTINF:") {
                 let dur_str = v.split(',').next().unwrap_or(v).trim();
-                pending_duration = Some(dur_str.parse::<f64>().unwrap_or(target_duration_secs));
+                let parsed_dur = dur_str
+                    .parse::<f64>()
+                    .ok()
+                    .filter(|d| d.is_finite() && *d >= 0.0)
+                    .unwrap_or(target_duration_secs);
+                pending_duration = Some(parsed_dur);
                 if !seq_initialized {
                     next_seq = media_sequence;
                     seq_initialized = true;
@@ -682,9 +691,13 @@ pub fn resolve_relative_url(base_url: &str, reference: &str) -> String {
 
     // Split scheme://authority from base_url
     if let Some(scheme_end) = base_url.find("://") {
+        let scheme = &base_url[..scheme_end];
+        if trimmed.starts_with("//") {
+            return format!("{}:{}", scheme, trimmed);
+        }
         let after_scheme = &base_url[scheme_end + 3..];
         let auth_len = after_scheme
-            .find('/')
+            .find(['/', '?', '#'])
             .unwrap_or(after_scheme.len());
         let origin = &base_url[..scheme_end + 3 + auth_len];
 
@@ -692,7 +705,7 @@ pub fn resolve_relative_url(base_url: &str, reference: &str) -> String {
             return format!("{}{}", origin, trimmed);
         }
 
-        let base_no_query = base_url.split('?').next().unwrap_or(base_url);
+        let base_no_query = base_url.split(['?', '#']).next().unwrap_or(base_url);
         let dir_end = base_no_query
             .rfind('/')
             .filter(|&idx| idx >= origin.len())

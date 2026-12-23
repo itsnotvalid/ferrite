@@ -681,7 +681,19 @@ pub fn parse_upnp_device_xml(
         }
     }
 
-    if av_ctrl.is_none() && dial_app_url.is_none() {
+    let validated_dial_url = dial_app_url.and_then(|raw| {
+        let trimmed = raw.trim();
+        let lower = trimmed.to_ascii_lowercase();
+        if (lower.starts_with("http://") || lower.starts_with("https://"))
+            && is_same_origin_url(location_url, trimmed)
+        {
+            Some(trimmed.to_string())
+        } else {
+            None
+        }
+    });
+
+    if av_ctrl.is_none() && validated_dial_url.is_none() {
         return None;
     }
 
@@ -700,7 +712,7 @@ pub fn parse_upnp_device_xml(
         port: parsed_loc.port,
         control_url: av_ctrl,
         rendering_control_url: rc_ctrl,
-        dial_app_url,
+        dial_app_url: validated_dial_url,
     })
 }
 

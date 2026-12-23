@@ -317,3 +317,103 @@ fn l10_json_value_preserves_64bit_integer_precision() {
     assert_eq!(obj["id"].as_flexible_i64(), Some(large_id));
     assert_eq!(obj["id"].as_flexible_string(), Some(large_id.to_string()));
 }
+
+#[test]
+fn c01_url_authority_parser_blocks_query_fragment_ssrf_and_cloud_sync_bypasses() {
+    let p = ferrite_core::network::ParsedHttpUrl::parse("https://127.0.0.1:8443?@93.184.216.34/")
+        .expect("parses with authority ending at '?'");
+    assert_eq!(p.host, "127.0.0.1");
+    assert_eq!(p.port, 8443);
+
+    // Webhook SSRF must block ?@ and #@ spoofing, 0.0.0.0/8, 198.18.0.0/15, ::127.0.0.1, and NAT64
+    assert!(ferrite_core::plugins::validate_plugin_webhook_target(
+        "https://127.0.0.1:8443?@93.184.216.34/"
+    )
+    .is_err());
+    assert!(ferrite_core::plugins::validate_plugin_webhook_target(
+        "https://169.254.169.254#@93.184.216.34/"
+    )
+    .is_err());
+    assert!(ferrite_core::plugins::validate_plugin_webhook_target(
+        "https://user:pass@93.184.216.34/hook"
+    )
+    .is_err());
+    assert!(ferrite_core::plugins::is_blocked_webhook_ip(
+        "0.1.2.3".parse().unwrap()
+    ));
+    assert!(ferrite_core::plugins::is_blocked_webhook_ip(
+        "198.18.0.1".parse().unwrap()
+    ));
+    assert!(ferrite_core::plugins::is_blocked_webhook_ip(
+        "::127.0.0.1".parse().unwrap()
+    ));
+    assert!(ferrite_core::plugins::is_blocked_webhook_ip(
+        "64:ff9b::127.0.0.1".parse().unwrap()
+    ));
+
+    // Cloud-sync HTTPS enforcement must reject http://attacker.com?@127.0.0.1/
+    assert!(ferrite_core::vfs::validate_cloud_sync_url("http://attacker.com?@127.0.0.1/").is_err());
+    assert!(ferrite_core::vfs::validate_cloud_sync_url("http://attacker.com#@127.0.0.1/").is_err());
+}
+
+#[test]
+fn h05_mcp_batch_cap_and_non_finite_json_float_rejection() {
+    // JsonValue::as_f64 must reject NaN and Infinity strings
+    let parsed = parse_json(r#"{"a":"NaN","b":"inf","c":"-Infinity","d":"1.5"}"#).unwrap();
+    let obj = parsed.as_object().unwrap();
+    assert_eq!(obj["a"].as_f64(), None);
+    assert_eq!(obj["b"].as_f64(), None);
+    assert_eq!(obj["c"].as_f64(), None);
+    assert_eq!(obj["d"].as_f64(), Some(1.5));
+
+    // Oversized JSON-RPC batch (>64 items) must be rejected cleanly
+    let store = CatalogStore::open_in_memory().unwrap();
+    let ctx = ferrite_core::mcp::McpSharedContext::new(
+        ferrite_core::mcp::McpCatalogBackend::InMemory(std::sync::Mutex::new(store)),
+        0,
+        false,
+    );
+    let mut batch = String::from("[");
+    for i in 0..70 {
+        if i > 0 {
+            batch.push(',');
+        }
+        batch.push_str(&format!(
+            r#"{{"jsonrpc":"2.0","id":{},"method":"tools/list"}}"#,
+            i
+        ));
+    }
+    batch.push(']');
+    let resp = ferrite_core::mcp::handle_jsonrpc_payload(&ctx, &batch).unwrap();
+    assert!(
+        resp.contains("exceeds maximum of 64 items"),
+        "expected batch cap error, got: {}",
+        resp
+    );
+}
+
+#[test]
+fn h08_media_item_url_redaction_and_backup_blocklist() {
+    let redacted = ferrite_core::library::redact_url_query_secrets(
+        "https://user:pw@plex.local:32400/library/parts/1?X-Plex-Token=SUPERSECRET&api_key=JELLYKEY&foo=bar",
+    );
+    assert!(!redacted.contains("SUPERSECRET"));
+    assert!(!redacted.contains("JELLYKEY"));
+    assert!(!redacted.contains("user:pw"));
+    assert!(redacted.contains("foo=bar"));
+
+    let mut store = CatalogStore::open_in_memory().unwrap();
+    let orig_token = store.ensure_mcp_auth_token().unwrap();
+    let _ = store
+        .import_backup_json(
+            r#"{"settings":{"noProxy":"*","regenerateMcpAuthToken":true,"mcpPort":1234,"sendToTvPort":4321}}"#,
+            true,
+        )
+        .unwrap();
+    let s = store.get_settings().unwrap();
+    assert_ne!(s.no_proxy, "*");
+    assert_eq!(s.mcp_auth_token.as_deref(), Some(orig_token.as_str()));
+    assert_ne!(s.mcp_port, 1234);
+    assert_ne!(s.send_to_tv_port, 4321);
+}
+

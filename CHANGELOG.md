@@ -12,6 +12,34 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) pair
 
 ---
 
+## [v0.3.0-pre.7] — 2026-12-23 (Pre-release)
+
+**Tag:** `v0.3.0-pre.7` · **Compare:** [`v0.3.0-pre.6...v0.3.0-pre.7`](https://github.com/ngjames/ferrite/compare/v0.3.0-pre.6...v0.3.0-pre.7)
+
+Comprehensive security & bug-audit hardening across the Rust core (`ferrite-core`, `ferrite-media`, `ferrite-ffi`) and all four native client codebases (Apple, Android, Linux, Windows), plus a new OS/platform-sorted direct download matrix in `README.md`.
+
+### Release Highlights
+
+#### Rust Core Security & Networking (`crates/ferrite-core`)
+- **SSRF & Cloud-Sync Authority Parser Fix (`network.rs`, `plugins.rs`, `vfs.rs`, `http_client.rs`)**: Fixed `ParsedHttpUrl::parse` to terminate authority at the earliest of `'/'`, `'?'`, or `'#'` and pass the canonical URL inside curl's `0o600` config file with `-g` (`--globoff`), eliminating `?@` / `#@` parser discrepancies, URL argv secret exposure, and curl URL globbing; expanded `is_blocked_webhook_ip` to block `0.0.0.0/8`, `198.18.0.0/15`, IPv4-compatible IPv6 (`::x.x.x.x`), and NAT64 (`64:ff9b::/96`).
+- **Proxy, Cast & Send-to-TV Hardening (`network.rs`, `cast.rs`, `send_to_tv.rs`)**: Refused plaintext `Proxy-Authorization` transmission on `https://` proxies over raw TCP and required `\r\n\r\n` within 8 KB; enforced same-origin `http(s)://` validation on SSDP DIAL `Application-URL` headers; added write timeouts, bounded command queues, `subtitleUrl` validation, and CSRF token retrieval in `push_payload_to_tv`.
+- **MCP Server DoS & Concurrency Hardening (`mcp.rs`, `json.rs`, `library.rs`, `sys_metrics.rs`)**: Capped JSON-RPC batches (64 items / 16 MiB), replaced upfront `Content-Length` pre-allocation with incremental reads, synchronized SSE client sockets with per-client `Mutex` + 2 s timeouts, fixed IPv6 stdio host bracketing + response read caps, rejected `NaN`/`Infinity` floats in JSON settings, redacted query-embedded API tokens (`api_key`, `X-Plex-Token`) in redacted backups and MCP `library_list_items`, expanded the backup restore security blocklist (`noProxy`, `regenerateMcpAuthToken`, `mcpPort`, `sendToTvPort`), and fixed the 32-bit `sysconf` FFI ABI (`c_long`).
+
+#### Rust Media Core & JNI (`crates/ferrite-media`, `crates/ferrite-ffi`)
+- **fMP4, HLS, Subtitle & AV1 Fixes (`fmp4.rs`, `hls.rs`, `subtitles.rs`, `video.rs`)**: Bounded `esds` descriptor recursion depth (`<= 8`) to prevent stack-overflow crashes; capped sample sizes and active buffers during progressive `mdat` streaming; handled `size32 == 0` unbounded streaming `mdat` boxes; fixed Opus `dOps` big-endian → RFC 7845 little-endian `OpusHead` conversion; fixed 32-bit integer overflows in AVCC NAL scanners and AV1 LEB128; rejected non-finite HLS floats and fixed protocol-relative `//host/...` resolution; added checked timestamp arithmetic and CEA-608 line length caps.
+- **Android JNI Fixes (`jni_bridge.rs`)**: Partitioned multi-SPS/PPS H.264 parameter sets by NAL type (`7` → `csd-0`, `8` → `csd-1`), fixed 32-bit `write_avcc_as_annex_b` bounds checks, and wrapped the JNI UDP worker in `catch_unwind`.
+
+#### Native Platform Clients (`apps/apple`, `apps/android`, `apps/linux`, `apps/windows`)
+- **Apple (`MetalDeinterlaceEngine.swift`, `RustSampleBufferEngine.swift`, `HybridPlayerCoordinator.swift`, `AppViewModel.swift`, `RustCatalogBridge.swift`)**: Eliminated `renderLock` self-deadlock and AB-BA deadlock in `MetalDeinterlaceEngine`; broke the permanent `URLSession` retain cycle via a weak delegate proxy; added `sessionGeneration` guards against stale HLS/subtitle tasks + ephemeral subtitle session invalidation; fixed Metal discontinuity freezes, main-thread EDR updates, failover on blocked fallback, stale VOD state in `playCatchup`, and `http(s)://` validation on playlist refresh & MCP catch-up.
+- **Android (`FerriteCodecEngine.kt`, `MainActivity.kt`, `HybridAndroidPlayer.kt`, `LanDropServer.kt`)**: Fixed `stop()` JNI use-after-free and reaper races (disconnecting active `HttpURLConnection`, stopping `AudioTrack`, locking `sessionHandle`, releasing snapshotted old codecs only); fixed hardware `MediaCodec`/`AudioTrack` error leaks and `LanDropServer` thread pool leaks; fixed local video picker OOM (`readBytes()` → 64-byte `#EXTM3U` peek); reordered `onDestroy()` to cancel coroutines and shut down `probeExecutor` before `catalog.close()`; offloaded VOD progress writes off the UI thread; marked copied MCP Bearer tokens sensitive (`EXTRA_IS_SENSITIVE`).
+- **Linux (`gst_media.rs`, `curl_net.rs`, `gtk_ui.rs`)**: Fixed the permanent pause/stop deadlock caused by `appsrc block=true`; initialized `curl_global_init` and enabled `CURLOPT_FAILONERROR` so Smart Split-Proxy retries properly on `401`/`403`/`451`; percent-encoded local `file://` URIs; removed the GLib `g_timeout_add` source ID on GTK4 shutdown to prevent UAF.
+- **Windows (`win32_media.rs`, `win32_ui.rs`)**: Closed NTLMv2 credential-coercion bypasses (`file://host/...`, `\\?\UNC\...`, secondary failover routes, and `pre_resolve_hls_url`) and added `KillTimer(hwnd, 1)` on `WM_DESTROY`.
+
+#### Documentation
+- **README Direct Download Matrix (`README.md`)**: Added an OS/platform-sorted direct download section (`Apple`, `Windows`, `Linux`, `Android & Android TV`) linking directly to the latest build artifacts.
+
+---
+
 ## [v0.3.0-pre.6] — 2026-12-23 (Pre-release)
 
 **Tag:** `v0.3.0-pre.6` · **Compare:** [`v0.3.0-pre.5...v0.3.0-pre.6`](https://github.com/ngjames/ferrite/compare/v0.3.0-pre.5...v0.3.0-pre.6)

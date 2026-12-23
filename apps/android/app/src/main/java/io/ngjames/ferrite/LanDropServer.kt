@@ -217,6 +217,7 @@ class LanDropServer(
         serverSocket = null
         acceptThread?.interrupt()
         acceptThread = null
+        try { clientPool.shutdownNow() } catch (_: Throwable) {}
     }
 
     private fun parseForm(body: String): Map<String, String> {

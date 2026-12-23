@@ -811,7 +811,10 @@ impl VideoBitstreamNormalizer {
                 let Some((val, used)) = read_leb128(&data[cursor + hdr_len..]) else {
                     break;
                 };
-                (val as usize, used)
+                let Ok(len) = usize::try_from(val) else {
+                    break;
+                };
+                (len, used)
             } else {
                 (data.len() - (cursor + hdr_len), 0)
             };

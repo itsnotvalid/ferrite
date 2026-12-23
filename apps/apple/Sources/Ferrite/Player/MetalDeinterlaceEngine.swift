@@ -179,11 +179,13 @@ public final class MetalDeinterlaceEngine {
             return true
         }
 
-        if let old = decompressionSession {
-            VTDecompressionSessionInvalidate(old)
-            decompressionSession = nil
-        }
+        let oldSession = decompressionSession
+        decompressionSession = nil
         previousPixelBuffer = nil
+        renderLock.unlock()
+        if let old = oldSession {
+            VTDecompressionSessionInvalidate(old)
+        }
 
         let attrs: [CFString: Any] = [
             kCVPixelBufferPixelFormatTypeKey: kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
@@ -204,6 +206,7 @@ public final class MetalDeinterlaceEngine {
             outputCallback: nil,
             decompressionSessionOut: &sessionOut
         )
+        renderLock.lock()
         guard status == noErr, let session = sessionOut else {
             return false
         }
@@ -215,8 +218,9 @@ public final class MetalDeinterlaceEngine {
 
     public func decodeAndDeinterlace(sampleBuffer: CMSampleBuffer) {
         renderLock.lock()
-        defer { renderLock.unlock() }
-        guard let session = decompressionSession else {
+        let session = decompressionSession
+        renderLock.unlock()
+        guard let session else {
             return
         }
 
@@ -234,13 +238,14 @@ public final class MetalDeinterlaceEngine {
 
     public func flushAndReset() {
         renderLock.lock()
-        if let session = decompressionSession {
-            VTDecompressionSessionInvalidate(session)
-            decompressionSession = nil
-        }
+        let oldSession = decompressionSession
+        decompressionSession = nil
         previousPixelBuffer = nil
         currentFormatDesc = nil
         renderLock.unlock()
+        if let session = oldSession {
+            VTDecompressionSessionInvalidate(session)
+        }
     }
 
     private func renderFieldPass(pixelBuffer: CVPixelBuffer, fieldParity: UInt32) {

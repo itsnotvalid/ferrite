@@ -184,6 +184,75 @@ impl MediaItemRecord {
         out.push_str(&self.updated_at.to_string());
         out.push('}');
     }
+
+    pub fn to_json_redacted(&self, out: &mut String) {
+        let mut redacted = self.clone();
+        redacted.stream_url = redact_url_query_secrets(&self.stream_url);
+        redacted.poster_url = self.poster_url.as_deref().map(redact_url_query_secrets);
+        redacted.backdrop_url = self.backdrop_url.as_deref().map(redact_url_query_secrets);
+        redacted.trailer_url = self.trailer_url.as_deref().map(redact_url_query_secrets);
+        redacted.subtitle_url = self.subtitle_url.as_deref().map(redact_url_query_secrets);
+        redacted.to_json(out);
+    }
+}
+
+/// Redacts credentials embedded in URL userinfo or sensitive query parameters
+/// (`api_key`, `X-Plex-Token`, `token`, `access_token`, `password`, `apikey`, `auth`).
+pub fn redact_url_query_secrets(raw: &str) -> String {
+    let mut url = raw.to_string();
+    // Strip userinfo if present in http(s)://user:pass@host
+    if let Some(scheme_pos) = url.find("://") {
+        let rest_start = scheme_pos + 3;
+        let auth_end = url[rest_start..]
+            .find(['/', '?', '#'])
+            .map(|i| rest_start + i)
+            .unwrap_or(url.len());
+        if let Some(at_rel) = url[rest_start..auth_end].rfind('@') {
+            url.replace_range(rest_start..rest_start + at_rel + 1, "[redacted]@");
+        }
+    }
+    let Some(q_idx) = url.find('?') else {
+        return url;
+    };
+    let (base, query_and_frag) = url.split_at(q_idx);
+    let query_body = &query_and_frag[1..];
+    let (query, frag) = match query_body.find('#') {
+        Some(f_idx) => (&query_body[..f_idx], Some(&query_body[f_idx..])),
+        None => (query_body, None),
+    };
+    let mut out = String::with_capacity(url.len());
+    out.push_str(base);
+    out.push('?');
+    for (i, pair) in query.split('&').enumerate() {
+        if i > 0 {
+            out.push('&');
+        }
+        if let Some((k, _v)) = pair.split_once('=') {
+            let kl = k.to_ascii_lowercase();
+            if matches!(
+                kl.as_str(),
+                "api_key"
+                    | "apikey"
+                    | "x-plex-token"
+                    | "token"
+                    | "access_token"
+                    | "auth"
+                    | "auth_token"
+                    | "password"
+                    | "pass"
+                    | "secret"
+            ) {
+                out.push_str(k);
+                out.push_str("=[redacted]");
+                continue;
+            }
+        }
+        out.push_str(pair);
+    }
+    if let Some(f) = frag {
+        out.push_str(f);
+    }
+    out
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1428,7 +1497,11 @@ impl CatalogStore {
         out.push_str("],\"mediaItems\":[");
         for (i, m) in items.iter().enumerate() {
             if i > 0 { out.push(','); }
-            m.to_json(&mut out);
+            if redact_secrets {
+                m.to_json_redacted(&mut out);
+            } else {
+                m.to_json(&mut out);
+            }
         }
         out.push_str("],\"collections\":[");
         for (i, c) in collections.iter().enumerate() {
@@ -1467,18 +1540,26 @@ impl CatalogStore {
                         k.as_str(),
                         "sendToTvEnabled"
                             | "send_to_tv_enabled"
+                            | "sendToTvPort"
+                            | "send_to_tv_port"
                             | "mcpEnabled"
                             | "mcp_enabled"
+                            | "mcpPort"
+                            | "mcp_port"
                             | "mcpAllowLan"
                             | "mcp_allow_lan"
                             | "mcpAuthEnabled"
                             | "mcp_auth_enabled"
                             | "mcpAuthToken"
                             | "mcp_auth_token"
+                            | "regenerateMcpAuthToken"
+                            | "regenerate_mcp_auth_token"
                             | "proxyMode"
                             | "proxy_mode"
                             | "proxyUrl"
                             | "proxy_url"
+                            | "noProxy"
+                            | "no_proxy"
                             | "cloudSyncMode"
                             | "cloud_sync_mode"
                             | "cloudSyncUrl"

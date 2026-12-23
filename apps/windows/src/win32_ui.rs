@@ -3513,6 +3513,7 @@ unsafe extern "system" fn wnd_proc(
             0
         }
         WM_DESTROY => {
+            KillTimer(hwnd, 1);
             rt.app
                 .set_send_to_tv_enabled(false, default_windows_inbox_dir());
             rt.app.set_mcp_enabled(false);

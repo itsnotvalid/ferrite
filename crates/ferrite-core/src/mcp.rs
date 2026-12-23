@@ -314,7 +314,7 @@ pub struct McpSharedContext {
     pub player: Mutex<McpPlayerSnapshot>,
     pub cast: crate::cast::CastManager,
     commands: Mutex<VecDeque<String>>,
-    sse_clients: Mutex<Vec<(u64, TcpStream)>>,
+    sse_clients: Mutex<Vec<(u64, Arc<Mutex<TcpStream>>)>>,
     pub bind_addr: String,
     pub port: u16,
     pub allow_lan: bool,
@@ -404,16 +404,32 @@ impl McpSharedContext {
     }
 
     fn broadcast_sse_message(&self, json_rpc_payload: &str) {
-        let Ok(mut clients) = self.sse_clients.lock() else {
-            return;
+        let snapshot: Vec<(u64, Arc<Mutex<TcpStream>>)> = {
+            let Ok(clients) = self.sse_clients.lock() else {
+                return;
+            };
+            if clients.is_empty() {
+                return;
+            }
+            clients.clone()
         };
-        if clients.is_empty() {
-            return;
-        }
         let frame = format!("event: message\ndata: {}\n\n", json_rpc_payload);
-        clients.retain_mut(|(_, stream)| {
-            stream.write_all(frame.as_bytes()).is_ok() && stream.flush().is_ok()
-        });
+        let mut dead_ids = Vec::new();
+        for (cid, client_mutex) in snapshot {
+            let ok = if let Ok(mut stream) = client_mutex.lock() {
+                stream.write_all(frame.as_bytes()).is_ok() && stream.flush().is_ok()
+            } else {
+                false
+            };
+            if !ok {
+                dead_ids.push(cid);
+            }
+        }
+        if !dead_ids.is_empty() {
+            if let Ok(mut clients) = self.sse_clients.lock() {
+                clients.retain(|(cid, _)| !dead_ids.contains(cid));
+            }
+        }
     }
 }
 
@@ -545,7 +561,9 @@ impl McpServer {
                 }
                 if let Ok(mut clients) = w_ctx.sse_clients.lock() {
                     for (_, s) in clients.drain(..) {
-                        let _ = s.shutdown(Shutdown::Both);
+                        if let Ok(stream) = s.lock() {
+                            let _ = stream.shutdown(Shutdown::Both);
+                        }
                     }
                 }
             })
@@ -665,7 +683,11 @@ fn forward_jsonrpc_over_http_with_token(
     json_body: &str,
     bearer_token: Option<&str>,
 ) -> Result<Option<String>, String> {
-    let addr = format!("{}:{}", host, port);
+    let addr = if host.contains(':') && !host.starts_with('[') {
+        format!("[{}]:{}", host, port)
+    } else {
+        format!("{}:{}", host, port)
+    };
     let mut stream = TcpStream::connect(&addr).map_err(|_| {
         format!(
             "Ferrite MCP server is not reachable at http://{}/mcp. Launch Ferrite and enable 'MCP Server' in Preferences.",
@@ -693,7 +715,10 @@ fn forward_jsonrpc_over_http_with_token(
         .map_err(|e| e.to_string())?;
 
     let mut raw_resp = Vec::new();
-    stream.read_to_end(&mut raw_resp).map_err(|e| e.to_string())?;
+    stream
+        .take((16u64 * 1024 * 1024).saturating_add(65_536))
+        .read_to_end(&mut raw_resp)
+        .map_err(|e| e.to_string())?;
     let resp_str = String::from_utf8_lossy(&raw_resp);
     let Some(split_idx) = resp_str.find("\r\n\r\n") else {
         return Ok(None);
@@ -980,9 +1005,12 @@ fn handle_http_connection(stream: TcpStream, ctx: &Arc<McpSharedContext>, stop: 
             }
         }
 
-        let mut body = vec![0u8; content_length];
-        if content_length > 0 && reader.read_exact(&mut body).is_err() {
-            break;
+        let mut body = Vec::with_capacity(content_length.min(64 * 1024));
+        if content_length > 0 {
+            let mut limited = reader.by_ref().take(content_length as u64);
+            if limited.read_to_end(&mut body).is_err() || body.len() != content_length {
+                break;
+            }
         }
 
         if method.eq_ignore_ascii_case("DELETE") {
@@ -1017,10 +1045,12 @@ fn handle_http_connection(stream: TcpStream, ctx: &Arc<McpSharedContext>, stop: 
             let Ok(client_clone) = write_stream.try_clone() else {
                 break;
             };
+            let _ = client_clone.set_write_timeout(Some(Duration::from_secs(2)));
+            let shared_stream = Arc::new(Mutex::new(client_clone));
             let client_id = SSE_CLIENT_ID.fetch_add(1, Ordering::Relaxed);
             let admitted = match ctx.sse_clients.lock() {
                 Ok(mut list) if list.len() < MAX_CONCURRENT_SSE_CLIENTS => {
-                    list.push((client_id, client_clone));
+                    list.push((client_id, Arc::clone(&shared_stream)));
                     true
                 }
                 _ => false,
@@ -1050,12 +1080,19 @@ fn handle_http_connection(stream: TcpStream, ctx: &Arc<McpSharedContext>, stop: 
                  data: /messages\n\n",
                 cors
             );
-            if write_stream.write_all(sse_hdr.as_bytes()).is_err() || write_stream.flush().is_err() {
+            let init_ok = shared_stream
+                .lock()
+                .ok()
+                .is_some_and(|mut s| s.write_all(sse_hdr.as_bytes()).is_ok() && s.flush().is_ok());
+            if !init_ok {
                 break;
             }
             while !stop.load(Ordering::Relaxed) {
                 thread::sleep(Duration::from_secs(12));
-                if write_stream.write_all(b": keepalive\n\n").is_err() || write_stream.flush().is_err() {
+                let ka_ok = shared_stream.lock().ok().is_some_and(|mut s| {
+                    s.write_all(b": keepalive\n\n").is_ok() && s.flush().is_ok()
+                });
+                if !ka_ok {
                     break;
                 }
             }
@@ -1156,11 +1193,27 @@ pub fn handle_jsonrpc_payload(ctx: &McpSharedContext, raw_payload: &str) -> Opti
         }
     };
 
+    const MAX_MCP_BATCH_ITEMS: usize = 64;
+    const MAX_MCP_BATCH_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
     match parsed {
         JsonValue::Array(items) => {
+            if items.len() > MAX_MCP_BATCH_ITEMS {
+                return Some(
+                    "{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32600,\"message\":\"Batch request exceeds maximum of 64 items\"}}"
+                        .to_string(),
+                );
+            }
             let mut responses = Vec::new();
+            let mut total_bytes = 2usize;
             for item in &items {
                 if let Some(r) = dispatch_single_jsonrpc(ctx, item) {
+                    total_bytes = total_bytes.saturating_add(r.len() + 1);
+                    if total_bytes > MAX_MCP_BATCH_RESPONSE_BYTES {
+                        return Some(
+                            "{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32603,\"message\":\"Batch response exceeded maximum allowed size\"}}"
+                                .to_string(),
+                        );
+                    }
                     responses.push(r);
                 }
             }
@@ -2459,7 +2512,7 @@ fn handle_tool_impl(
                 let mut out = String::from("[");
                 for (i, m) in items.iter().enumerate() {
                     if i > 0 { out.push(','); }
-                    m.to_json(&mut out);
+                    m.to_json_redacted(&mut out);
                 }
                 out.push(']');
                 Ok(out)

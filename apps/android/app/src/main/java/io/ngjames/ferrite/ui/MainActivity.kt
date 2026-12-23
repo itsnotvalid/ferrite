@@ -240,18 +240,23 @@ class MainActivity : AppCompatActivity() {
     ) { uri ->
         if (uri != null) {
             runCatching {
-                contentResolver.openInputStream(uri)?.use { stream ->
-                    val raw = String(stream.readBytes(), Charsets.UTF_8)
-                    if (raw.trimStart().startsWith("#EXTM3U", ignoreCase = true)) {
-                        catalog.importPlaylistText(name = "Local M3U/M3U8", rawText = raw)
-                        reloadCatalogAndUi()
-                        Toast.makeText(this, "Imported M3U/M3U8 playlist", Toast.LENGTH_SHORT).show()
-                    } else {
-                        catalog.importLocalMediaPath(uri.toString(), "Local Media")
-                        refreshLibraryPane()
-                        switchWorkspaceTab(WorkspaceTab.VIDEO)
-                        player.playVodStream("Local Media", uri.toString())
-                    }
+                val headBytes = ByteArray(64)
+                val headRead = contentResolver.openInputStream(uri)?.use { it.read(headBytes) } ?: 0
+                val headStr = if (headRead > 0) String(headBytes, 0, headRead, Charsets.UTF_8) else ""
+                if (headStr.trimStart().startsWith("#EXTM3U", ignoreCase = true)) {
+                    val rawBytes = contentResolver.openInputStream(uri)?.use { stream ->
+                        CatalogRepository.readBoundedResponse(stream, maxBytes = 16 * 1024 * 1024)
+                    } ?: ByteArray(0)
+                    val raw = String(rawBytes, Charsets.UTF_8)
+                    catalog.importPlaylistText(name = "Local M3U/M3U8", rawText = raw)
+                    reloadCatalogAndUi()
+                    Toast.makeText(this, "Imported M3U/M3U8 playlist", Toast.LENGTH_SHORT).show()
+                } else {
+                    val title = uri.lastPathSegment?.substringAfterLast('/')?.ifBlank { "Local Media" } ?: "Local Media"
+                    catalog.importLocalMediaPath(uri.toString(), title)
+                    refreshLibraryPane()
+                    switchWorkspaceTab(WorkspaceTab.VIDEO)
+                    player.playVodStream(title, uri.toString())
                 }
             }.onFailure {
                 Toast.makeText(this, "Open failed: ${it.message}", Toast.LENGTH_LONG).show()
@@ -553,10 +558,10 @@ class MainActivity : AppCompatActivity() {
     override fun onDestroy() {
         mainHandler.removeCallbacks(mcpPollRunnable)
         mainHandler.removeCallbacks(commitNumericZapRunnable)
-        lanServer?.stop()
-        player.stop()
-        catalog.close()
         uiScope.cancel()
+        lanServer?.stop()
+        player.release()
+        catalog.close()
         super.onDestroy()
     }
 
@@ -3405,13 +3410,20 @@ class MainActivity : AppCompatActivity() {
             .setTitle("MCP Server & Opt-In Auth")
             .setView(box)
             .setNeutralButton("Copy Token / URL") { _, _ ->
-                val clipVal = if ((authEnabled || mcpAllowLan) && currentToken.isNotEmpty()) {
+                val isSensitive = (authEnabled || mcpAllowLan) && currentToken.isNotEmpty()
+                val clipVal = if (isSensitive) {
                     "URL: ${catalog.mcpEndpointUrl}\nAuthorization: Bearer $currentToken"
                 } else {
                     catalog.mcpEndpointUrl
                 }
+                val clip = ClipData.newPlainText("Ferrite MCP", clipVal)
+                if (isSensitive && Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                    clip.description.extras = android.os.PersistableBundle().apply {
+                        putBoolean(android.content.ClipDescription.EXTRA_IS_SENSITIVE, true)
+                    }
+                }
                 val cb = getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
-                cb?.setPrimaryClip(ClipData.newPlainText("Ferrite MCP", clipVal))
+                cb?.setPrimaryClip(clip)
                 Toast.makeText(this, "Copied MCP details", Toast.LENGTH_SHORT).show()
             }
             .setNegativeButton("Rotate Token") { _, _ ->

@@ -57,6 +57,7 @@ pub struct GtkApi {
     _gtk: SharedLib,
     pub g_timeout_add:
         unsafe extern "C" fn(c_uint, unsafe extern "C" fn(*mut c_void) -> c_int, *mut c_void) -> c_uint,
+    pub g_source_remove: unsafe extern "C" fn(c_uint) -> c_int,
     pub g_signal_connect_data: unsafe extern "C" fn(
         *mut c_void,
         *const c_char,
@@ -176,6 +177,7 @@ impl GtkApi {
 
                 Ok(Self {
                     g_timeout_add: glib.sym("g_timeout_add")?,
+                    g_source_remove: glib.sym("g_source_remove")?,
                     g_signal_connect_data: gobj.sym("g_signal_connect_data")?,
                     g_application_run: gio.sym("g_application_run")?,
                     g_object_unref: gobj.sym("g_object_unref")?,
@@ -607,6 +609,7 @@ struct LinuxGuiContext {
     subtitle_label: *mut GtkWidget,
     stats_label: *mut GtkWidget,
     now_label: *mut GtkWidget,
+    ui_tick_source_id: c_uint,
 }
 
 impl LinuxGuiContext {
@@ -881,6 +884,7 @@ pub fn run_linux_desktop_app() -> Result<(), String> {
         subtitle_label: ptr::null_mut(),
         stats_label: ptr::null_mut(),
         now_label: ptr::null_mut(),
+        ui_tick_source_id: 0,
     });
     ctx.player.set_hdr_preference(&settings.hdr_preference);
     ctx.player.set_decode_mode(&settings.decode_mode);
@@ -916,6 +920,11 @@ pub fn run_linux_desktop_app() -> Result<(), String> {
         );
 
         let status = (gtk.g_application_run)(app, 0, ptr::null_mut());
+        if ctx.ui_tick_source_id != 0 {
+            (gtk.g_source_remove)(ctx.ui_tick_source_id);
+            ctx.ui_tick_source_id = 0;
+        }
+        ctx.player.stop();
         set_linux_send_to_tv_enabled(&mut ctx, false);
         set_linux_mcp_enabled(&mut ctx, false);
         (gtk.g_object_unref)(app as *mut c_void);
@@ -1545,7 +1554,10 @@ unsafe extern "C" fn on_app_activate(app: *mut GtkApplication, user_data: *mut c
     refresh_all_lists(gtk, ctx);
     (gtk.gtk_window_present)(win);
 
-    (gtk.g_timeout_add)(250, on_ui_tick, user_data);
+    if ctx.ui_tick_source_id != 0 {
+        (gtk.g_source_remove)(ctx.ui_tick_source_id);
+    }
+    ctx.ui_tick_source_id = (gtk.g_timeout_add)(250, on_ui_tick, user_data);
 }
 
 unsafe fn set_status_label(gtk: &GtkApi, ctx: &LinuxGuiContext, msg: &str) {

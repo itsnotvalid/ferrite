@@ -859,6 +859,9 @@ pub fn validate_cloud_sync_url(raw: &str) -> Result<String, String> {
     if trimmed.is_empty() {
         return Err("Configure a WebDAV Cloud Sync URL in Settings".to_string());
     }
+    if trimmed.contains('#') {
+        return Err("Cloud Sync URL must not contain URL fragments".to_string());
+    }
     let parsed = crate::network::ParsedHttpUrl::parse(trimmed)?;
     let bare_host = parsed.host.trim_matches(['[', ']']).to_ascii_lowercase();
     let is_loopback = bare_host == "localhost"
@@ -867,10 +870,13 @@ pub fn validate_cloud_sync_url(raw: &str) -> Result<String, String> {
     if !parsed.is_https && !is_loopback {
         return Err("Cloud Sync URL must use https:// to protect credentials and settings".to_string());
     }
-    if trimmed.ends_with(".json") {
-        Ok(trimmed.to_string())
+    let canonical = parsed.canonical_url();
+    if canonical.ends_with(".json") {
+        Ok(canonical)
+    } else if canonical.contains('?') {
+        Ok(canonical)
     } else {
-        Ok(format!("{}/ferrite-sync.json", trimmed.trim_end_matches('/')))
+        Ok(format!("{}/ferrite-sync.json", canonical.trim_end_matches('/')))
     }
 }
 

@@ -270,6 +270,17 @@ pub fn discover_ferrite_peers(timeout_ms: u32) -> Vec<SendToTvPeer> {
     peers
 }
 
+const MAX_SEND_TO_TV_COMMANDS: usize = 256;
+
+fn push_bounded_command(commands: &Mutex<VecDeque<SendToTvCommand>>, cmd: SendToTvCommand) {
+    if let Ok(mut q) = commands.lock() {
+        while q.len() >= MAX_SEND_TO_TV_COMMANDS {
+            q.pop_front();
+        }
+        q.push_back(cmd);
+    }
+}
+
 /// Pushes a stream/media item, playlist, or backup payload directly to a target Ferrite TV peer.
 pub fn push_payload_to_tv(
     store: &CatalogStore,
@@ -277,12 +288,30 @@ pub fn push_payload_to_tv(
     payload_json: &str,
 ) -> Result<String, String> {
     let base = target_endpoint.trim().trim_end_matches('/');
-    let url = format!("{}/api/play-now", base);
+    let _parsed = crate::network::ParsedHttpUrl::parse(base)?;
     let policy = store.get_settings().map_err(|e| e.to_string())?.network_policy();
+    let mut headers = vec![("Content-Type".to_string(), "application/json".to_string())];
+    // Retrieve the peer's session CSRF token from its portal page so `/api/play-now` succeeds.
+    let portal_req = HttpRequestSpec {
+        method: "GET".to_string(),
+        url: format!("{}/", base),
+        headers: Vec::new(),
+        body: Vec::new(),
+        timeout_ms: 4_000,
+    };
+    if let Ok(portal_resp) = execute_http_request(&portal_req, &policy) {
+        if portal_resp.is_success() {
+            let html = portal_resp.text_utf8();
+            if let Some(tok) = extract_portal_csrf_token(&html) {
+                headers.push(("X-Ferrite-Csrf".to_string(), tok));
+            }
+        }
+    }
+    let url = format!("{}/api/play-now", base);
     let req = HttpRequestSpec {
         method: "POST".to_string(),
         url,
-        headers: vec![("Content-Type".to_string(), "application/json".to_string())],
+        headers,
         body: payload_json.as_bytes().to_vec(),
         timeout_ms: 8_000,
     };
@@ -291,6 +320,18 @@ pub fn push_payload_to_tv(
         return Err(format!("Target TV returned HTTP {}", resp.status));
     }
     Ok(resp.text_utf8())
+}
+
+fn extract_portal_csrf_token(html: &str) -> Option<String> {
+    let marker = "const CSRF_TOKEN='";
+    let start = html.find(marker)? + marker.len();
+    let end_rel = html[start..].find('\'')?;
+    let tok = html[start..start + end_rel].trim();
+    if tok.is_empty() || tok.contains(['\r', '\n', '\0']) {
+        None
+    } else {
+        Some(tok.to_string())
+    }
 }
 
 fn handle_client(
@@ -302,6 +343,7 @@ fn handle_client(
     csrf_token: &str,
 ) -> std::io::Result<()> {
     let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
     let mut header_buf = Vec::with_capacity(4096);
     let mut byte = [0u8; 1024];
     let mut header_end = None;
@@ -447,18 +489,35 @@ fn handle_client(
                         }
                     }
                     let title = obj.get("title").and_then(|v| v.as_str()).map(str::to_string);
-                    let subtitle_url = obj.get("subtitleUrl").and_then(|v| v.as_str()).map(str::to_string);
+                    let subtitle_url = obj
+                        .get("subtitleUrl")
+                        .and_then(|v| v.as_str())
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty());
+                    if let Some(ref su) = subtitle_url {
+                        let lower = su.to_ascii_lowercase();
+                        let allowed_sub = lower.starts_with("http://") || lower.starts_with("https://");
+                        if !allowed_sub || su.contains(['\r', '\n', '\0']) {
+                            return write_response(
+                                &mut stream,
+                                400,
+                                "application/json",
+                                br#"{"error":"invalid_subtitle_url"}"#,
+                            );
+                        }
+                    }
                     let position_ms = obj.get("positionMs").and_then(|v| v.as_flexible_i64()).unwrap_or(0);
-                    if let Ok(mut q) = commands.lock() {
-                        q.push_back(SendToTvCommand {
+                    push_bounded_command(
+                        &commands,
+                        SendToTvCommand {
                             kind: "play_url".to_string(),
                             url,
                             title,
                             subtitle_url,
                             position_ms,
                             message: Some("Received stream from Send to TV".to_string()),
-                        });
-                    }
+                        },
+                    );
                     return write_response(&mut stream, 200, "application/json", br#"{"ok":true}"#);
                 }
             }
@@ -470,16 +529,17 @@ fn handle_client(
                 s.import_playlist_text(None, "Send-to-TV Playlist", None, &txt).ok()
             });
             if res.is_some() {
-                if let Ok(mut q) = commands.lock() {
-                    q.push_back(SendToTvCommand {
+                push_bounded_command(
+                    &commands,
+                    SendToTvCommand {
                         kind: "reload_catalog".to_string(),
                         url: None,
                         title: None,
                         subtitle_url: None,
                         position_ms: 0,
                         message: Some("Playlist imported via Send to TV".to_string()),
-                    });
-                }
+                    },
+                );
                 write_response(&mut stream, 200, "application/json", br#"{"ok":true}"#)
             } else {
                 write_response(&mut stream, 500, "application/json", br#"{"error":"import_failed"}"#)
@@ -492,16 +552,17 @@ fn handle_client(
                 .ok()
                 .and_then(|mut s| s.import_backup_json(&txt, true).ok());
             if res.is_some() {
-                if let Ok(mut q) = commands.lock() {
-                    q.push_back(SendToTvCommand {
+                push_bounded_command(
+                    &commands,
+                    SendToTvCommand {
                         kind: "restore_backup".to_string(),
                         url: None,
                         title: None,
                         subtitle_url: None,
                         position_ms: 0,
                         message: Some("Backup restored via Web Portal".to_string()),
-                    });
-                }
+                    },
+                );
                 write_response(&mut stream, 200, "application/json", br#"{"ok":true}"#)
             } else {
                 write_response(&mut stream, 400, "application/json", br#"{"error":"invalid_backup"}"#)
@@ -534,46 +595,49 @@ fn handle_client(
                 if let Ok(mut s) = store.lock() {
                     let _ = s.import_playlist_text(None, &fname, None, &raw);
                 }
-                if let Ok(mut q) = commands.lock() {
-                    q.push_back(SendToTvCommand {
+                push_bounded_command(
+                    &commands,
+                    SendToTvCommand {
                         kind: "reload_catalog".to_string(),
                         url: None,
                         title: Some(fname),
                         subtitle_url: None,
                         position_ms: 0,
                         message: Some("Playlist uploaded".to_string()),
-                    });
-                }
+                    },
+                );
             } else if lower.ends_with(".ferritebackup.json") || lower.ends_with(".json") {
                 let raw = String::from_utf8_lossy(&body).to_string();
                 if let Ok(mut s) = store.lock() {
                     let _ = s.import_backup_json(&raw, true);
                 }
-                if let Ok(mut q) = commands.lock() {
-                    q.push_back(SendToTvCommand {
+                push_bounded_command(
+                    &commands,
+                    SendToTvCommand {
                         kind: "restore_backup".to_string(),
                         url: None,
                         title: Some(fname),
                         subtitle_url: None,
                         position_ms: 0,
                         message: Some("Backup imported".to_string()),
-                    });
-                }
+                    },
+                );
             } else {
                 let path_str = dest.to_string_lossy().to_string();
                 if let Ok(s) = store.lock() {
                     let _ = s.import_local_media_path(&path_str, Some(&fname));
                 }
-                if let Ok(mut q) = commands.lock() {
-                    q.push_back(SendToTvCommand {
+                push_bounded_command(
+                    &commands,
+                    SendToTvCommand {
                         kind: "reload_library".to_string(),
                         url: Some(path_str),
                         title: Some(fname),
                         subtitle_url: None,
                         position_ms: 0,
                         message: Some("Media file uploaded".to_string()),
-                    });
-                }
+                    },
+                );
             }
             write_response(&mut stream, 200, "application/json", br#"{"ok":true}"#)
         }

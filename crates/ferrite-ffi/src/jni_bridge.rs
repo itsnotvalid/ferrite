@@ -261,7 +261,7 @@ fn write_avcc_as_annex_b(avcc_hvcc: &[u8], out: &mut Vec<u8>) {
             avcc_hvcc[pos + 3],
         ]) as usize;
         pos += 4;
-        if nal_len == 0 || pos + nal_len > avcc_hvcc.len() {
+        if nal_len == 0 || nal_len > avcc_hvcc.len() - pos {
             break;
         }
         out.extend_from_slice(&[0x00, 0x00, 0x00, 0x01]);
@@ -285,20 +285,39 @@ fn serialize_pipeline_events(events: &[PipelineEvent], queue: &Mutex<VecDeque<Ve
 
                 if let Some(fmt) = &vf.new_format {
                     // Android MediaCodec CSD conventions:
-                    // - H.264 (`video/avc`): csd-0 = Annex-B SPS, csd-1 = Annex-B PPS
+                    // - H.264 (`video/avc`): csd-0 = Annex-B SPS(s), csd-1 = Annex-B PPS(s)
                     // - HEVC (`video/hevc` / `video/dolby-vision`): csd-0 = Annex-B VPS + SPS + PPS
                     // - AV1 (`video/av01`): csd-0 = raw SequenceHeaderOBU (no Annex-B start code!)
                     let mut csd0 = Vec::new();
                     let mut csd1 = Vec::new();
                     match vf.codec {
                         VideoCodec::H264 => {
-                            if let Some(sps) = fmt.parameter_sets.first() {
-                                csd0.extend_from_slice(&[0, 0, 0, 1]);
-                                csd0.extend_from_slice(sps);
+                            for ps in &fmt.parameter_sets {
+                                if let Some(&hdr) = ps.first() {
+                                    match hdr & 0x1F {
+                                        7 => {
+                                            csd0.extend_from_slice(&[0, 0, 0, 1]);
+                                            csd0.extend_from_slice(ps);
+                                        }
+                                        8 => {
+                                            csd1.extend_from_slice(&[0, 0, 0, 1]);
+                                            csd1.extend_from_slice(ps);
+                                        }
+                                        _ => {}
+                                    }
+                                }
                             }
-                            if let Some(pps) = fmt.parameter_sets.get(1) {
-                                csd1.extend_from_slice(&[0, 0, 0, 1]);
-                                csd1.extend_from_slice(pps);
+                            if csd0.is_empty() {
+                                if let Some(sps) = fmt.parameter_sets.first() {
+                                    csd0.extend_from_slice(&[0, 0, 0, 1]);
+                                    csd0.extend_from_slice(sps);
+                                }
+                            }
+                            if csd1.is_empty() {
+                                if let Some(pps) = fmt.parameter_sets.get(1) {
+                                    csd1.extend_from_slice(&[0, 0, 0, 1]);
+                                    csd1.extend_from_slice(pps);
+                                }
                             }
                         }
                         VideoCodec::Hevc => {
@@ -1397,10 +1416,18 @@ pub unsafe extern "C" fn Java_io_ngjames_ferrite_NativeBridge_nativeSessionStart
                     }
                     match sock.recv(&mut recv_buf) {
                         Ok(n) if n > 0 => {
-                            let events = session.push_udp_datagram(&recv_buf[..n]);
-                            let cues = session.drain_subtitles();
-                            serialize_pipeline_events(&events, &w_queue);
-                            serialize_subtitle_cues(&cues, &w_queue);
+                            let packet_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(
+                                || {
+                                    let events = session.push_udp_datagram(&recv_buf[..n]);
+                                    let cues = session.drain_subtitles();
+                                    serialize_pipeline_events(&events, &w_queue);
+                                    serialize_subtitle_cues(&cues, &w_queue);
+                                    events
+                                },
+                            ));
+                            let Ok(events) = packet_res else {
+                                continue;
+                            };
                             if let Ok(mut st) = w_stats.lock() {
                                 *st = snap_stats(&session);
                             }

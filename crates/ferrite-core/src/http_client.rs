@@ -361,10 +361,15 @@ pub(crate) fn build_curl_redirect_request(
 }
 
 fn write_private_curl_config(
+    target_url: &str,
     proxy_url: Option<&str>,
     headers: &[(String, String)],
 ) -> Result<CurlConfigGuard, String> {
     let mut cfg = String::new();
+    let escaped_url = escape_curl_config_value(target_url)?;
+    cfg.push_str("url = ");
+    cfg.push_str(&escaped_url);
+    cfg.push('\n');
     if let Some(p) = proxy_url {
         let escaped = escape_curl_config_value(p)?;
         cfg.push_str("proxy = ");
@@ -419,12 +424,11 @@ fn execute_via_system_curl(
         return Err("Too many HTTP redirects".to_string());
     }
     let trimmed_url = req.url.trim();
-    if !(trimmed_url.starts_with("http://") || trimmed_url.starts_with("https://"))
-        || trimmed_url.contains(['\r', '\n', '\0'])
-    {
+    if trimmed_url.contains(['\r', '\n', '\0']) {
         return Err("Unsupported or invalid HTTP(S) URL".to_string());
     }
     let current_parsed = ParsedHttpUrl::parse(trimmed_url)?;
+    let canonical_url = current_parsed.canonical_url();
     if req.method.contains(['\r', '\n', '\0', ' ', '\t']) {
         return Err("Invalid HTTP method".to_string());
     }
@@ -440,20 +444,17 @@ fn execute_via_system_curl(
     // curl connects directly to the pre-validated IP via `--resolve` rather than delegating DNS.
     let proxy_url = if opts.pinned_addrs.is_empty() {
         policy
-            .effective_proxy_for_url(trimmed_url, None)
+            .effective_proxy_for_url(&canonical_url, None)
             .map(|p| p.to_url_string())
     } else {
         None
     };
-    let cfg_guard = if proxy_url.is_some() || !req.headers.is_empty() {
-        Some(write_private_curl_config(proxy_url.as_deref(), &req.headers)?)
-    } else {
-        None
-    };
+    let cfg_guard = write_private_curl_config(&canonical_url, proxy_url.as_deref(), &req.headers)?;
 
     let mut cmd = Command::new(&curl_bin);
     cmd.args([
         "-sS",
+        "-g",
         "-i",
         "--http1.1",
         "--proto",
@@ -474,9 +475,7 @@ fn execute_via_system_curl(
         }
         _ => {}
     }
-    if let Some(ref cfg) = cfg_guard {
-        cmd.arg("-K").arg(&cfg.0);
-    }
+    cmd.arg("-K").arg(&cfg_guard.0);
     if !opts.pinned_addrs.is_empty() {
         cmd.args(["--noproxy", "*"]);
         for addr in &opts.pinned_addrs {
@@ -493,8 +492,6 @@ fn execute_via_system_curl(
     } else {
         cmd.stdin(Stdio::null());
     }
-    cmd.arg("--");
-    cmd.arg(trimmed_url);
     cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
 
     let mut child = cmd
@@ -682,15 +679,33 @@ fn decode_chunked_body(raw: &[u8]) -> Vec<u8> {
 
 fn resolve_redirect_url(base: &str, location: &str) -> String {
     let loc = location.trim();
-    if loc.starts_with("http://") || loc.starts_with("https://") {
+    if (loc.len() >= 7 && loc[..7].eq_ignore_ascii_case("http://"))
+        || (loc.len() >= 8 && loc[..8].eq_ignore_ascii_case("https://"))
+    {
         return loc.to_string();
     }
     if let Some((scheme, rest)) = base.split_once("://") {
-        let authority = rest.split('/').next().unwrap_or(rest);
-        if loc.starts_with('/') {
-            return format!("{}://{}{}", scheme, authority, loc);
+        let scheme_lower = scheme.to_ascii_lowercase();
+        if loc.starts_with("//") {
+            return format!("{}:{}", scheme_lower, loc);
         }
-        let base_dir = base.rsplit_once('/').map(|(d, _)| d).unwrap_or(base);
+        let authority = match rest.find(['/', '?', '#']) {
+            Some(idx) => &rest[..idx],
+            None => rest,
+        };
+        if loc.starts_with('/') {
+            return format!("{}://{}{}", scheme_lower, authority, loc);
+        }
+        let base_no_query = match base.find(['?', '#']) {
+            Some(idx) => &base[..idx],
+            None => base,
+        };
+        let scheme_end = scheme.len() + 3;
+        let base_dir = if let Some(rel_slash) = base_no_query[scheme_end..].rfind('/') {
+            &base_no_query[..scheme_end + rel_slash]
+        } else {
+            base_no_query
+        };
         return format!("{}/{}", base_dir, loc);
     }
     loc.to_string()
@@ -764,19 +779,25 @@ mod security_tests {
         assert!(escape_curl_config_value("http://proxy:8080\r\nurl = file:///etc/passwd").is_err());
         assert!(escape_curl_config_value("Bearer tok\0en").is_err());
         assert!(
-            write_private_curl_config(Some("http://127.0.0.1:8080\noutput = /tmp/evil"), &[])
-                .is_err()
+            write_private_curl_config(
+                "https://example.com/feed",
+                Some("http://127.0.0.1:8080\noutput = /tmp/evil"),
+                &[]
+            )
+            .is_err()
         );
     }
 
     #[test]
     fn curl_config_creates_private_unpredictable_file() {
         let guard = write_private_curl_config(
+            "https://example.com/feed?token=topsecret",
             Some("http://127.0.0.1:8080"),
             &[("Authorization".to_string(), "Bearer secret".to_string())],
         )
         .unwrap();
         let content = std::fs::read_to_string(&guard.0).unwrap();
+        assert!(content.contains("url = \"https://example.com/feed?token=topsecret\""));
         assert!(content.contains("proxy = \"http://127.0.0.1:8080\""));
         assert!(content.contains("header = \"Authorization: Bearer secret\""));
         #[cfg(unix)]

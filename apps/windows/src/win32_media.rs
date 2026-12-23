@@ -693,6 +693,9 @@ fn pre_resolve_hls_url(
             }
         }
     } else {
+        if is_unsafe_windows_unc_or_remote_file(raw_url) {
+            return raw_url.to_string();
+        }
         let local_p = raw_url.strip_prefix("file:///").unwrap_or(raw_url);
         if let Ok(text) = std::fs::read_to_string(local_p) {
             if let HlsManifest::Master(vars) = parse_hls_manifest(raw_url, &text) {
@@ -720,6 +723,30 @@ fn pre_resolve_hls_url(
         }
     }
     raw_url.to_string()
+}
+
+/// Returns `true` if `raw` is a Windows UNC/SMB share (`\\host\share`, `//host/share`),
+/// extended UNC/device path (`\\?\UNC\...`, `\\.\...`), or remote `file://host/...` URI
+/// that could trigger outbound NTLMv2 credential coercion on Windows.
+pub(crate) fn is_unsafe_windows_unc_or_remote_file(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.starts_with(r"\\") || trimmed.starts_with("//") || trimmed.starts_with(r"\?") {
+        return true;
+    }
+    if trimmed.len() >= 7 && trimmed[..7].eq_ignore_ascii_case("file://") {
+        let rest = &trimmed[7..];
+        if let Some(after_slash) = rest.strip_prefix('/') {
+            return after_slash.starts_with('/') || after_slash.starts_with('\\');
+        }
+        if let Some(after_local) = rest
+            .strip_prefix("localhost/")
+            .or_else(|| rest.strip_prefix("LOCALHOST/"))
+        {
+            return after_local.starts_with('/') || after_local.starts_with('\\');
+        }
+        return true;
+    }
+    false
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -777,8 +804,8 @@ fn run_windows_hybrid_worker(
     let target_hwnd = hwnd_arc.lock().ok().and_then(|v| *v);
 
     let primary_route = &routes[preferred_idx.min(routes.len().saturating_sub(1))];
-    // Reject SMB/UNC paths (`\\host\share`) to prevent NTLMv2 credential coercion from remote playlists/Send-to-TV.
-    if primary_route.url.starts_with(r"\\") || primary_route.url.starts_with("//") {
+    // Reject SMB/UNC and remote file:// paths to prevent NTLMv2 credential coercion.
+    if is_unsafe_windows_unc_or_remote_file(&primary_route.url) {
         if let Ok(mut h) = hud_arc.lock() {
             h.status_banner = Some("Blocked unsafe UNC network path".to_string());
         }
@@ -1069,6 +1096,12 @@ fn run_windows_single_route(
     native_controls: &Arc<NativePlaybackControls>,
     hud_arc: &Arc<Mutex<WinPlaybackHud>>,
 ) -> bool {
+    if is_unsafe_windows_unc_or_remote_file(url) {
+        if let Ok(mut h) = hud_arc.lock() {
+            h.status_banner = Some("Blocked unsafe UNC network path".to_string());
+        }
+        return false;
+    }
     let start_instant = Instant::now();
     let engine_pref = engine_pref_arc
         .lock()
@@ -1754,3 +1787,25 @@ fn apply_mpv_stats_to_hud(
         h.active_subtitle.clear();
     }
 }
+
+#[cfg(test)]
+mod unc_security_tests {
+    use super::is_unsafe_windows_unc_or_remote_file;
+
+    #[test]
+    fn blocks_unc_device_and_remote_file_uris_while_allowing_local_files() {
+        assert!(is_unsafe_windows_unc_or_remote_file(r"\\attacker.com\share\clip.mp4"));
+        assert!(is_unsafe_windows_unc_or_remote_file(r"  \\attacker.com\share\clip.mp4"));
+        assert!(is_unsafe_windows_unc_or_remote_file("//attacker.com/share/clip.mp4"));
+        assert!(is_unsafe_windows_unc_or_remote_file(r"\\?\UNC\attacker.com\share\clip.mp4"));
+        assert!(is_unsafe_windows_unc_or_remote_file(r"\?\UNC\attacker.com\share\clip.mp4"));
+        assert!(is_unsafe_windows_unc_or_remote_file("file://attacker.com/share/clip.mp4"));
+        assert!(is_unsafe_windows_unc_or_remote_file(r"file:///\\attacker.com\share\clip.mp4"));
+        assert!(is_unsafe_windows_unc_or_remote_file("file:////attacker.com/share/clip.mp4"));
+
+        assert!(!is_unsafe_windows_unc_or_remote_file(r"C:\Users\demo\video.mp4"));
+        assert!(!is_unsafe_windows_unc_or_remote_file("file:///C:/Users/demo/video.mp4"));
+        assert!(!is_unsafe_windows_unc_or_remote_file("https://cdn.example.com/live.m3u8"));
+    }
+}
+

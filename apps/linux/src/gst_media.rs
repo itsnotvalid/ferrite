@@ -1028,11 +1028,11 @@ unsafe fn build_rust_appsrc_graph(
     };
 
     let asrc_head =
-        " appsrc name=asrc is-live=false do-timestamp=false block=true max-bytes=4194304 format=time ! queue max-size-buffers=0 max-size-bytes=0 max-size-time=8000000000";
+        " appsrc name=asrc is-live=false do-timestamp=false block=false max-bytes=4194304 format=time ! queue max-size-buffers=0 max-size-bytes=0 max-size-time=8000000000";
     let audio_branch: String = match a_codec {
         Some(ac) if passthrough_audio && ac.supports_iec61937_passthrough() => {
             format!(
-                " appsrc name=asrc is-live=false do-timestamp=false block=true max-bytes=4194304 format=time caps=\"audio/x-iec958\" ! queue max-size-buffers=0 max-size-bytes=0 max-size-time=8000000000 ! autoaudiosink"
+                " appsrc name=asrc is-live=false do-timestamp=false block=false max-bytes=4194304 format=time caps=\"audio/x-iec958\" ! queue max-size-buffers=0 max-size-bytes=0 max-size-time=8000000000 ! autoaudiosink"
             )
         }
         Some(AudioCodec::Ac4) => String::new(),
@@ -1087,7 +1087,7 @@ unsafe fn build_rust_appsrc_graph(
             let sr = lpcm_rate.max(48_000);
             let ch = lpcm_channels.max(2);
             format!(
-                " appsrc name=asrc is-live=false do-timestamp=false block=true max-bytes=4194304 format=time caps=\"audio/x-opus,channel-mapping-family=(int)0,rate=(int){},channels=(int){}\" ! queue max-size-buffers=0 max-size-bytes=0 max-size-time=8000000000 ! decodebin ! audioconvert ! audioresample ! autoaudiosink",
+                " appsrc name=asrc is-live=false do-timestamp=false block=false max-bytes=4194304 format=time caps=\"audio/x-opus,channel-mapping-family=(int)0,rate=(int){},channels=(int){}\" ! queue max-size-buffers=0 max-size-bytes=0 max-size-time=8000000000 ! decodebin ! audioconvert ! audioresample ! autoaudiosink",
                 sr, ch
             )
         }
@@ -1095,7 +1095,7 @@ unsafe fn build_rust_appsrc_graph(
             let sr = lpcm_rate.max(8_000);
             let ch = lpcm_channels.max(1);
             format!(
-                " appsrc name=asrc is-live=false do-timestamp=false block=true max-bytes=4194304 format=time caps=\"audio/x-raw,format=(string)S16LE,layout=(string)interleaved,rate=(int){},channels=(int){}\" ! queue max-size-buffers=0 max-size-bytes=0 max-size-time=8000000000 ! audioconvert ! audioresample ! autoaudiosink",
+                " appsrc name=asrc is-live=false do-timestamp=false block=false max-bytes=4194304 format=time caps=\"audio/x-raw,format=(string)S16LE,layout=(string)interleaved,rate=(int){},channels=(int){}\" ! queue max-size-buffers=0 max-size-bytes=0 max-size-time=8000000000 ! audioconvert ! audioresample ! autoaudiosink",
                 sr, ch
             )
         }
@@ -1109,7 +1109,7 @@ unsafe fn build_rust_appsrc_graph(
     };
 
     let launch_desc = format!(
-        "appsrc name=vsrc is-live=false do-timestamp=false block=true max-bytes=16777216 format=time ! queue max-size-buffers=0 max-size-bytes=0 max-size-time=8000000000 ! {} ! {} ! videoconvert ! {}{}",
+        "appsrc name=vsrc is-live=false do-timestamp=false block=false max-bytes=16777216 format=time ! queue max-size-buffers=0 max-size-bytes=0 max-size-time=8000000000 ! {} ! {} ! videoconvert ! {}{}",
         parser, dec_elem, vsink, audio_branch
     );
     let launch_c = CString::new(launch_desc).unwrap();
@@ -1763,7 +1763,16 @@ fn run_single_route_attempt(
     if is_local_file || (engine_pref_str == "native" && playbin_blocked.is_none()) {
         let resolved_target = if is_local_file {
             if url.starts_with('/') {
-                format!("file://{}", url)
+                let mut enc = String::with_capacity(url.len() + 16);
+                enc.push_str("file://");
+                for &b in url.as_bytes() {
+                    if b.is_ascii_alphanumeric() || matches!(b, b'/' | b'-' | b'_' | b'.' | b'~') {
+                        enc.push(b as char);
+                    } else {
+                        enc.push_str(&format!("%{:02X}", b));
+                    }
+                }
+                enc
             } else {
                 url.to_string()
             }

@@ -52,6 +52,9 @@ const CURLINFO_RESPONSE_CODE: c_int = 0x200000 + 2;
 
 pub const DEFAULT_LINUX_UA: &str = "Ferrite/0.2 (X11; Linux x86_64)";
 
+const CURL_GLOBAL_DEFAULT: c_long = 3;
+const CURLOPT_FAILONERROR: c_int = 45;
+
 pub struct CurlApi {
     _lib: SharedLib,
     curl_version: unsafe extern "C" fn() -> *const c_char,
@@ -71,6 +74,9 @@ impl CurlApi {
         CURL_API
             .get_or_init(|| unsafe {
                 let lib = SharedLib::open_any(&["libcurl.so.4", "libcurl-gnutls.so.4", "libcurl.so"])?;
+                if let Ok(global_init) = lib.sym::<unsafe extern "C" fn(c_long) -> c_int>("curl_global_init") {
+                    let _ = global_init(CURL_GLOBAL_DEFAULT);
+                }
                 Ok(Self {
                     curl_version: lib.sym("curl_version")?,
                     curl_easy_init: lib.sym("curl_easy_init")?,
@@ -342,6 +348,7 @@ where
         );
         (api.curl_easy_setopt)(easy, CURLOPT_SSL_VERIFYPEER, 1 as c_long);
         (api.curl_easy_setopt)(easy, CURLOPT_SSL_VERIFYHOST, 2 as c_long);
+        (api.curl_easy_setopt)(easy, CURLOPT_FAILONERROR, 1 as c_long);
         (api.curl_easy_setopt)(easy, CURLOPT_FOLLOWLOCATION, 1 as c_long);
         (api.curl_easy_setopt)(easy, CURLOPT_MAXREDIRS, 5 as c_long);
         (api.curl_easy_setopt)(easy, CURLOPT_NOSIGNAL, 1 as c_long);

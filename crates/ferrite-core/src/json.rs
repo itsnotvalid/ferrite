@@ -137,8 +137,8 @@ impl JsonValue {
         match self {
             Self::Int(i) => Some(*i as f64),
             Self::UInt(u) => Some(*u as f64),
-            Self::Number(n) => Some(*n),
-            Self::Str(s) => s.trim().parse::<f64>().ok(),
+            Self::Number(n) if n.is_finite() => Some(*n),
+            Self::Str(s) => s.trim().parse::<f64>().ok().filter(|v| v.is_finite()),
             _ => None,
         }
     }

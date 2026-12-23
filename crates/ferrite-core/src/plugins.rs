@@ -389,20 +389,42 @@ pub fn is_blocked_webhook_ip(ip: std::net::IpAddr) -> bool {
     match ip {
         std::net::IpAddr::V4(v4) => {
             let oct = v4.octets();
-            let is_cgnat = oct[0] == 100 && (oct[1] & 0b1100_0000) == 64;
+            let is_this_network = oct[0] == 0; // 0.0.0.0/8 ("this host on this network")
+            let is_cgnat = oct[0] == 100 && (oct[1] & 0b1100_0000) == 64; // 100.64.0.0/10
+            let is_benchmark = oct[0] == 198 && (oct[1] == 18 || oct[1] == 19); // 198.18.0.0/15
             v4.is_loopback()
                 || v4.is_private()
                 || v4.is_link_local()
                 || v4.is_unspecified()
                 || v4.is_broadcast()
                 || v4.is_multicast()
+                || is_this_network
                 || is_cgnat
+                || is_benchmark
         }
         std::net::IpAddr::V6(v6) => {
-            if let Some(mapped_v4) = v6.to_ipv4_mapped() {
-                return is_blocked_webhook_ip(std::net::IpAddr::V4(mapped_v4));
+            // `to_ipv4()` handles both IPv4-mapped (::ffff:a.b.c.d) and deprecated IPv4-compatible (::a.b.c.d).
+            if let Some(embedded_v4) = v6.to_ipv4() {
+                return is_blocked_webhook_ip(std::net::IpAddr::V4(embedded_v4));
             }
-            let seg0 = v6.segments()[0];
+            let seg = v6.segments();
+            // NAT64 well-known prefix 64:ff9b::/96 embeds an IPv4 address in the low 32 bits.
+            if seg[0] == 0x0064
+                && seg[1] == 0xff9b
+                && seg[2] == 0
+                && seg[3] == 0
+                && seg[4] == 0
+                && seg[5] == 0
+            {
+                let v4 = std::net::Ipv4Addr::new(
+                    (seg[6] >> 8) as u8,
+                    (seg[6] & 0xff) as u8,
+                    (seg[7] >> 8) as u8,
+                    (seg[7] & 0xff) as u8,
+                );
+                return is_blocked_webhook_ip(std::net::IpAddr::V4(v4));
+            }
+            let seg0 = seg[0];
             let is_link_local = (seg0 & 0xffc0) == 0xfe80;
             let is_ula = (seg0 & 0xfe00) == 0xfc00;
             v6.is_loopback()
@@ -420,7 +442,13 @@ pub fn resolve_and_validate_plugin_webhook_target(
     url: &str,
 ) -> Result<Vec<std::net::SocketAddr>, String> {
     use std::net::{SocketAddr, ToSocketAddrs};
+    if url.contains('#') {
+        return Err("Plugin webhook URL must not contain URL fragments".to_string());
+    }
     let parsed = crate::network::ParsedHttpUrl::parse(url)?;
+    if parsed.has_userinfo() {
+        return Err("Plugin webhook URL must not contain embedded userinfo credentials".to_string());
+    }
     let bare_host = parsed.host.trim_matches(['[', ']']).to_ascii_lowercase();
     if bare_host.is_empty()
         || bare_host == "localhost"
