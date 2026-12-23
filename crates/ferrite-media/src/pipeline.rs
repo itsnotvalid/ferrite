@@ -203,6 +203,7 @@ enum ExternalAudioMode {
 ///   followed by raw ADTS AAC, AC-3, E-AC-3, MP2/MP3, or LOAS/LATM)
 struct ExternalAudioState {
     mode: ExternalAudioMode,
+    awaiting_audio: bool,
     probe_prefix: Vec<u8>,
     ts_demuxer: MpegTsDemuxer,
     audio_framer: BroadcastAudioFramer,
@@ -217,6 +218,7 @@ impl ExternalAudioState {
     fn new() -> Self {
         Self {
             mode: ExternalAudioMode::Undecided,
+            awaiting_audio: false,
             probe_prefix: Vec::new(),
             ts_demuxer: MpegTsDemuxer::new(),
             audio_framer: BroadcastAudioFramer::new(),
@@ -230,6 +232,9 @@ impl ExternalAudioState {
         let Some(demux) = Fmp4Demuxer::from_init(bytes) else {
             return false;
         };
+        if !demux.has_audio() {
+            return false;
+        }
         self.mode = ExternalAudioMode::Fmp4(demux);
         self.probe_prefix.clear();
         self.packed_buf.clear();
@@ -237,31 +242,32 @@ impl ExternalAudioState {
     }
 
     fn notify_segment_boundary(&mut self, discontinuity: bool) {
+        self.awaiting_audio = true;
         self.ts_demuxer.notify_segment_boundary(discontinuity);
         self.packed_buf.clear();
+        self.probe_prefix.clear();
+        if let ExternalAudioMode::Fmp4(ref mut fmp4) = self.mode {
+            fmp4.notify_segment_boundary(discontinuity);
+        }
         if discontinuity {
-            self.probe_prefix.clear();
-            if let ExternalAudioMode::Fmp4(ref mut fmp4) = self.mode {
-                fmp4.notify_discontinuity();
-            }
             self.audio_framer.reset();
             self.packed_pts_initialized = false;
         }
     }
 
-    fn push_chunk(&mut self, chunk: &[u8]) -> Vec<NormalizedAudioFrame> {
-        let mut frames = Vec::new();
-        if chunk.is_empty() {
-            return frames;
-        }
-
+    fn push_chunk(&mut self, chunk: &[u8], eof: bool) -> Vec<PipelineEvent> {
+        // Allow the full TS sync scan, including a prefix and four sync bytes at the widest stride.
+        const PROBE_BYTES: usize = 2048 + 3 * 204;
         let buffered;
         let data = if matches!(self.mode, ExternalAudioMode::Undecided)
-            && (!self.probe_prefix.is_empty() || chunk.len() < 16)
+            && (!self.probe_prefix.is_empty() || chunk.len() < PROBE_BYTES)
         {
             self.probe_prefix.extend_from_slice(chunk);
-            if self.probe_prefix.len() < 16 {
-                return frames;
+            if !eof && self.probe_prefix.len() < PROBE_BYTES
+                && !looks_like_fmp4(&self.probe_prefix)
+                && !(self.probe_prefix.len() >= 188 && self.probe_prefix[0] == 0x47)
+            {
+                return Vec::new();
             }
             buffered = std::mem::take(&mut self.probe_prefix);
             buffered.as_slice()
@@ -269,72 +275,46 @@ impl ExternalAudioState {
             chunk
         };
 
-        if matches!(self.mode, ExternalAudioMode::Undecided) {
-            if looks_like_fmp4(data) {
-                self.mode = ExternalAudioMode::Fmp4(Fmp4Demuxer::new());
+        if matches!(self.mode, ExternalAudioMode::Undecided) && !data.is_empty() {
+            self.mode = if looks_like_fmp4(data) {
+                ExternalAudioMode::Fmp4(Fmp4Demuxer::new())
             } else if crate::probe::detect_mpeg_ts_sync(data).is_some()
                 || (data.len() >= 188 && data[0] == 0x47)
             {
-                self.mode = ExternalAudioMode::MpegTs;
+                ExternalAudioMode::MpegTs
             } else {
-                self.mode = ExternalAudioMode::PackedAudio;
-            }
+                ExternalAudioMode::PackedAudio
+            };
         }
 
+        let mut frames = Vec::new();
         match self.mode {
             ExternalAudioMode::Fmp4(ref mut fmp4) => {
-                for ev in fmp4.push_bytes(data) {
-                    if let PipelineEvent::AudioFrame(af) = ev {
-                        frames.push(af);
-                    }
+                let mut events = fmp4.push_bytes(data);
+                events.retain(|event| !matches!(event, PipelineEvent::VideoFrame(_)));
+                if eof {
+                    fmp4.finish_segment();
                 }
+                return events;
             }
             ExternalAudioMode::MpegTs => {
-                let demuxed = self.ts_demuxer.push_bytes(data);
-                self.consume_ts_audio(demuxed, &mut frames);
-            }
-            ExternalAudioMode::PackedAudio | ExternalAudioMode::Undecided => {
-                let remaining = Self::MAX_PACKED_SEGMENT_BYTES.saturating_sub(self.packed_buf.len());
-                if remaining > 0 {
-                    let take = remaining.min(data.len());
-                    self.packed_buf.extend_from_slice(&data[..take]);
+                let mut packets = self.ts_demuxer.push_bytes(data);
+                if eof {
+                    packets.extend(self.ts_demuxer.flush());
                 }
-            }
-        }
-        frames
-    }
-
-    fn flush(&mut self) -> Vec<NormalizedAudioFrame> {
-        let mut frames = Vec::new();
-        if matches!(self.mode, ExternalAudioMode::Undecided) && !self.probe_prefix.is_empty() {
-            let prefix = std::mem::take(&mut self.probe_prefix);
-            if looks_like_fmp4(&prefix) {
-                self.mode = ExternalAudioMode::Fmp4(Fmp4Demuxer::new());
-                frames.extend(self.push_chunk(&prefix));
-            } else if crate::probe::detect_mpeg_ts_sync(&prefix).is_some() {
-                self.mode = ExternalAudioMode::MpegTs;
-                frames.extend(self.push_chunk(&prefix));
-            } else {
-                self.mode = ExternalAudioMode::PackedAudio;
-                self.packed_buf.extend_from_slice(&prefix);
-            }
-        }
-
-        match self.mode {
-            ExternalAudioMode::Fmp4(_) => {}
-            ExternalAudioMode::MpegTs => {
-                let demuxed = self.ts_demuxer.flush();
-                self.consume_ts_audio(demuxed, &mut frames);
+                self.consume_ts_audio(packets, &mut frames);
             }
             ExternalAudioMode::PackedAudio => {
-                if !self.packed_buf.is_empty() {
+                let remaining = Self::MAX_PACKED_SEGMENT_BYTES.saturating_sub(self.packed_buf.len());
+                self.packed_buf.extend_from_slice(&data[..remaining.min(data.len())]);
+                if eof && !self.packed_buf.is_empty() {
                     let raw = std::mem::take(&mut self.packed_buf);
                     self.decode_packed_audio_segment(&raw, &mut frames);
                 }
             }
             ExternalAudioMode::Undecided => {}
         }
-        frames
+        frames.into_iter().map(PipelineEvent::AudioFrame).collect()
     }
 
     fn consume_ts_audio(
@@ -697,11 +677,11 @@ impl TsMediaSession {
 
     pub fn notify_segment_boundary(&mut self, discontinuity: bool) {
         self.demuxer.notify_segment_boundary(discontinuity);
+        self.probe_prefix.clear();
+        if let ActiveDemuxMode::Fmp4(ref mut fmp4) = self.mode {
+            fmp4.notify_segment_boundary(discontinuity);
+        }
         if discontinuity {
-            self.probe_prefix.clear();
-            if let ActiveDemuxMode::Fmp4(ref mut fmp4) = self.mode {
-                fmp4.notify_discontinuity();
-            }
             if let Some(ref mut vn) = self.video_norm {
                 vn.reset_on_discontinuity();
             }
@@ -743,24 +723,29 @@ impl TsMediaSession {
             return Vec::new();
         }
         self.bytes_received += chunk.len() as u64;
-        let frames = self.external_audio.push_chunk(chunk);
-        self.wrap_external_audio_frames(frames)
+        self.process_external_audio(chunk, false)
     }
 
     /// Flushes any buffered audio frames at the end of an external HLS audio segment.
     pub fn flush_external_audio(&mut self) -> Vec<PipelineEvent> {
-        let frames = self.external_audio.flush();
-        self.wrap_external_audio_frames(frames)
+        self.process_external_audio(&[], true)
     }
 
-    fn wrap_external_audio_frames(&mut self, frames: Vec<NormalizedAudioFrame>) -> Vec<PipelineEvent> {
-        let mut events = Vec::with_capacity(frames.len());
-        for af in frames {
-            if let Some(ref fmt) = af.new_format {
-                self.last_audio_format = Some(fmt.clone());
+    fn process_external_audio(&mut self, chunk: &[u8], eof: bool) -> Vec<PipelineEvent> {
+        let mut events = self.external_audio.push_chunk(chunk, eof);
+        if eof && self.external_audio.awaiting_audio && events.is_empty() {
+            events.push(PipelineEvent::FallbackToNativePlayer(FallbackReason::UnknownFormat));
+        }
+        if !events.is_empty() {
+            self.external_audio.awaiting_audio = false;
+        }
+        for event in &events {
+            if let PipelineEvent::AudioFrame(af) = event {
+                if let Some(ref fmt) = af.new_format {
+                    self.last_audio_format = Some(fmt.clone());
+                }
+                self.audio_frames_emitted += 1;
             }
-            self.audio_frames_emitted += 1;
-            events.push(PipelineEvent::AudioFrame(af));
         }
         events
     }
@@ -882,6 +867,9 @@ impl TsMediaSession {
     }
 
     pub fn flush(&mut self) -> Vec<PipelineEvent> {
+        if let ActiveDemuxMode::Fmp4(ref mut fmp4) = self.mode {
+            fmp4.finish_segment();
+        }
         let mut events = Vec::new();
         for ordered_ts in self.rtp_reorder.flush() {
             let demuxed = self.demuxer.push_bytes(&ordered_ts);

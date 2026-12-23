@@ -2311,7 +2311,6 @@ fn run_single_route_attempt(
             let mut audio_manifest_url: Option<String> = None;
             let mut hls_sub_uris: Vec<(usize, String)> = Vec::new();
             let mut fetched_init_map: Option<String> = None;
-            let mut fetched_audio_init_map: Option<String> = None;
             let mut fetched_vtt_segs: HashSet<String> = HashSet::new();
 
             while !stop.load(Ordering::Relaxed) {
@@ -2358,6 +2357,10 @@ fn run_single_route_attempt(
                                     cur_cap,
                                     HdrPreference::from_code(&pref_code),
                                 ) {
+                                    if best.requires_audio_fallback() {
+                                        fallback_reason = Some("hls_external_audio".into());
+                                        break;
+                                    }
                                     audio_manifest_url = best.audio_uri.clone();
                                     manifest_url = best.uri.clone();
                                     continue;
@@ -2389,46 +2392,18 @@ fn run_single_route_attempt(
                                     }
                                 }
                                 if let Some(ref aud_url) = audio_manifest_url {
-                                    if let Ok(aud_bytes) = http_get_bytes_with_policy(
+                                    let result = audio_tracker.ingest_external_audio(
                                         aud_url,
-                                        user_agent,
-                                        referer,
-                                        12_000,
-                                        policy,
-                                        Some(router),
-                                    ) {
-                                        let aud_txt = String::from_utf8_lossy(&aud_bytes);
-                                        if let HlsManifest::Media(aud_media) =
-                                            parse_hls_manifest(aud_url, &aud_txt)
-                                        {
-                                            if audio_tracker.ingest_playlist(&aud_media).is_ok() {
-                                                if let Some(aud_map) = &aud_media.init_map_uri {
-                                                    if fetched_audio_init_map.as_ref()
-                                                        != Some(aud_map)
-                                                    {
-                                                        if let Ok(init_b) =
-                                                            http_get_bytes_with_policy(
-                                                                aud_map,
-                                                                user_agent,
-                                                                referer,
-                                                                12_000,
-                                                                policy,
-                                                                Some(router),
-                                                            )
-                                                        {
-                                                            if session
-                                                                .set_external_audio_fmp4_init(
-                                                                    &init_b,
-                                                                )
-                                                            {
-                                                                fetched_audio_init_map =
-                                                                    Some(aud_map.clone());
-                                                            }
-                                                        }
-                                                    }
-                                                }
-                                            }
-                                        }
+                                        &mut session,
+                                        |uri| {
+                                            http_get_bytes_with_policy(
+                                                uri, user_agent, referer, 12_000, policy, Some(router),
+                                            )
+                                        },
+                                    );
+                                    if result.is_err() {
+                                        fallback_reason = Some("hls_external_audio".into());
+                                        break;
                                     }
                                 }
                                 if media.is_endlist {
@@ -2519,12 +2494,14 @@ fn run_single_route_attempt(
                                         {
                                             break;
                                         }
-                                        if aseg_res.is_ok() {
-                                            let fl = session.flush_external_audio();
-                                            if let Some(fb) = handle_events(&fl, &mut session) {
-                                                fallback_reason = Some(fb);
-                                                break;
-                                            }
+                                        if aseg_res.is_err() {
+                                            fallback_reason = Some("hls_external_audio".into());
+                                            break;
+                                        }
+                                        let fl = session.flush_external_audio();
+                                        if let Some(fb) = handle_events(&fl, &mut session) {
+                                            fallback_reason = Some(fb);
+                                            break;
                                         }
                                     }
                                 }
@@ -2712,7 +2689,7 @@ fn run_single_route_attempt(
                         pb,
                         bin_name,
                         false,
-                        start_time,
+                        Instant::now(),
                         stop,
                         paused,
                         play_speed_arc,
@@ -2720,12 +2697,11 @@ fn run_single_route_attempt(
                         rel_seek_slot,
                         hud_arc,
                     );
-                    if ok {
-                        stream_succeeded = true;
-                    }
                     (api.gst_element_set_state)(pb, GST_STATE_NULL);
                     (api.gst_object_unref)(pb as *mut c_void);
+                    return ok;
                 }
+                return false;
             }
         }
     }

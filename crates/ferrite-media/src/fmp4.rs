@@ -146,12 +146,33 @@ impl Fmp4Demuxer {
         (!demux.tracks.is_empty()).then_some(demux)
     }
 
-    /// Resets fragment state on HLS discontinuity while preserving `moov` track configs
-    /// (unless a new `moov` init segment arrives and replaces them).
-    pub fn notify_discontinuity(&mut self) {
+    pub(crate) fn has_audio(&self) -> bool {
+        self.tracks.values().any(|track| matches!(track.kind, TrackKind::Audio { .. }))
+    }
+
+    // A size-zero mdat ends at the segment EOF, even when the next segment shares its timeline.
+    pub(crate) fn finish_segment(&mut self) {
+        if self.active_mdat.as_ref().is_some_and(|m| m.total_len == usize::MAX && m.had_samples && m.next_sample_idx == m.samples.len()) {
+            self.fragments_processed = self.fragments_processed.saturating_add(1);
+        }
         self.pending_moof = None;
         self.active_mdat = None;
         self.buf.clear();
+    }
+
+    pub(crate) fn notify_segment_boundary(&mut self, discontinuity: bool) {
+        if discontinuity {
+            self.notify_discontinuity();
+        } else {
+            // An interrupted download may have skipped the previous segment's flush.
+            self.finish_segment();
+        }
+    }
+
+    /// Resets fragment state on HLS discontinuity while preserving `moov` track configs
+    /// (unless a new `moov` init segment arrives and replaces them).
+    pub fn notify_discontinuity(&mut self) {
+        self.finish_segment();
         for tr in self.tracks.values_mut() {
             tr.last_end_dts = 0;
         }

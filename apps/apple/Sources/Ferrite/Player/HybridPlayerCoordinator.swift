@@ -944,6 +944,12 @@ public final class HybridPlayerCoordinator: Identifiable {
                 return
             }
         }
+        if diagnostics.activeEngine == .rustSampleBuffer {
+            watchdogTask?.cancel()
+            systemTelemetryTask?.cancel()
+            rustEngine.stop()
+            diagnostics.activeEngine = .idle
+        }
         isLoading = false
         isPlaying = false
         errorMessage = message
@@ -1039,11 +1045,9 @@ extension HybridPlayerCoordinator: RustSampleBufferEngineDelegate {
         }
     }
 
-    nonisolated public func rustEngineRequiresFallback(reason: String) {
-        Task { @MainActor in
-            guard self.diagnostics.activeEngine == .rustSampleBuffer else { return }
-            self.fallbackFromRustToAVPlayer(reason: reason)
-        }
+    public func rustEngineRequiresFallback(reason: String) {
+        guard diagnostics.activeEngine == .rustSampleBuffer else { return }
+        fallbackFromRustToAVPlayer(reason: reason)
     }
 
     nonisolated public func rustEngineDidFail(message: String) {

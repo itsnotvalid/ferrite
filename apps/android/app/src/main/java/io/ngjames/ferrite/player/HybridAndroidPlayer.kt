@@ -479,7 +479,9 @@ class HybridAndroidPlayer(private val context: Context) : FerriteCodecEngine.Lis
         if (isPlaying) exoPlayer?.play() else exoPlayer?.pause()
     }
 
-    fun stop() {
+    fun stop() = stopPlayback(null)
+
+    private fun stopPlayback(error: String?) {
         playGeneration++
         mainHandler.removeCallbacks(watchdogRunnable)
         mainHandler.removeCallbacks(liveStatsRunnable)
@@ -492,7 +494,7 @@ class HybridAndroidPlayer(private val context: Context) : FerriteCodecEngine.Lis
         startupMillisSnapshot = null
         discoveredExoHeights = emptyList()
         stats = PlaybackStats()
-        onStateChanged?.invoke(stats, null)
+        onStateChanged?.invoke(stats, error)
     }
 
     fun release() {
@@ -763,11 +765,16 @@ class HybridAndroidPlayer(private val context: Context) : FerriteCodecEngine.Lis
                 triedRouteIndices.add(candidateIdx)
                 activeRouteIdx = candidateIdx
                 val r = routes[candidateIdx]
+                playGeneration++
                 startUrl(r.url, r.userAgent, r.referer)
                 return
             }
         }
-        onStateChanged?.invoke(stats, errorMsg)
+        if (stats.engineName.startsWith("RUST")) {
+            stopPlayback(errorMsg)
+        } else {
+            onStateChanged?.invoke(stats, errorMsg)
+        }
     }
 
     private fun reportRouteOutcome(url: String, success: Boolean, latencyMs: Long) {

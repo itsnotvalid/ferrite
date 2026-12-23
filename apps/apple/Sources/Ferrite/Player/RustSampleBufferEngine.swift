@@ -33,7 +33,7 @@ public protocol RustSampleBufferEngineDelegate: AnyObject {
         stats: FerriteDemuxStats
     )
     func rustEngineDidDiscoverHlsVariants(_ variants: [HlsVariantOption])
-    func rustEngineRequiresFallback(reason: String)
+    @MainActor func rustEngineRequiresFallback(reason: String)
     func rustEngineDidFail(message: String)
 }
 
@@ -818,10 +818,7 @@ public final class RustSampleBufferEngine: NSObject {
                     let effectiveManifestURL = mResp.url ?? currentManifestURL
                     currentManifestURL = effectiveManifestURL
                     guard let mText = String(data: mData, encoding: .utf8) else {
-                        let stillCurrent = self.mediaQueue.sync { self.sessionGeneration == gen }
-                        if stillCurrent && !Task.isCancelled {
-                            self.notifyFallback("invalid_hls_utf8")
-                        }
+                        if !Task.isCancelled { self.notifyFallback("invalid_hls_utf8", generation: gen) }
                         return
                     }
 
@@ -902,7 +899,11 @@ public final class RustSampleBufferEngine: NSObject {
                     )
 
                     if action.kind == "variant", let variantURI = action.uri, let nextURL = URL(string: variantURI) {
-                        if let audioURI = action.audioUri, !audioURI.isEmpty, let audioURL = URL(string: audioURI) {
+                        if let audioURI = action.audioUri {
+                            guard let audioURL = URL(string: audioURI) else {
+                                if !Task.isCancelled { self.notifyFallback("hls_external_audio", generation: gen) }
+                                return
+                            }
                             self.mediaQueue.async { [weak self] in
                                 guard let self, self.sessionGeneration == gen else { return }
                                 self.startHlsExternalAudioFetcherLocked(
@@ -919,10 +920,7 @@ public final class RustSampleBufferEngine: NSObject {
                     }
 
                     if action.kind == "fallback" {
-                        let stillCurrent = self.mediaQueue.sync { self.sessionGeneration == gen }
-                        if stillCurrent && !Task.isCancelled {
-                            self.notifyFallback(action.reason ?? "hls_fallback")
-                        }
+                        if !Task.isCancelled { self.notifyFallback(action.reason ?? "hls_fallback", generation: gen) }
                         return
                     }
 
@@ -936,8 +934,7 @@ public final class RustSampleBufferEngine: NSObject {
 
                     if let mapURI = action.initMapUri, mapURI != fetchedInitMapURI {
                         guard let mapURL = URL(string: mapURI) else {
-                            let stillCurrent = self.mediaQueue.sync { self.sessionGeneration == gen }
-                            if stillCurrent && !Task.isCancelled { self.notifyFallback("fmp4_hls") }
+                            if !Task.isCancelled { self.notifyFallback("fmp4_hls", generation: gen) }
                             return
                         }
                         var mapReq = URLRequest(url: mapURL)
@@ -946,8 +943,7 @@ public final class RustSampleBufferEngine: NSObject {
                         if Task.isCancelled { return }
                         guard let http = mapResp as? HTTPURLResponse,
                               (200..<300).contains(http.statusCode), !mapBytes.isEmpty else {
-                            let stillCurrent = self.mediaQueue.sync { self.sessionGeneration == gen }
-                            if stillCurrent && !Task.isCancelled { self.notifyFallback("fmp4_hls") }
+                            if !Task.isCancelled { self.notifyFallback("fmp4_hls", generation: gen) }
                             return
                         }
                         let ready = self.mediaQueue.sync {
@@ -959,8 +955,7 @@ public final class RustSampleBufferEngine: NSObject {
                             }
                         }
                         guard ready else {
-                            let stillCurrent = self.mediaQueue.sync { self.sessionGeneration == gen }
-                            if stillCurrent && !Task.isCancelled { self.notifyFallback("fmp4_hls") }
+                            if !Task.isCancelled { self.notifyFallback("fmp4_hls", generation: gen) }
                             return
                         }
                         fetchedInitMapURI = mapURI
@@ -1076,6 +1071,12 @@ public final class RustSampleBufferEngine: NSObject {
         hlsExternalAudioTask?.cancel()
         let gen = sessionGeneration
         hlsExternalAudioTask = Task.detached(priority: .userInitiated) { [weak self] in
+            var failure: String? = "hls_external_audio"
+            defer {
+                if let failure, !Task.isCancelled {
+                    self?.notifyFallback(failure, generation: gen)
+                }
+            }
             guard let audioHls = ferrite_hls_session_new(3) else { return }
             defer { ferrite_hls_session_free(audioHls) }
 
@@ -1100,10 +1101,11 @@ public final class RustSampleBufferEngine: NSObject {
                         try await Task.sleep(nanoseconds: 400_000_000)
                         continue
                     }
-                    consecutiveErrors = 0
                     let effectiveURL = mResp.url ?? currentAudioURL
                     currentAudioURL = effectiveURL
-                    guard let mText = String(data: mData, encoding: .utf8) else { return }
+                    guard let mText = String(data: mData, encoding: .utf8),
+                          mText.trimmingCharacters(in: .whitespacesAndNewlines.union(CharacterSet(charactersIn: "\u{FEFF}"))).hasPrefix("#EXTM3U")
+                    else { return }
 
                     let rawPtr = effectiveURL.absoluteString.withCString { uCStr in
                         mText.withCString { tCStr in
@@ -1115,13 +1117,11 @@ public final class RustSampleBufferEngine: NSObject {
                     ferrite_string_free(rawPtr)
 
                     let action = try JSONDecoder().decode(HlsIngestResponse.self, from: Data(jsonStr.utf8))
-                    if action.kind == "variant", let vURI = action.uri, let nextURL = URL(string: vURI) {
-                        currentAudioURL = nextURL
-                        continue
-                    }
-                    if action.kind == "fallback" {
+                    guard action.kind == "segments" else {
+                        failure = action.reason ?? "hls_external_audio"
                         return
                     }
+                    consecutiveErrors = 0
 
                     let targetDur = max(0.5, action.targetDuration ?? 2.0)
                     let isVod = (action.isEndlist == true)
@@ -1130,7 +1130,8 @@ public final class RustSampleBufferEngine: NSObject {
                         guard let mapURL = URL(string: mapURI) else { return }
                         var mapReq = URLRequest(url: mapURL)
                         Self.applyCustomHeaders(&mapReq, userAgent: userAgent, referer: referer)
-                        let (mapBytes, mapResp) = try await client.fetchData(for: mapReq)
+                        // Ingestion already consumed the segment list. A re-poll cannot recover it.
+                        guard let (mapBytes, mapResp) = try? await client.fetchData(for: mapReq) else { return }
                         if Task.isCancelled { return }
                         guard let http = mapResp as? HTTPURLResponse,
                               (200..<300).contains(http.statusCode), !mapBytes.isEmpty else {
@@ -1157,7 +1158,7 @@ public final class RustSampleBufferEngine: NSObject {
                         if Task.isCancelled { return }
                         await self.waitForAudioBufferHeadroom(highWaterMs: highWaterMs)
                         if Task.isCancelled { return }
-                        guard let segURL = URL(string: seg.uri) else { continue }
+                        guard let segURL = URL(string: seg.uri) else { return }
 
                         var segReq = URLRequest(url: segURL)
                         Self.applyCustomHeaders(&segReq, userAgent: userAgent, referer: referer)
@@ -1165,11 +1166,10 @@ public final class RustSampleBufferEngine: NSObject {
                         do {
                             (chunkStream, segResp) = try await client.streamChunks(for: segReq)
                         } catch {
-                            if Task.isCancelled { return }
-                            continue
+                            return
                         }
                         if let http = segResp as? HTTPURLResponse, !(200..<300).contains(http.statusCode) {
-                            continue
+                            return
                         }
                         if Task.isCancelled { return }
 
@@ -1189,30 +1189,30 @@ public final class RustSampleBufferEngine: NSObject {
                                 if dataChunk.isEmpty { continue }
                                 let pushed: Bool = self.mediaQueue.sync {
                                     guard self.sessionGeneration == gen, let h = self.sessionHandle else { return false }
-                                    dataChunk.withUnsafeBytes { rawBuf in
-                                        if let base = rawBuf.bindMemory(to: UInt8.self).baseAddress {
-                                            _ = ferrite_media_session_push_external_audio(h, base, rawBuf.count)
-                                        }
+                                    return dataChunk.withUnsafeBytes { rawBuf in
+                                        ferrite_media_session_push_external_audio(
+                                            h, rawBuf.bindMemory(to: UInt8.self).baseAddress, rawBuf.count
+                                        ) == 0
                                     }
-                                    return true
                                 }
                                 if !pushed { return }
                             }
                         } catch {
-                            if Task.isCancelled { return }
-                            continue
+                            return
                         }
 
                         if Task.isCancelled { return }
                         let flushed: Bool = self.mediaQueue.sync {
                             guard self.sessionGeneration == gen, let h = self.sessionHandle else { return false }
-                            _ = ferrite_media_session_flush_external_audio(h)
-                            return true
+                            return ferrite_media_session_flush_external_audio(h) == 0
                         }
                         if !flushed { return }
                     }
 
-                    if isVod { return }
+                    if isVod {
+                        failure = nil
+                        return
+                    }
 
                     let elapsed = CACurrentMediaTime() - pollStartedAt
                     let minPollPeriod = segments.isEmpty
@@ -2106,9 +2106,12 @@ public final class RustSampleBufferEngine: NSObject {
         }
     }
 
-    fileprivate func notifyFallback(_ reason: String) {
+    fileprivate func notifyFallback(_ reason: String, generation: UInt64? = nil) {
+        let expected = generation ?? (isOnMediaQueue ? sessionGeneration : nil)
         DispatchQueue.main.async { [weak self] in
-            self?.delegate?.rustEngineRequiresFallback(reason: reason)
+            guard let self else { return }
+            if let expected, !self.mediaQueue.sync(execute: { self.sessionGeneration == expected }) { return }
+            self.delegate?.rustEngineRequiresFallback(reason: reason)
         }
     }
 

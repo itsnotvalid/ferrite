@@ -146,7 +146,7 @@ class FerriteCodecEngine(private val appContext: Context) {
     private val fetchedVttUrls = HashSet<String>()
 
     private var networkThread: Thread? = null
-    private var hlsAudioThread: Thread? = null
+    @Volatile private var hlsAudioThread: Thread? = null
     private var decoderThread: Thread? = null
     private var multicastLock: WifiManager.MulticastLock? = null
 
@@ -387,6 +387,7 @@ class FerriteCodecEngine(private val appContext: Context) {
         } else {
             Thread({
                 try { netT?.join(10_000) } catch (_: InterruptedException) {}
+                audT?.join()
                 try { decT?.join(10_000) } catch (_: InterruptedException) {}
                 releaseSnapshot()
             }, "ferrite-teardown-reaper").start()
@@ -403,7 +404,7 @@ class FerriteCodecEngine(private val appContext: Context) {
         networkThread = Thread({
             try {
                 if (routeMode == NativeBridge.ROUTE_RUST_HLS) {
-                    runHlsLoop(urlStr, userAgent, referer)
+                    runHlsLoop(urlStr, userAgent, referer, expectedHandle)
                 } else {
                     runContinuousHttpPush(urlStr, userAgent, referer, expectedHandle)
                 }
@@ -462,7 +463,7 @@ class FerriteCodecEngine(private val appContext: Context) {
                 val resolvedUrl = conn.url?.toString() ?: urlStr
                 conn.disconnect()
                 isHlsStream = true
-                runHlsLoop(resolvedUrl, userAgent, referer)
+                runHlsLoop(resolvedUrl, userAgent, referer, expectedHandle)
                 return
             }
 
@@ -487,7 +488,7 @@ class FerriteCodecEngine(private val appContext: Context) {
         }
     }
 
-    private fun runHlsLoop(initialManifestUrl: String, userAgent: String?, referer: String?) {
+    private fun runHlsLoop(initialManifestUrl: String, userAgent: String?, referer: String?, expectedHandle: Long) {
         val hlsHandle = NativeBridge.nativeHlsCreate(3)
         if (hlsHandle == 0L) return
         try {
@@ -496,6 +497,7 @@ class FerriteCodecEngine(private val appContext: Context) {
             while (running.get() && !Thread.currentThread().isInterrupted) {
                 val pollStartNs = System.nanoTime()
                 val (effectiveUrl, rawBytes) = fetchWithFinalUrl(manifestUrl, userAgent, referer)
+                if (!running.get() || sessionHandle != expectedHandle || Thread.currentThread().isInterrupted) return
                 manifestUrl = effectiveUrl
                 val mText = String(rawBytes, Charsets.UTF_8)
 
@@ -554,7 +556,7 @@ class FerriteCodecEngine(private val appContext: Context) {
                     "variant" -> {
                         val audioUri = action.optString("audioUri", "").takeIf { it.isNotBlank() && it != "null" }
                         if (audioUri != null) {
-                            startHlsExternalAudioLoop(audioUri, userAgent, referer)
+                            startHlsExternalAudioLoop(audioUri, userAgent, referer, expectedHandle)
                         }
                         manifestUrl = action.getString("uri")
                         continue
@@ -623,13 +625,17 @@ class FerriteCodecEngine(private val appContext: Context) {
         }
     }
 
-    private fun startHlsExternalAudioLoop(audioUrl: String, userAgent: String?, referer: String?) {
-        val expectedHandle = sessionHandle
-        if (expectedHandle == 0L || !running.get()) return
+    private fun startHlsExternalAudioLoop(audioUrl: String, userAgent: String?, referer: String?, expectedHandle: Long) {
+        if (!running.get() || sessionHandle != expectedHandle || Thread.currentThread().isInterrupted) return
         hlsAudioThread?.interrupt()
         val t = Thread({
+            fun fallback(reason: String = "hls_external_audio") {
+                if (running.get() && sessionHandle == expectedHandle && hlsAudioThread === Thread.currentThread()) {
+                    listener?.onFallbackRequired(reason)
+                }
+            }
             val audioHls = NativeBridge.nativeHlsCreate(3)
-            if (audioHls == 0L) return@Thread
+            if (audioHls == 0L) return@Thread fallback()
             try {
                 var currentAudioUrl = audioUrl
                 var fetchedAudioInitMapUri: String? = null
@@ -646,21 +652,18 @@ class FerriteCodecEngine(private val appContext: Context) {
                         return@Thread
                     } catch (_: Exception) {
                         consecutiveErrors += 1
-                        if (consecutiveErrors >= 4) return@Thread
+                        if (consecutiveErrors >= 4) return@Thread fallback()
                         try { Thread.sleep(400L) } catch (_: InterruptedException) { return@Thread }
                         continue
                     }
                     if (!running.get() || sessionHandle != expectedHandle) return@Thread
 
+                    if (!mText.trimStart('\uFEFF').trimStart().startsWith("#EXTM3U")) return@Thread fallback()
                     val action = JSONObject(
                         NativeBridge.nativeHlsIngestJson(audioHls, currentAudioUrl, mText, 0L)
                     )
                     when (action.optString("kind")) {
-                        "variant" -> {
-                            currentAudioUrl = action.getString("uri")
-                            continue
-                        }
-                        "fallback" -> return@Thread
+                        "fallback" -> return@Thread fallback(action.optString("reason", "hls_external_audio"))
                         "segments" -> {
                             val targetDur = action.optDouble("targetDuration", 2.0).coerceAtLeast(0.5)
                             val isVod = action.optBoolean("isEndlist")
@@ -674,7 +677,7 @@ class FerriteCodecEngine(private val appContext: Context) {
                                 if (!running.get() || Thread.currentThread().isInterrupted || sessionHandle != expectedHandle) return@Thread
                                 if (initBytes == null || initBytes.isEmpty() ||
                                     NativeBridge.nativeSessionSetExternalAudioFmp4Init(expectedHandle, initBytes) != 0) {
-                                    return@Thread
+                                    return@Thread fallback("fmp4_hls")
                                 }
                                 fetchedAudioInitMapUri = initMapUri
                             }
@@ -706,10 +709,11 @@ class FerriteCodecEngine(private val appContext: Context) {
                                 try { Thread.sleep(remainingMs) } catch (_: InterruptedException) { return@Thread }
                             }
                         }
+                        else -> return@Thread fallback()
                     }
                 }
-            } catch (_: Throwable) {
-                // Clean exit when session stops or audio rendition terminates
+            } catch (_: Exception) {
+                fallback()
             } finally {
                 NativeBridge.nativeHlsDestroy(audioHls)
             }
@@ -737,8 +741,8 @@ class FerriteCodecEngine(private val appContext: Context) {
         activeAudioHttpConn = conn
         try {
             val code = conn.responseCode
-            if (code !in 200..299) return
-            if (sessionHandle != expectedHandle) return
+            check(code in 200..299)
+            if (sessionHandle != expectedHandle || !running.get() || Thread.currentThread().isInterrupted) return
             NativeBridge.nativeSessionNotifyExternalAudioSegment(expectedHandle, discontinuity)
             val buf = ByteArray(32 * 1024)
             conn.inputStream.use { input ->
@@ -746,15 +750,13 @@ class FerriteCodecEngine(private val appContext: Context) {
                     val n = input.read(buf)
                     if (n <= 0) break
                     if (sessionHandle == expectedHandle) {
-                        NativeBridge.nativeSessionPushExternalAudio(expectedHandle, buf, 0, n)
+                        check(NativeBridge.nativeSessionPushExternalAudio(expectedHandle, buf, 0, n) == 0)
                     }
                 }
             }
-            if (sessionHandle == expectedHandle) {
-                NativeBridge.nativeSessionFlushExternalAudio(expectedHandle)
+            if (sessionHandle == expectedHandle && running.get() && !Thread.currentThread().isInterrupted) {
+                check(NativeBridge.nativeSessionFlushExternalAudio(expectedHandle) == 0)
             }
-        } catch (_: Exception) {
-            // Skip failed audio segment without aborting playback
         } finally {
             if (activeAudioHttpConn === conn) activeAudioHttpConn = null
             conn.disconnect()

@@ -331,6 +331,14 @@ int main(void) {
     assert(strstr(split_var, "\"hasExternalAudio\":true") != NULL);
     assert(strstr(split_var, "hls_external_audio") == NULL);
     ferrite_string_free(split_var);
+    const char *mixed_hls =
+        "#EXTM3U\n"
+        "#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"aud\",NAME=\"English\",DEFAULT=YES,URI=\"audio.m3u8\"\n"
+        "#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"aud\",NAME=\"French\"\n"
+        "#EXT-X-STREAM-INF:BANDWIDTH=4500000,AUDIO=\"aud\"\nvideo.m3u8\n";
+    char *mixed = ferrite_hls_session_ingest_json(hls, media_url, mixed_hls, 0);
+    assert(mixed && strstr(mixed, "\"reason\":\"hls_external_audio\"") && !strstr(mixed, "video.m3u8"));
+    ferrite_string_free(mixed);
     ferrite_hls_session_free(hls);
 
     // 3. Phase 3: HTTP-FLV Push Session -> Zero-Copy Audio Callbacks + External HLS Audio + Format Stats + Subtitles

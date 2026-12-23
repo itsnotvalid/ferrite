@@ -41,13 +41,18 @@ pub struct HlsVariant {
     pub audio_channels: Option<u8>,
     /// Optional `#EXT-X-STREAM-INF` `AUDIO="..."` rendition group identifier.
     pub audio_group: Option<String>,
-    /// Resolved external audio playlist URI when `AUDIO="..."` references a separate `#EXT-X-MEDIA:TYPE=AUDIO` URI.
+    /// Separate audio playlist when the video has no embedded audio.
     pub audio_uri: Option<String>,
-    /// True when this variant references an external `#EXT-X-MEDIA:TYPE=AUDIO` playlist URI.
+    /// The preferred audio rendition is external, including mixed groups.
     pub has_external_audio: bool,
 }
 
 impl HlsVariant {
+    /// A native player must select the external track instead of mixing it with embedded audio.
+    pub fn requires_audio_fallback(&self) -> bool {
+        self.has_external_audio && self.audio_uri.is_none()
+    }
+
     pub fn is_dolby_vision(&self) -> bool {
         let check = |s: &str| {
             let l = s.to_ascii_lowercase();
@@ -223,7 +228,7 @@ pub fn parse_hls_manifest(base_url: &str, text: &str) -> HlsManifest {
         .any(|l| l.trim_start().starts_with("#EXT-X-STREAM-INF:"));
 
     if is_master {
-        let audio_renditions = parse_hls_audio_renditions(base_url, body);
+        let audio_renditions = audio_renditions(base_url, body);
         let mut variants = Vec::new();
         let mut pending_inf: Option<&str> = None;
 
@@ -288,12 +293,16 @@ pub fn parse_hls_manifest(base_url: &str, text: &str) -> HlsManifest {
                     audio_renditions
                         .iter()
                         .enumerate()
-                        .filter(|(_, r)| r.group_id == group_id && !r.uri.is_empty())
+                        .filter(|(_, r)| r.group_id == group_id)
                         .max_by_key(|(idx, r)| (r.is_default, r.autoselect, std::cmp::Reverse(*idx)))
                         .map(|(_, r)| r)
                 });
-                let audio_uri = chosen_audio.map(|r| r.uri.clone());
-                let has_external_audio = audio_uri.is_some();
+                let has_external_audio = chosen_audio.is_some_and(|r| !r.uri.is_empty());
+                let audio_uri = chosen_audio
+                    .filter(|r| has_external_audio && !audio_renditions.iter().any(|other| {
+                        other.group_id == r.group_id && other.uri.is_empty()
+                    }))
+                    .map(|r| r.uri.clone());
                 if audio_channels.is_none() {
                     audio_channels = chosen_audio.and_then(|r| r.channels);
                 }
@@ -632,6 +641,9 @@ impl HlsLiveTracker {
             return Err(reason);
         }
         if media.segments.is_empty() {
+            if media.is_endlist && self.highest_queued_seq.is_none() {
+                return Err(FallbackReason::UnknownFormat);
+            }
             return Ok(());
         }
         if self.highest_queued_seq.is_none() {
@@ -667,6 +679,34 @@ impl HlsLiveTracker {
             self.pending.push_back(seg.clone());
         }
         Ok(())
+    }
+
+    /// The desktop players must accept the audio map before queueing any of its segments.
+    pub fn ingest_external_audio(
+        &mut self,
+        url: &str,
+        session: &mut crate::TsMediaSession,
+        mut fetch: impl FnMut(&str) -> Result<Vec<u8>, String>,
+    ) -> Result<(), String> {
+        let bytes = fetch(url)?;
+        let text = std::str::from_utf8(&bytes).map_err(|_| "invalid_audio_playlist")?;
+        if !text.trim_start_matches('\u{feff}').trim_start().starts_with("#EXTM3U") {
+            return Err("invalid_audio_playlist".into());
+        }
+        let HlsManifest::Media(media) = parse_hls_manifest(url, text) else {
+            return Err("invalid_audio_playlist".into());
+        };
+        if let Some(reason) = media.fallback_reason() {
+            return Err(reason.as_code_str().into());
+        }
+        if self.highest_queued_seq.is_none() {
+            if let Some(map) = &media.init_map_uri {
+                if !session.set_external_audio_fmp4_init(&fetch(map)?) {
+                    return Err("fmp4_hls".into());
+                }
+            }
+        }
+        self.ingest_playlist(&media).map_err(|r| r.as_code_str().into())
     }
 
     pub fn pop_next_segment(&mut self) -> Option<HlsSegment> {
@@ -823,10 +863,16 @@ pub struct HlsAudioRendition {
 
 /// Extracts `#EXT-X-MEDIA:TYPE=AUDIO` renditions with external `URI`s from an HLS Master Multivariant manifest.
 pub fn parse_hls_audio_renditions(base_url: &str, text: &str) -> Vec<HlsAudioRendition> {
+    let mut renditions = audio_renditions(base_url, text);
+    renditions.retain(|r| !r.uri.is_empty());
+    renditions
+}
+
+fn audio_renditions(base_url: &str, text: &str) -> Vec<HlsAudioRendition> {
     let mut out = Vec::new();
     let body = text.strip_prefix('\u{feff}').unwrap_or(text);
 
-    for raw in body.lines() {
+    'rendition: for raw in body.lines() {
         let line = raw.trim();
         let Some(attrs) = line.strip_prefix("#EXT-X-MEDIA:") else {
             continue;
@@ -858,35 +904,32 @@ pub fn parse_hls_audio_renditions(base_url: &str, text: &str) -> Vec<HlsAudioRen
                 "DEFAULT" => is_default = unquoted.eq_ignore_ascii_case("YES"),
                 "AUTOSELECT" => autoselect = unquoted.eq_ignore_ascii_case("YES"),
                 "URI" => {
-                    if !unquoted.is_empty() {
-                        let resolved = resolve_relative_url(base_url, unquoted);
-                        if !resolved.is_empty() {
-                            uri = Some(resolved);
-                        }
+                    if unquoted.is_empty() {
+                        continue 'rendition;
                     }
+                    let resolved = resolve_relative_url(base_url, unquoted);
+                    if resolved.is_empty() {
+                        continue 'rendition;
+                    }
+                    uri = Some(resolved);
                 }
                 _ => {}
             }
         }
 
         if is_audio && !group_id.is_empty() {
-            if let Some(u) = uri {
-                if name.is_empty() {
-                    name = language
-                        .as_deref()
-                        .unwrap_or("Audio")
-                        .to_ascii_uppercase();
-                }
-                out.push(HlsAudioRendition {
-                    group_id,
-                    name,
-                    language,
-                    channels,
-                    is_default,
-                    autoselect,
-                    uri: u,
-                });
+            if name.is_empty() {
+                name = language.as_deref().unwrap_or("Audio").to_ascii_uppercase();
             }
+            out.push(HlsAudioRendition {
+                group_id,
+                name,
+                language,
+                channels,
+                is_default,
+                autoselect,
+                uri: uri.unwrap_or_default(),
+            });
         }
     }
 

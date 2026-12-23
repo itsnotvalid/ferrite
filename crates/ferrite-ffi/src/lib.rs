@@ -1441,6 +1441,9 @@ fn hls_variant_json(best: Option<&ferrite_media::HlsVariant>) -> String {
     let Some(best) = best else {
         return r#"{"kind":"fallback","reason":"empty_master"}"#.to_string();
     };
+    if best.requires_audio_fallback() {
+        return r#"{"kind":"fallback","reason":"hls_external_audio"}"#.to_string();
+    }
     let mut out = String::from("{\"kind\":\"variant\",\"uri\":");
     push_json_str(&mut out, &best.uri);
     out.push_str(",\"bandwidth\":");

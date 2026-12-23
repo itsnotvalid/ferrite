@@ -1446,7 +1446,6 @@ fn run_windows_single_route(
             let mut tracker = HlsLiveTracker::new(3);
             let mut audio_tracker = HlsLiveTracker::new(3);
             let mut fetched_init_map: Option<String> = None;
-            let mut fetched_audio_init_map: Option<String> = None;
             let mut manifest_url = url.to_string();
             let mut audio_manifest_url: Option<String> = None;
             let mut hls_sub_uris: Vec<(usize, String)> = Vec::new();
@@ -1497,6 +1496,10 @@ fn run_windows_single_route(
                                     cur_max_h,
                                     HdrPreference::from_code(&pref_code),
                                 ) {
+                                    if best.requires_audio_fallback() {
+                                        fallback_reason = Some("hls_external_audio".into());
+                                        break;
+                                    }
                                     audio_manifest_url = best.audio_uri.clone();
                                     manifest_url = best.uri.clone();
                                     continue;
@@ -1530,46 +1533,19 @@ fn run_windows_single_route(
                                     }
                                 }
                                 if let Some(ref aud_url) = audio_manifest_url {
-                                    if let Ok((_, aud_bytes)) = http_get_bytes_with_policy(
+                                    let result = audio_tracker.ingest_external_audio(
                                         aud_url,
-                                        user_agent,
-                                        referer,
-                                        12_000,
-                                        policy,
-                                        Some(router),
-                                    ) {
-                                        let aud_txt = String::from_utf8_lossy(&aud_bytes);
-                                        if let HlsManifest::Media(aud_media) =
-                                            parse_hls_manifest(aud_url, &aud_txt)
-                                        {
-                                            if audio_tracker.ingest_playlist(&aud_media).is_ok() {
-                                                if let Some(aud_map) = &aud_media.init_map_uri {
-                                                    if fetched_audio_init_map.as_ref()
-                                                        != Some(aud_map)
-                                                    {
-                                                        if let Ok((_, init_b)) =
-                                                            http_get_bytes_with_policy(
-                                                                aud_map,
-                                                                user_agent,
-                                                                referer,
-                                                                12_000,
-                                                                policy,
-                                                                Some(router),
-                                                            )
-                                                        {
-                                                            if session
-                                                                .set_external_audio_fmp4_init(
-                                                                    &init_b,
-                                                                )
-                                                            {
-                                                                fetched_audio_init_map =
-                                                                    Some(aud_map.clone());
-                                                            }
-                                                        }
-                                                    }
-                                                }
-                                            }
-                                        }
+                                        &mut session,
+                                        |uri| {
+                                            http_get_bytes_with_policy(
+                                                uri, user_agent, referer, 12_000, policy, Some(router),
+                                            )
+                                            .map(|(_, bytes)| bytes)
+                                        },
+                                    );
+                                    if result.is_err() {
+                                        fallback_reason = Some("hls_external_audio".into());
+                                        break;
                                     }
                                 }
                                 let mut downloaded_any = false;
@@ -1647,12 +1623,14 @@ fn run_windows_single_route(
                                         {
                                             break;
                                         }
-                                        if aseg_res.is_ok() {
-                                            let fl = session.flush_external_audio();
-                                            if let Some(fb) = process_events(&fl, &mut session) {
-                                                fallback_reason = Some(fb);
-                                                break;
-                                            }
+                                        if aseg_res.is_err() {
+                                            fallback_reason = Some("hls_external_audio".into());
+                                            break;
+                                        }
+                                        let fl = session.flush_external_audio();
+                                        if let Some(fb) = process_events(&fl, &mut session) {
+                                            fallback_reason = Some(fb);
+                                            break;
                                         }
                                     }
                                 }

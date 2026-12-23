@@ -747,6 +747,25 @@ class CatalogRepository(context: Context) : Closeable {
             }
         }
 
+        internal fun readLocalPlaylist(input: java.io.InputStream?): String? {
+            val stream = input ?: throw java.io.IOException("Cannot open document")
+            return stream.buffered().use {
+                val prefix = ByteArray(64)
+                it.mark(prefix.size)
+                var count = 0
+                while (count < prefix.size) {
+                    val n = it.read(prefix, count, prefix.size - count)
+                    if (n <= 0) break
+                    count += n
+                }
+                if (count == 0) throw java.io.IOException("Empty document")
+                val header = String(prefix, 0, count, Charsets.UTF_8).trimStart('\uFEFF').trimStart()
+                if (!header.startsWith("#EXTM3U", ignoreCase = true)) return@use null
+                it.reset()
+                String(readBoundedResponse(it), Charsets.UTF_8)
+            }
+        }
+
         internal fun readBoundedResponse(inp: java.io.InputStream): ByteArray {
             val maxBytes = 32 * 1024 * 1024
             val out = java.io.ByteArrayOutputStream()

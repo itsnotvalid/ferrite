@@ -330,6 +330,19 @@ mod tests {
         assert_eq!(afmt.sample_rate, 48_000);
         assert_eq!(afmt.channels, 2);
         assert_eq!(afmt.magic_cookie, vec![0x11, 0x90]);
+
+        for prefix in [0, 4] {
+            let mut data = vec![0; prefix];
+            data.extend_from_slice(&stream);
+            for split in [1, 16, 64, 187, 188, 376, data.len()] {
+                let mut external = TsMediaSession::new("https://example.com/live.m3u8", 600.0);
+                external.notify_external_audio_segment(false);
+                let mut audio = external.push_external_audio_chunk(&data[..split]);
+                audio.extend(external.push_external_audio_chunk(&data[split..]));
+                audio.extend(external.flush_external_audio());
+                assert_eq!(audio, [PipelineEvent::AudioFrame(af0.clone())], "split {split}");
+            }
+        }
     }
 
     #[test]

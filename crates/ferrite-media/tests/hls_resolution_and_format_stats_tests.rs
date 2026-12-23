@@ -577,6 +577,77 @@ fn fmp4_streams_samples_progressively_before_mdat_completes_and_preserves_dts_wi
         })
         .collect();
     assert_eq!(pts2, vec![99_000]);
+
+    let mut next = TsMediaSession::new("https://example.com/live.m3u8", 500.0);
+    assert!(next.set_fmp4_init(&init_seg));
+    let start = frag1.len() - mdat1.len();
+    frag1[start..start + 4].fill(0);
+    for chunk in frag1.chunks(8192) {
+        next.push_chunk(chunk);
+    }
+    assert_eq!(next.video_frames_emitted(), 3);
+    next.flush();
+    next.notify_segment_boundary(false);
+    assert_eq!(next.push_chunk(&frag2), evs2);
+    next.notify_segment_boundary(false);
+    next.push_chunk(&frag1[..frag1.len() - 1]);
+    next.notify_segment_boundary(false);
+    assert_eq!(next.push_chunk(&frag2), evs2);
+}
+
+#[test]
+fn mixed_audio_groups_honor_the_default_without_combining_tracks() {
+    let url = "https://example.com/master.m3u8";
+    for external in [false, true] {
+        let master = format!(r#"#EXTM3U
+#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="a",NAME="French",URI="fr.m3u8",DEFAULT={},AUTOSELECT=YES
+#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="a",NAME="English",DEFAULT={},AUTOSELECT=YES
+#EXT-X-STREAM-INF:BANDWIDTH=900000,AUDIO="a"
+video.m3u8"#, if external { "YES" } else { "NO" }, if external { "NO" } else { "YES" });
+        let HlsManifest::Master(variants) = parse_hls_manifest(url, &master) else { panic!() };
+        assert_eq!(variants[0].audio_uri, None);
+        assert_eq!(variants[0].requires_audio_fallback(), external);
+        let invalid = master.replace("NAME=\"English\"", "NAME=\"English\",URI=\"file:///invalid\"");
+        let HlsManifest::Master(valid) = parse_hls_manifest(url, &invalid) else { panic!() };
+        assert_eq!(valid[0].audio_uri.as_deref(), Some("https://example.com/fr.m3u8"));
+        assert_eq!(ferrite_media::parse_hls_audio_renditions(url, &master).len(), 1);
+    }
+}
+
+#[test]
+fn unusable_audio_segments_request_fallback_once() {
+    for bad in [b"".as_slice(), b"<html>Unavailable</html>", b"\0\0\0\x08moof"] {
+        let mut session = TsMediaSession::new("https://example.com/a.m3u8", 500.0);
+        session.notify_external_audio_segment(false);
+        let mut events = session.push_external_audio_chunk(bad);
+        events.extend(session.flush_external_audio());
+        assert!(matches!(events.as_slice(), [PipelineEvent::FallbackToNativePlayer(_)]));
+        assert!(session.flush_external_audio().is_empty());
+        assert_eq!(session.audio_frames_emitted(), 0);
+    }
+}
+
+#[test]
+fn external_audio_errors_do_not_queue_segments_or_advance_the_window() {
+    let url = "https://example.com/a.m3u8";
+    let mut session = TsMediaSession::new(url, 500.0);
+    let mut tracker = HlsLiveTracker::new(3);
+    for manifest in [
+        "unavailable",
+        "#EXTM3U\n#EXT-X-ENDLIST",
+        "#EXTM3U\n#EXT-X-BYTERANGE:100@0\n#EXTINF:1,\na.ts",
+        "#EXTM3U\n#EXT-X-MAP:URI=\"init.mp4\"\n#EXTINF:1,\na.m4s",
+    ] {
+        let result = tracker.ingest_external_audio(url, &mut session, |uri| {
+            if uri == url { Ok(manifest.as_bytes().to_vec()) } else { Ok(vec![0]) }
+        });
+        assert!(result.is_err());
+        assert!(tracker.pop_next_segment().is_none());
+    }
+    tracker.ingest_external_audio(url, &mut session, |_| {
+        Ok(b"#EXTM3U\n#EXTINF:1,\na.ts".to_vec())
+    }).unwrap();
+    assert_eq!(tracker.pop_next_segment().unwrap().sequence, 0);
 }
 
 #[test]
@@ -797,7 +868,12 @@ fn hls_external_audio_fmp4_and_video_fmp4_dual_rendition_session() {
 
     let mut sess = TsMediaSession::new("https://cdn.example.com/cmaf/master.m3u8", 500.0);
     assert!(sess.set_fmp4_init(&video_init));
+    assert!(matches!(
+        sess.push_external_audio_chunk(&a_frag).as_slice(),
+        [PipelineEvent::FallbackToNativePlayer(FallbackReason::FragmentedMp4Hls)]
+    ));
     assert!(sess.set_external_audio_fmp4_init(&audio_init));
+    assert!(!sess.set_external_audio_fmp4_init(&video_init));
 
     let v_evs = sess.push_chunk(&v_frag);
     let a_evs = sess.push_external_audio_chunk(&a_frag);
@@ -821,6 +897,14 @@ fn hls_external_audio_fmp4_and_video_fmp4_dual_rendition_session() {
     assert_eq!(af.pts_90k, 90_000);
     assert_eq!(sess.video_frames_emitted(), 1);
     assert_eq!(sess.audio_frames_emitted(), 1);
+
+    let mut open = a_frag.clone();
+    let start = open.len() - a_sample.len() - 8;
+    open[start..start + 4].fill(0);
+    assert_eq!(sess.push_external_audio_chunk(&open).len(), 1);
+    sess.flush_external_audio();
+    sess.notify_external_audio_segment(false);
+    assert_eq!(sess.push_external_audio_chunk(&a_frag).len(), 1);
 
     let stats = sess.format_stats("auto");
     assert!(stats.incoming_codec.contains("H.264"));

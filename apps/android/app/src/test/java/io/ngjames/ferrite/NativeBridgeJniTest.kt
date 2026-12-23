@@ -94,6 +94,12 @@ class NativeBridgeJniTest {
                     !split.contains("hls_external_audio")
             )
 
+            val mixed = splitAudio + "#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"a\",NAME=\"French\",DEFAULT=YES\n"
+            val embedded = NativeBridge.nativeHlsIngestJson(hls, mediaUrl, mixed, 0L)
+            assertTrue(embedded, embedded.contains("\"audioUri\":null") && embedded.contains("\"hasExternalAudio\":false"))
+            val alternate = NativeBridge.nativeHlsIngestJson(hls, mediaUrl, mixed.replace(",DEFAULT=YES", ""), 0L)
+            assertTrue(alternate, alternate.contains("\"reason\":\"hls_external_audio\"") && !alternate.contains("video.m3u8"))
+
             val empty = NativeBridge.nativeHlsIngestWithOptionsJson(
                 hls, mediaUrl, "#EXTM3U\n#EXT-X-MAP:URI=\"init.mp4\"\n", 0L, 0, "auto"
             )

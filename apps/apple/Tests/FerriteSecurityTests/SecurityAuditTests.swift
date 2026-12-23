@@ -99,6 +99,21 @@ final class SecurityAuditTests: XCTestCase {
         XCTAssertNil(vm.transientToastMessage)
     }
 
+    @MainActor
+    func testTerminalAudioFallbackStopsRustPlayback() {
+        #if os(macOS)
+        _ = NSApplication.shared
+        #endif
+        let player = HybridPlayerCoordinator()
+        player.enginePreference = .forceRust
+        player.diagnostics.activeEngine = .rustSampleBuffer
+        player.isPlaying = true
+        player.rustEngineRequiresFallback(reason: "hls_external_audio")
+        XCTAssertEqual(player.diagnostics.activeEngine, .idle)
+        XCTAssertFalse(player.isPlaying)
+        XCTAssertTrue(player.errorMessage?.contains("hls_external_audio") == true)
+    }
+
     func testAppleInfoPlistPermitsHTTPStreamsUnderATS() throws {
         let testFileURL = URL(fileURLWithPath: #filePath)
         let appleDir = testFileURL

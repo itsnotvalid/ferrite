@@ -240,14 +240,8 @@ class MainActivity : AppCompatActivity() {
     ) { uri ->
         if (uri != null) {
             runCatching {
-                val headBytes = ByteArray(64)
-                val headRead = contentResolver.openInputStream(uri)?.use { it.read(headBytes) } ?: 0
-                val headStr = if (headRead > 0) String(headBytes, 0, headRead, Charsets.UTF_8) else ""
-                if (headStr.trimStart().startsWith("#EXTM3U", ignoreCase = true)) {
-                    val rawBytes = contentResolver.openInputStream(uri)?.use { stream ->
-                        CatalogRepository.readBoundedResponse(stream)
-                    } ?: ByteArray(0)
-                    val raw = String(rawBytes, Charsets.UTF_8)
+                val raw = CatalogRepository.readLocalPlaylist(contentResolver.openInputStream(uri))
+                if (raw != null) {
                     catalog.importPlaylistText(name = "Local M3U/M3U8", rawText = raw)
                     reloadCatalogAndUi()
                     Toast.makeText(this, "Imported M3U/M3U8 playlist", Toast.LENGTH_SHORT).show()
