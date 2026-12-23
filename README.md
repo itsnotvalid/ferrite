@@ -106,7 +106,7 @@ For deep-dive system diagrams, crate boundaries, container/bitstream normalizers
 ### 2. Streaming XMLTV EPG & 6-Mode Catch-up Replay
 
 - **Chunked `.xml` & `.xml.gz` Streaming Engine**:
-  - Decompresses multi-hundred-megabyte `.xml.gz` guides in 64 KB chunks using pure-Rust **`flate2` (`MultiGzDecoder` / `miniz_oxide`)** into a zero-DOM **`quick-xml`** streaming XMLTV parser (with a 512 MB zip-bomb safety cap) and minimal memory footprint.
+  - Streams raw and gzipped XMLTV guides through **`flate2`** and **`quick-xml`** in 64 KiB chunks, with a 128 MiB limit on decompressed input. Invalid UTF-8 is replaced with U+FFFD.
 - **3-Tier Automatic Channel Linking & Logo Backfill**:
   - Matches XMLTV `<programme>` entries to catalog channels via: **(1)** exact `tvg-id`, **(2)** exact case-insensitive channel name, and **(3)** normalized broadcast short-name (stripping `HD`, `FHD`, `UHD`, `4K`, `HEVC`, `50fps`, `60fps`, and regional tags), while backfilling missing channel logos from XMLTV `<icon>` tags.
 - **6 Catch-up / Timeshift URL Engines**:
@@ -314,7 +314,7 @@ Ferrite follows a strict **3-tier codec/decoder & patent-compliance policy** so 
 | `symphonia` (`0.5`, patent-safe) | Pure-Rust container & metadata probing (`mkv`, `isomp4`, `ogg`, `wav`, `aiff`, `flac`, `mp3`, `aac`, `pcm`, `alac`, `vorbis`, `adpcm`) |
 | `serde` / `serde_json` (`1`) | Fast RFC 8259 JSON parsing/serialization (`EngineCapabilities`, MCP, catalog, Xtream, cloud, plugins) |
 | `flate2` (`1`, `rust_backend`) | Pure-Rust streaming `MultiGzDecoder` (`miniz_oxide`) replacing hand-rolled DEFLATE & Unix `libz` FFI |
-| `quick-xml` (`0.37`) | Streaming XMLTV EPG parser & XML entity unescaping |
+| `quick-xml` (`0.43`) | Streaming XMLTV EPG parser & XML entity unescaping |
 | `sha2` (`0.10`) · `base64` (`0.22`) · `rustc-hash` (`2`) | Hardware-accelerated SHA-256 parental PINs, RFC 4648 proxy auth encoding, and fast `FxHashMap` `SmartRouter` lookups |
 
 **Why Ferrite uses BOTH `IEC 61937` HDMI Bitstream Passthrough AND Runtime `FFmpeg` (`libmpv` / `gst-libav`) Fallback:**

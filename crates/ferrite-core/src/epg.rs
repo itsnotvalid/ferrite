@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: LicenseRef-MITNC-1.0
 // Copyright (c) 2026 James Ng
 
-use std::io::{BufReader, Cursor, Read};
+use std::borrow::Cow;
+use std::io::{BufRead, Cursor, Read};
 
 use flate2::read::MultiGzDecoder;
 use quick_xml::events::{BytesStart, Event};
@@ -28,23 +29,80 @@ pub struct EpgProgramme {
     pub category: Option<String>,
 }
 
-struct LimitedReader<R> {
-    inner: R,
-    read_bytes: usize,
-    limit: usize,
+// quick-xml requires UTF-8 before it emits events. U+FFFF is forbidden in XML,
+// so it can mark malformed bytes without confusing a literal U+FFFD with a repair.
+// Reject markers in tag names and replace them only in guide values.
+const INVALID_UTF8: char = '\u{ffff}';
+
+fn xmltv_value(text: &str) -> Cow<'_, str> {
+    if text.contains(INVALID_UTF8) {
+        Cow::Owned(text.replace(INVALID_UTF8, "\u{fffd}"))
+    } else {
+        Cow::Borrowed(text)
+    }
 }
 
-impl<R: Read> Read for LimitedReader<R> {
+struct XmltvReader<R> {
+    inner: R,
+    remaining: usize,
+    bytes: Vec<u8>,
+    carry: usize,
+    text: Cursor<String>,
+}
+
+impl<R: Read> Read for XmltvReader<R> {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-        let n = self.inner.read(buf)?;
-        self.read_bytes = self.read_bytes.saturating_add(n);
-        if self.read_bytes > self.limit {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                "Decompressed XMLTV exceeds safety limit",
-            ));
+        if buf.is_empty() {
+            return Ok(0);
         }
+        let n = self.fill_buf()?.read(buf)?;
+        self.consume(n);
         Ok(n)
+    }
+}
+
+impl<R: Read> BufRead for XmltvReader<R> {
+    fn fill_buf(&mut self) -> std::io::Result<&[u8]> {
+        while self.text.fill_buf()?.is_empty() {
+            let n = self.inner.read(&mut self.bytes[self.carry..])?;
+            self.remaining = self.remaining.checked_sub(n).ok_or_else(|| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "Decompressed XMLTV exceeds safety limit",
+                )
+            })?;
+            let end = self.carry + n;
+            if end == 0 {
+                return Ok(&[]);
+            }
+            self.text.set_position(0);
+            let text = self.text.get_mut();
+            text.clear();
+            self.carry = 0;
+            let mut chunks = self.bytes[..end].utf8_chunks().peekable();
+            while let Some(chunk) = chunks.next() {
+                text.push_str(chunk.valid());
+                let bad = chunk.invalid();
+                if bad.is_empty() {
+                    continue;
+                }
+                // A final partial code point needs up to three more bytes.
+                if n != 0
+                    && chunks.peek().is_none()
+                    && std::str::from_utf8(bad).is_err_and(|e| e.error_len().is_none())
+                {
+                    self.carry = bad.len();
+                } else {
+                    text.push(INVALID_UTF8);
+                }
+            }
+            self.bytes.copy_within(end - self.carry..end, 0);
+        }
+        self.text.fill_buf()
+    }
+
+    fn consume(&mut self, amount: usize) {
+        self.text.consume(amount);
     }
 }
 
@@ -60,22 +118,14 @@ where
     FC: FnMut(EpgChannelDef) -> Result<(), String>,
     FP: FnMut(EpgProgramme) -> Result<(), String>,
 {
-    const MAX_DECOMPRESSED_EPG_BYTES: usize = 128 * 1024 * 1024; // 128 MB cap
-
     if is_gzip_bytes(raw_or_gzipped) {
-        let gz = LimitedReader {
-            inner: MultiGzDecoder::new(raw_or_gzipped),
-            read_bytes: 0,
-            limit: MAX_DECOMPRESSED_EPG_BYTES,
-        };
-        parse_xmltv_reader(BufReader::with_capacity(64 * 1024, gz), &mut on_channel, &mut on_programme)
+        parse_xmltv_reader(
+            MultiGzDecoder::new(raw_or_gzipped),
+            &mut on_channel,
+            &mut on_programme,
+        )
     } else {
-        let raw = LimitedReader {
-            inner: Cursor::new(raw_or_gzipped),
-            read_bytes: 0,
-            limit: MAX_DECOMPRESSED_EPG_BYTES,
-        };
-        parse_xmltv_reader(BufReader::with_capacity(64 * 1024, raw), &mut on_channel, &mut on_programme)
+        parse_xmltv_reader(raw_or_gzipped, &mut on_channel, &mut on_programme)
     }
 }
 
@@ -85,39 +135,54 @@ fn parse_xmltv_reader<R, FC, FP>(
     on_programme: &mut FP,
 ) -> Result<(), String>
 where
-    R: std::io::BufRead,
+    R: Read,
     FC: FnMut(EpgChannelDef) -> Result<(), String>,
     FP: FnMut(EpgProgramme) -> Result<(), String>,
 {
-    let mut reader = Reader::from_reader(reader_in);
+    let input = XmltvReader {
+        inner: reader_in,
+        remaining: 128 * 1024 * 1024,
+        bytes: vec![0; 64 * 1024],
+        carry: 0,
+        text: Cursor::new(String::new()),
+    };
+    let mut reader = Reader::from_reader(input);
     reader.config_mut().trim_text(false);
+    // Keep accepting guide titles with a literal '&' as older readers did.
+    reader.config_mut().allow_dangling_amp = true;
     let mut buf = Vec::with_capacity(4096);
     let mut state = XmltvState::default();
 
     loop {
         match reader.read_event_into(&mut buf) {
+            Ok(Event::Start(e) | Event::Empty(e)) if e.name().as_ref().contains(INVALID_UTF8) => {
+                return Err("XMLTV parse error: invalid UTF-8 in tag name".into());
+            }
             Ok(Event::Start(e)) => {
                 state.handle_start(&e, false);
             }
             Ok(Event::Empty(e)) => {
                 state.handle_start(&e, true);
             }
-            Ok(Event::Text(e)) => {
-                if state.capturing_tag.is_some() {
-                    if let Ok(unescaped) = e.unescape() {
-                        state.text_acc.push_str(&unescaped);
-                    } else {
-                        state.text_acc.push_str(&String::from_utf8_lossy(e.as_ref()));
-                    }
-                }
+            Ok(Event::Text(e)) if state.capturing_tag.is_some() => {
+                state.text_acc.push_str(&xmltv_value(&e))
             }
-            Ok(Event::CData(e)) => {
-                if state.capturing_tag.is_some() {
-                    state.text_acc.push_str(&String::from_utf8_lossy(e.as_ref()));
+            Ok(Event::CData(e)) if state.capturing_tag.is_some() => {
+                state.text_acc.push_str(&xmltv_value(&e))
+            }
+            Ok(Event::GeneralRef(e)) if state.capturing_tag.is_some() => {
+                if let Some(entity) = quick_xml::escape::resolve_predefined_entity(&e) {
+                    state.text_acc.push_str(entity);
+                } else if let Ok(Some(ch)) = e.resolve_char_ref() {
+                    state.text_acc.push(ch);
+                } else {
+                    state.text_acc.push('&');
+                    state.text_acc.push_str(&xmltv_value(&e));
+                    state.text_acc.push(';');
                 }
             }
             Ok(Event::End(e)) => {
-                let tag = String::from_utf8_lossy(e.name().as_ref()).to_ascii_lowercase();
+                let tag = e.name().as_ref().to_ascii_lowercase();
                 state.handle_end(&tag, on_channel, on_programme)?;
             }
             Ok(Event::Eof) => break,
@@ -288,13 +353,8 @@ struct XmltvState {
 
 fn extract_attr_ci(e: &BytesStart<'_>, target: &str) -> Option<String> {
     for attr in e.attributes().flatten() {
-        let key = std::str::from_utf8(attr.key.as_ref()).ok()?;
-        if key.eq_ignore_ascii_case(target) {
-            let val = attr
-                .unescape_value()
-                .map(|c| c.into_owned())
-                .unwrap_or_else(|_| String::from_utf8_lossy(&attr.value).into_owned());
-            return Some(val);
+        if attr.key.as_ref().eq_ignore_ascii_case(target) {
+            return Some(decode_xml_entities(&xmltv_value(&attr.value)));
         }
     }
     None
@@ -302,12 +362,14 @@ fn extract_attr_ci(e: &BytesStart<'_>, target: &str) -> Option<String> {
 
 impl XmltvState {
     fn handle_start(&mut self, e: &BytesStart<'_>, is_self_closing: bool) {
-        let tag_buf = e.name();
-        let tag = String::from_utf8_lossy(tag_buf.as_ref()).to_ascii_lowercase();
+        let tag = e.name().as_ref().to_ascii_lowercase();
 
         match tag.as_str() {
             "channel" if !is_self_closing => {
-                let id = extract_attr_ci(e, "id").unwrap_or_default().trim().to_string();
+                let id = extract_attr_ci(e, "id")
+                    .unwrap_or_default()
+                    .trim()
+                    .to_string();
                 self.in_channel = Some(EpgChannelDef {
                     id,
                     display_names: Vec::new(),
@@ -495,4 +557,30 @@ pub fn decode_xml_entities(input: &str) -> String {
     quick_xml::escape::unescape(input)
         .map(|s| s.into_owned())
         .unwrap_or_else(|_| input.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn xmltv_counts_input_bytes_once_and_flushes_truncated_utf8_at_eof() {
+        let bytes = b"abc\xf0\x9f\x93\xba\xff\xe2\x82";
+        let mut reader = XmltvReader {
+            inner: bytes.as_slice(),
+            remaining: bytes.len(),
+            bytes: vec![0; 4],
+            carry: 0,
+            text: Cursor::new(String::new()),
+        };
+        let mut output = String::new();
+        reader.read_to_string(&mut output).unwrap();
+        assert_eq!(xmltv_value(&output), String::from_utf8_lossy(bytes));
+        assert_eq!(reader.remaining, 0);
+        reader.inner = b"x";
+        assert_eq!(
+            reader.fill_buf().unwrap_err().kind(),
+            std::io::ErrorKind::InvalidData
+        );
+    }
 }
