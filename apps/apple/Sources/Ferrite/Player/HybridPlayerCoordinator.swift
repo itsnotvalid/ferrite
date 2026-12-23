@@ -318,8 +318,8 @@ public final class HybridPlayerCoordinator: Identifiable {
         playbackSpeed = max(0.25, min(4.0, speed))
         if diagnostics.activeEngine == .avPlayer {
             avEngine.setPlaybackSpeed(playbackSpeed)
-        } else if diagnostics.activeEngine == .rustSampleBuffer && isPlaying {
-            rustEngine.synchronizer.rate = playbackSpeed
+        } else if diagnostics.activeEngine == .rustSampleBuffer {
+            rustEngine.setPlaybackSpeed(playbackSpeed)
         }
     }
 

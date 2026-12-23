@@ -1410,13 +1410,14 @@ fn run_windows_single_route(
             }
         }
         EngineRoute::RustPipeline(ContainerFormat::HlsManifest) => {
-            let mut tracker = HlsLiveTracker::new(2);
+            let mut tracker = HlsLiveTracker::new(3);
             let mut fetched_init_map: Option<String> = None;
             let mut manifest_url = url.to_string();
             let mut hls_sub_uris: Vec<(usize, String)> = Vec::new();
             let mut fetched_vtt_segs: HashSet<String> = HashSet::new();
 
             while !stop.load(Ordering::Relaxed) {
+                let poll_start = Instant::now();
                 match http_get_bytes_with_policy(
                     &manifest_url,
                     user_agent,
@@ -1495,24 +1496,35 @@ fn run_windows_single_route(
                                         fetched_init_map = Some(map_uri.clone());
                                     }
                                 }
+                                let mut downloaded_any = false;
                                 while let Some(seg) = tracker.pop_next_segment() {
                                     if stop.load(Ordering::Relaxed) {
                                         break;
                                     }
-                                    if let Ok((_, seg_bytes)) = http_get_bytes_with_policy(
+                                    downloaded_any = true;
+                                    session.notify_segment_boundary(seg.discontinuity);
+                                    let seg_res = http_stream_chunks_with_policy(
                                         &seg.uri,
                                         user_agent,
                                         referer,
-                                        12_000,
+                                        15_000,
                                         policy,
                                         Some(router),
-                                    ) {
-                                        session.notify_segment_boundary(seg.discontinuity);
-                                        let evs = session.push_chunk(&seg_bytes);
-                                        if let Some(fb) = process_events(&evs, &mut session) {
-                                            fallback_reason = Some(fb);
-                                            break;
-                                        }
+                                        stop,
+                                        |_ct| {},
+                                        |chunk| {
+                                            let evs = session.push_chunk(chunk);
+                                            if let Some(fb) = process_events(&evs, &mut session) {
+                                                fallback_reason = Some(fb);
+                                                return false;
+                                            }
+                                            true
+                                        },
+                                    );
+                                    if fallback_reason.is_some() || stop.load(Ordering::Relaxed) {
+                                        break;
+                                    }
+                                    if seg_res.is_ok() {
                                         let fl = session.flush();
                                         if let Some(fb) = process_events(&fl, &mut session) {
                                             fallback_reason = Some(fb);
@@ -1578,9 +1590,16 @@ fn run_windows_single_route(
                                 if fallback_reason.is_some() || media.is_endlist {
                                     break;
                                 }
-                                let sleep_ms =
-                                    (media.target_duration_secs * 650.0).max(400.0) as u64;
-                                thread::sleep(std::time::Duration::from_millis(sleep_ms));
+                                let min_poll_ms = if downloaded_any {
+                                    (media.target_duration_secs * 450.0).clamp(450.0, 2000.0) as u64
+                                } else {
+                                    (media.target_duration_secs * 250.0).clamp(350.0, 1000.0) as u64
+                                };
+                                let remaining = std::time::Duration::from_millis(min_poll_ms)
+                                    .saturating_sub(poll_start.elapsed());
+                                if remaining > std::time::Duration::from_millis(40) {
+                                    thread::sleep(remaining);
+                                }
                             }
                         }
                     }

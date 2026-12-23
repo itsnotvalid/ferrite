@@ -54,6 +54,7 @@ enum TrackKind {
 struct TrackInfo {
     timescale: u32,
     defaults: TrackDefaults,
+    last_end_dts: u64,
     kind: TrackKind,
 }
 
@@ -69,8 +70,18 @@ struct PendingSample {
 
 #[derive(Debug, Clone)]
 struct PendingFragment {
-    moof_size: usize,
+    moof_to_mdat_offset: i64,
     samples: Vec<PendingSample>,
+}
+
+#[derive(Debug, Clone)]
+struct ActiveMdat {
+    total_len: usize,
+    consumed_in_mdat: usize,
+    moof_to_mdat_offset: i64,
+    samples: Vec<PendingSample>,
+    next_sample_idx: usize,
+    had_samples: bool,
 }
 
 /// Returns `true` if `buf` begins with a valid ISO-BMFF / CMAF top-level box header
@@ -94,6 +105,7 @@ pub struct Fmp4Demuxer {
     buf: Vec<u8>,
     tracks: HashMap<u32, TrackInfo>,
     pending_moof: Option<PendingFragment>,
+    active_mdat: Option<ActiveMdat>,
     pub fragments_processed: u64,
 }
 
@@ -109,6 +121,7 @@ impl Fmp4Demuxer {
             buf: Vec::with_capacity(64 * 1024),
             tracks: HashMap::new(),
             pending_moof: None,
+            active_mdat: None,
             fragments_processed: 0,
         }
     }
@@ -137,7 +150,84 @@ impl Fmp4Demuxer {
     /// (unless a new `moov` init segment arrives and replaces them).
     pub fn notify_discontinuity(&mut self) {
         self.pending_moof = None;
+        self.active_mdat = None;
         self.buf.clear();
+        for tr in self.tracks.values_mut() {
+            tr.last_end_dts = 0;
+        }
+    }
+
+    /// Streams samples progressively from an in-flight `mdat` box as network chunks arrive.
+    /// Returns `true` when the `mdat` box finishes so the caller can continue parsing subsequent boxes.
+    fn drain_active_mdat(&mut self, events: &mut Vec<PipelineEvent>) -> bool {
+        let Some(mut mdat) = self.active_mdat.take() else {
+            return true;
+        };
+
+        let available_mdat_end = mdat
+            .consumed_in_mdat
+            .saturating_add(self.buf.len())
+            .min(mdat.total_len);
+
+        while mdat.next_sample_idx < mdat.samples.len() {
+            let s = &mdat.samples[mdat.next_sample_idx];
+            if s.size == 0 {
+                mdat.next_sample_idx += 1;
+                continue;
+            }
+            let rel_in_mdat = s.offset_in_moof_base - mdat.moof_to_mdat_offset;
+            if rel_in_mdat < (mdat.consumed_in_mdat as i64) {
+                mdat.next_sample_idx += 1;
+                continue;
+            }
+            let start = rel_in_mdat as usize;
+            let Some(end) = start.checked_add(s.size) else {
+                mdat.next_sample_idx += 1;
+                continue;
+            };
+            if end > mdat.total_len {
+                mdat.next_sample_idx += 1;
+                continue;
+            }
+            if end > available_mdat_end {
+                break;
+            }
+
+            let buf_start = start - mdat.consumed_in_mdat;
+            let buf_end = end - mdat.consumed_in_mdat;
+            let sample_bytes = &self.buf[buf_start..buf_end];
+            Self::emit_single_sample_into(&mut self.tracks, s, sample_bytes, events);
+            mdat.next_sample_idx += 1;
+        }
+
+        if mdat.next_sample_idx < mdat.samples.len() {
+            let next_s = &mdat.samples[mdat.next_sample_idx];
+            let next_start = (next_s.offset_in_moof_base - mdat.moof_to_mdat_offset)
+                .max(mdat.consumed_in_mdat as i64) as usize;
+            let discard_to = next_start.min(available_mdat_end);
+            let drop_n = discard_to.saturating_sub(mdat.consumed_in_mdat);
+            if drop_n > 0 {
+                self.buf.drain(..drop_n);
+                mdat.consumed_in_mdat += drop_n;
+            }
+        } else {
+            let remaining = mdat.total_len.saturating_sub(mdat.consumed_in_mdat);
+            let drop_n = remaining.min(self.buf.len());
+            if drop_n > 0 {
+                self.buf.drain(..drop_n);
+                mdat.consumed_in_mdat += drop_n;
+            }
+        }
+
+        if mdat.consumed_in_mdat >= mdat.total_len {
+            if mdat.had_samples {
+                self.fragments_processed = self.fragments_processed.saturating_add(1);
+            }
+            true
+        } else {
+            self.active_mdat = Some(mdat);
+            false
+        }
     }
 
     pub fn push_bytes(&mut self, chunk: &[u8]) -> Vec<PipelineEvent> {
@@ -145,73 +235,148 @@ impl Fmp4Demuxer {
         if chunk.is_empty() {
             return events;
         }
-        if self.buf.len().saturating_add(chunk.len()) > MAX_FMP4_BUFFER_BYTES {
+        if self.active_mdat.is_none()
+            && self.buf.len().saturating_add(chunk.len()) > MAX_FMP4_BUFFER_BYTES
+        {
             self.buf.clear();
             self.pending_moof = None;
         }
         self.buf.extend_from_slice(chunk);
 
-        let mut cursor = 0usize;
-        while self.buf.len().saturating_sub(cursor) >= 8 {
-            let slice = &self.buf[cursor..];
-            if slice.len() < 16 && be_u32(slice) == 1 {
-                break; // Extended box length spans chunks.
-            }
-            let Some((box_type, header_len, total_len)) = parse_box_header(slice) else {
-                // Corrupt header: advance 1 byte to resync or drop buffer if unrecoverable
-                cursor += 1;
-                continue;
-            };
-            if total_len > MAX_FMP4_BUFFER_BYTES {
-                self.buf.clear();
-                self.pending_moof = None;
-                return events;
-            }
-            if slice.len() < total_len {
-                break;
-            }
-
-            let box_bytes = &self.buf[cursor..cursor + total_len];
-            let payload = &box_bytes[header_len..];
-
-            let valid = match &box_type {
-                b"moof" | b"mdat" if self.tracks.is_empty() => false,
-                b"moov" => {
-                    self.tracks = Self::parse_moov(payload).unwrap_or_default();
-                    self.pending_moof = None;
-                    !self.tracks.is_empty()
-                }
-                b"moof" => {
-                    self.pending_moof = Self::parse_moof_from(&self.tracks, payload, total_len);
-                    self.pending_moof.is_some()
-                }
-                b"mdat" => {
-                    if let Some(frag) = self.pending_moof.take() {
-                        Self::emit_fragment_samples_into(
-                            &mut self.tracks,
-                            &frag,
-                            box_bytes,
-                            header_len,
-                            &mut events,
-                        );
-                        self.fragments_processed = self.fragments_processed.saturating_add(1);
-                    }
-                    true
-                }
-                _ => true,
-            };
-            if !valid {
-                events.push(PipelineEvent::FallbackToNativePlayer(
-                    FallbackReason::FragmentedMp4Hls,
-                ));
-                self.buf.clear();
-                return events;
-            }
-            cursor += total_len;
+        if self.active_mdat.is_some() && !self.drain_active_mdat(&mut events) {
+            return events;
         }
 
-        if cursor > 0 {
-            self.buf.drain(..cursor);
+        loop {
+            let mut cursor = 0usize;
+            let mut entered_streaming_mdat = false;
+
+            while self.buf.len().saturating_sub(cursor) >= 8 {
+                let slice = &self.buf[cursor..];
+                if slice.len() < 16 && be_u32(slice) == 1 {
+                    break; // Extended box length spans chunks.
+                }
+                let Some((box_type, header_len, total_len)) = parse_box_header(slice) else {
+                    // Corrupt header: advance 1 byte to resync or drop buffer if unrecoverable
+                    cursor += 1;
+                    continue;
+                };
+
+                if &box_type == b"mdat" {
+                    if self.tracks.is_empty() {
+                        events.push(PipelineEvent::FallbackToNativePlayer(
+                            FallbackReason::FragmentedMp4Hls,
+                        ));
+                        self.buf.clear();
+                        self.pending_moof = None;
+                        self.active_mdat = None;
+                        return events;
+                    }
+                    if slice.len() >= total_len {
+                        let box_bytes = &self.buf[cursor..cursor + total_len];
+                        if let Some(frag) = self.pending_moof.take() {
+                            Self::emit_fragment_samples_into(
+                                &mut self.tracks,
+                                &frag,
+                                box_bytes,
+                                header_len,
+                                &mut events,
+                            );
+                            self.fragments_processed = self.fragments_processed.saturating_add(1);
+                        }
+                        cursor += total_len;
+                        continue;
+                    } else {
+                        // Progressive streaming `mdat`: emit frames as soon as each sample's bytes arrive
+                        // instead of stalling until the entire multi-megabyte `mdat` box downloads.
+                        let (moof_to_mdat_offset, mut samples) =
+                            if let Some(frag) = self.pending_moof.take() {
+                                (frag.moof_to_mdat_offset, frag.samples)
+                            } else {
+                                (0i64, Vec::new())
+                            };
+                        let had_samples = !samples.is_empty();
+                        samples.sort_by_key(|s| (s.offset_in_moof_base, s.dts_90k));
+                        cursor += header_len;
+                        self.active_mdat = Some(ActiveMdat {
+                            total_len,
+                            consumed_in_mdat: header_len,
+                            moof_to_mdat_offset,
+                            samples,
+                            next_sample_idx: 0,
+                            had_samples,
+                        });
+                        entered_streaming_mdat = true;
+                        break;
+                    }
+                }
+
+                if total_len > MAX_FMP4_BUFFER_BYTES {
+                    self.buf.clear();
+                    self.pending_moof = None;
+                    return events;
+                }
+                if slice.len() < total_len {
+                    break;
+                }
+
+                let box_bytes = &self.buf[cursor..cursor + total_len];
+                let payload = &box_bytes[header_len..];
+
+                let valid = match &box_type {
+                    b"moof" if self.tracks.is_empty() => false,
+                    b"moov" => {
+                        self.tracks = Self::parse_moov(payload).unwrap_or_default();
+                        self.pending_moof = None;
+                        !self.tracks.is_empty()
+                    }
+                    b"moof" => {
+                        if let Some((frag, end_dts_updates)) =
+                            Self::parse_moof_from(&self.tracks, payload, total_len)
+                        {
+                            for (tid, end_dts) in end_dts_updates {
+                                if let Some(tr) = self.tracks.get_mut(&tid) {
+                                    tr.last_end_dts = end_dts;
+                                }
+                            }
+                            self.pending_moof = Some(frag);
+                            true
+                        } else {
+                            self.pending_moof = None;
+                            false
+                        }
+                    }
+                    _ => {
+                        // Account for any box (e.g. `free`, `skip`, `emsg`) sitting between `moof` and `mdat`.
+                        if let Some(ref mut frag) = self.pending_moof {
+                            frag.moof_to_mdat_offset =
+                                frag.moof_to_mdat_offset.saturating_add(total_len as i64);
+                        }
+                        true
+                    }
+                };
+                if !valid {
+                    events.push(PipelineEvent::FallbackToNativePlayer(
+                        FallbackReason::FragmentedMp4Hls,
+                    ));
+                    self.buf.clear();
+                    self.pending_moof = None;
+                    self.active_mdat = None;
+                    return events;
+                }
+                cursor += total_len;
+            }
+
+            if cursor > 0 {
+                self.buf.drain(..cursor);
+            }
+
+            if entered_streaming_mdat {
+                if self.drain_active_mdat(&mut events) {
+                    continue;
+                }
+            }
+            break;
         }
 
         events
@@ -257,8 +422,9 @@ impl Fmp4Demuxer {
         tracks: &HashMap<u32, TrackInfo>,
         payload: &[u8],
         moof_size: usize,
-    ) -> Option<PendingFragment> {
+    ) -> Option<(PendingFragment, Vec<(u32, u64)>)> {
         let mut samples = Vec::new();
+        let mut end_dts_updates = Vec::new();
 
         for (btype, body) in child_boxes(payload)? {
             if &btype != b"traf" {
@@ -269,7 +435,7 @@ impl Fmp4Demuxer {
             let mut tf_def_dur: Option<u32> = None;
             let mut tf_def_size: Option<u32> = None;
             let mut tf_def_flags: Option<u32> = None;
-            let mut base_decode_time: u64 = 0;
+            let mut base_decode_time: Option<u64> = None;
             let mut trun_boxes: Vec<&[u8]> = Vec::new();
 
             for (ttype, tbody) in child_boxes(body)? {
@@ -299,9 +465,9 @@ impl Fmp4Demuxer {
                     b"tfdt" if tbody.len() >= 8 => {
                         let version = tbody[0];
                         if version == 1 && tbody.len() >= 12 {
-                            base_decode_time = be_u64(&tbody[4..12]);
+                            base_decode_time = Some(be_u64(&tbody[4..12]));
                         } else {
-                            base_decode_time = be_u32(&tbody[4..8]) as u64;
+                            base_decode_time = Some(be_u32(&tbody[4..8]) as u64);
                         }
                     }
                     b"trun" => {
@@ -320,7 +486,8 @@ impl Fmp4Demuxer {
             let def_flags = tf_def_flags.unwrap_or(track.defaults.default_sample_flags);
             let is_video = matches!(track.kind, TrackKind::Video { .. });
 
-            let mut cur_dts = base_decode_time;
+            // Fall back to the track's cumulative DTS when an encoder omits `tfdt`.
+            let mut cur_dts = base_decode_time.unwrap_or(track.last_end_dts);
             let mut running_offset: i64 = (moof_size as i64) + 8;
 
             for tbody in trun_boxes {
@@ -450,12 +617,84 @@ impl Fmp4Demuxer {
                     cur_dts = cur_dts.saturating_add(dur as u64);
                 }
             }
+            end_dts_updates.push((track_id, cur_dts));
         }
 
         // Interleave multi-track samples in decode timestamp order
         samples.sort_by_key(|s| (s.dts_90k, s.offset_in_moof_base));
 
-        Some(PendingFragment { moof_size, samples })
+        Some((
+            PendingFragment {
+                moof_to_mdat_offset: moof_size as i64,
+                samples,
+            },
+            end_dts_updates,
+        ))
+    }
+
+    fn emit_single_sample_into(
+        tracks: &mut HashMap<u32, TrackInfo>,
+        s: &PendingSample,
+        sample_bytes: &[u8],
+        events: &mut Vec<PipelineEvent>,
+    ) {
+        let Some(track) = tracks.get_mut(&s.track_id) else {
+            return;
+        };
+
+        match &mut track.kind {
+            TrackKind::Video {
+                format,
+                nal_length_size,
+                emitted_format,
+            } => {
+                let avcc_hvcc_data = if format.codec == VideoCodec::Av1 {
+                    sample_bytes.to_vec()
+                } else {
+                    normalize_nal_lengths_to_4byte(sample_bytes, *nal_length_size)
+                };
+                if avcc_hvcc_data.is_empty() {
+                    return;
+                }
+                let is_kf = s.is_keyframe
+                    || (format.codec != VideoCodec::Av1
+                        && avcc_contains_idr(&avcc_hvcc_data, format.codec));
+
+                let new_format = if !*emitted_format {
+                    *emitted_format = true;
+                    Some(format.clone())
+                } else {
+                    None
+                };
+
+                events.push(PipelineEvent::VideoFrame(NormalizedVideoFrame {
+                    codec: format.codec,
+                    avcc_hvcc_data,
+                    pts_90k: s.pts_90k,
+                    dts_90k: s.dts_90k,
+                    is_keyframe: is_kf,
+                    new_format,
+                }));
+            }
+            TrackKind::Audio {
+                format,
+                emitted_format,
+            } => {
+                let new_format = if !*emitted_format {
+                    *emitted_format = true;
+                    Some(format.clone())
+                } else {
+                    None
+                };
+                events.push(PipelineEvent::AudioFrame(NormalizedAudioFrame {
+                    codec: format.codec,
+                    data: sample_bytes.to_vec(),
+                    pts_90k: s.pts_90k,
+                    sample_count: format.samples_per_frame,
+                    new_format,
+                }));
+            }
+        }
     }
 
     fn emit_fragment_samples_into(
@@ -470,8 +709,8 @@ impl Fmp4Demuxer {
                 continue;
             }
             // `offset_in_moof_base` is relative to the start of the `moof` box.
-            // The `mdat` box begins immediately at `frag.moof_size`.
-            let rel_in_mdat_box = s.offset_in_moof_base - (frag.moof_size as i64);
+            // The `mdat` box begins at `frag.moof_to_mdat_offset` bytes after `moof`.
+            let rel_in_mdat_box = s.offset_in_moof_base - frag.moof_to_mdat_offset;
             if rel_in_mdat_box < (mdat_header_len as i64) {
                 continue;
             }
@@ -483,64 +722,7 @@ impl Fmp4Demuxer {
                 continue;
             }
             let sample_bytes = &mdat_box[start..end];
-
-            let Some(track) = tracks.get_mut(&s.track_id) else {
-                continue;
-            };
-
-            match &mut track.kind {
-                TrackKind::Video {
-                    format,
-                    nal_length_size,
-                    emitted_format,
-                } => {
-                    let avcc_hvcc_data = if format.codec == VideoCodec::Av1 {
-                        sample_bytes.to_vec()
-                    } else {
-                        normalize_nal_lengths_to_4byte(sample_bytes, *nal_length_size)
-                    };
-                    if avcc_hvcc_data.is_empty() {
-                        continue;
-                    }
-                    let is_kf = s.is_keyframe
-                        || (format.codec != VideoCodec::Av1
-                            && avcc_contains_idr(&avcc_hvcc_data, format.codec));
-
-                    let new_format = if !*emitted_format {
-                        *emitted_format = true;
-                        Some(format.clone())
-                    } else {
-                        None
-                    };
-
-                    events.push(PipelineEvent::VideoFrame(NormalizedVideoFrame {
-                        codec: format.codec,
-                        avcc_hvcc_data,
-                        pts_90k: s.pts_90k,
-                        dts_90k: s.dts_90k,
-                        is_keyframe: is_kf,
-                        new_format,
-                    }));
-                }
-                TrackKind::Audio {
-                    format,
-                    emitted_format,
-                } => {
-                    let new_format = if !*emitted_format {
-                        *emitted_format = true;
-                        Some(format.clone())
-                    } else {
-                        None
-                    };
-                    events.push(PipelineEvent::AudioFrame(NormalizedAudioFrame {
-                        codec: format.codec,
-                        data: sample_bytes.to_vec(),
-                        pts_90k: s.pts_90k,
-                        sample_count: format.samples_per_frame,
-                        new_format,
-                    }));
-                }
-            }
+            Self::emit_single_sample_into(tracks, s, sample_bytes, events);
         }
     }
 }
@@ -663,6 +845,7 @@ fn parse_trak_into(tracks: &mut HashMap<u32, TrackInfo>, trak_body: &[u8]) -> Op
         TrackInfo {
             timescale,
             defaults: TrackDefaults::default(),
+            last_end_dts: 0,
             kind,
         },
     );

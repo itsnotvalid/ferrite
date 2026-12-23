@@ -859,13 +859,57 @@ impl Drop for LinuxHybridPlayer {
     }
 }
 
-unsafe fn push_slice_to_appsrc(api: &GstApi, appsrc: *mut GstElement, bytes: &[u8]) {
+/// ABI-stable GStreamer 1.x `GstBuffer` header prefix (`GstMiniObject` + `pool` + `pts`/`dts`/`duration`).
+#[repr(C)]
+struct GstBufferHeader {
+    gtype: usize,
+    refcount: c_int,
+    lockstate: c_int,
+    flags: c_uint,
+    copy_fn: *mut c_void,
+    dispose_fn: *mut c_void,
+    free_fn: *mut c_void,
+    priv_uint: c_uint,
+    priv_pointer: *mut c_void,
+    pool: *mut c_void,
+    pts: u64,
+    dts: u64,
+    duration: u64,
+}
+
+const GST_CLOCK_TIME_NONE: u64 = u64::MAX;
+
+#[inline]
+fn pts_90k_to_gst_ns(pts_90k: i64, base_pts_90k: i64) -> u64 {
+    let rel = pts_90k.saturating_sub(base_pts_90k).max(0) as u128;
+    ((rel * 1_000_000_000) / 90_000) as u64
+}
+
+unsafe fn push_slice_to_appsrc(
+    api: &GstApi,
+    appsrc: *mut GstElement,
+    bytes: &[u8],
+    pts_ns: Option<u64>,
+    dts_ns: Option<u64>,
+) {
     if appsrc.is_null() || bytes.is_empty() {
         return;
     }
     let buf = (api.gst_buffer_new_allocate)(ptr::null_mut(), bytes.len(), ptr::null_mut());
     if !buf.is_null() {
         (api.gst_buffer_fill)(buf, 0, bytes.as_ptr(), bytes.len());
+        if let Some(pts) = pts_ns {
+            let hdr = buf as *mut GstBufferHeader;
+            if (*hdr).pts == GST_CLOCK_TIME_NONE
+                && (*hdr).dts == GST_CLOCK_TIME_NONE
+                && (*hdr).duration == GST_CLOCK_TIME_NONE
+            {
+                (*hdr).pts = pts;
+                if let Some(dts) = dts_ns {
+                    (*hdr).dts = dts;
+                }
+            }
+        }
         let _ = (api.gst_app_src_push_buffer)(appsrc, buf);
     }
 }
@@ -983,42 +1027,67 @@ unsafe fn build_rust_appsrc_graph(
         "autovideosink name=vsink sync=true"
     };
 
+    let asrc_head =
+        " appsrc name=asrc is-live=false do-timestamp=false block=true max-bytes=4194304 format=time ! queue max-size-buffers=0 max-size-bytes=0 max-size-time=8000000000";
     let audio_branch: String = match a_codec {
         Some(ac) if passthrough_audio && ac.supports_iec61937_passthrough() => {
-            " appsrc name=asrc is-live=true do-timestamp=true format=time caps=\"audio/x-iec958\" ! autoaudiosink".to_string()
+            format!(
+                " appsrc name=asrc is-live=false do-timestamp=false block=true max-bytes=4194304 format=time caps=\"audio/x-iec958\" ! queue max-size-buffers=0 max-size-bytes=0 max-size-time=8000000000 ! autoaudiosink"
+            )
         }
         Some(AudioCodec::Ac4) => String::new(),
         Some(AudioCodec::AacLc)
         | Some(AudioCodec::HeAacV1)
         | Some(AudioCodec::HeAacV2)
         | Some(AudioCodec::AacLatm) => {
-            " appsrc name=asrc is-live=true do-timestamp=true format=time ! aacparse ! decodebin ! audioconvert ! audioresample ! autoaudiosink".to_string()
+            format!(
+                "{} ! aacparse ! decodebin ! audioconvert ! audioresample ! autoaudiosink",
+                asrc_head
+            )
         }
         Some(AudioCodec::Ac3) | Some(AudioCodec::Eac3) | Some(AudioCodec::Eac3Atmos) => {
-            " appsrc name=asrc is-live=true do-timestamp=true format=time ! ac3parse ! decodebin ! audioconvert ! audioresample ! autoaudiosink".to_string()
+            format!(
+                "{} ! ac3parse ! decodebin ! audioconvert ! audioresample ! autoaudiosink",
+                asrc_head
+            )
         }
         Some(AudioCodec::Mp2) | Some(AudioCodec::Mp3) => {
-            " appsrc name=asrc is-live=true do-timestamp=true format=time ! mpegaudioparse ! decodebin ! audioconvert ! audioresample ! autoaudiosink".to_string()
+            format!(
+                "{} ! mpegaudioparse ! decodebin ! audioconvert ! audioresample ! autoaudiosink",
+                asrc_head
+            )
         }
         Some(AudioCodec::Dts) | Some(AudioCodec::DtsHd) => {
             if api.has_factory("dcaparse") {
-                " appsrc name=asrc is-live=true do-timestamp=true format=time ! dcaparse ! decodebin ! audioconvert ! audioresample ! autoaudiosink".to_string()
+                format!(
+                    "{} ! dcaparse ! decodebin ! audioconvert ! audioresample ! autoaudiosink",
+                    asrc_head
+                )
             } else {
-                " appsrc name=asrc is-live=true do-timestamp=true format=time ! decodebin ! audioconvert ! audioresample ! autoaudiosink".to_string()
+                format!(
+                    "{} ! decodebin ! audioconvert ! audioresample ! autoaudiosink",
+                    asrc_head
+                )
             }
         }
         Some(AudioCodec::Flac) => {
             if api.has_factory("flacparse") {
-                " appsrc name=asrc is-live=true do-timestamp=true format=time ! flacparse ! decodebin ! audioconvert ! audioresample ! autoaudiosink".to_string()
+                format!(
+                    "{} ! flacparse ! decodebin ! audioconvert ! audioresample ! autoaudiosink",
+                    asrc_head
+                )
             } else {
-                " appsrc name=asrc is-live=true do-timestamp=true format=time ! decodebin ! audioconvert ! audioresample ! autoaudiosink".to_string()
+                format!(
+                    "{} ! decodebin ! audioconvert ! audioresample ! autoaudiosink",
+                    asrc_head
+                )
             }
         }
         Some(AudioCodec::Opus) => {
             let sr = lpcm_rate.max(48_000);
             let ch = lpcm_channels.max(2);
             format!(
-                " appsrc name=asrc is-live=true do-timestamp=true format=time caps=\"audio/x-opus,channel-mapping-family=(int)0,rate=(int){},channels=(int){}\" ! decodebin ! audioconvert ! audioresample ! autoaudiosink",
+                " appsrc name=asrc is-live=false do-timestamp=false block=true max-bytes=4194304 format=time caps=\"audio/x-opus,channel-mapping-family=(int)0,rate=(int){},channels=(int){}\" ! queue max-size-buffers=0 max-size-bytes=0 max-size-time=8000000000 ! decodebin ! audioconvert ! audioresample ! autoaudiosink",
                 sr, ch
             )
         }
@@ -1026,18 +1095,21 @@ unsafe fn build_rust_appsrc_graph(
             let sr = lpcm_rate.max(8_000);
             let ch = lpcm_channels.max(1);
             format!(
-                " appsrc name=asrc is-live=true do-timestamp=true format=time caps=\"audio/x-raw,format=(string)S16LE,layout=(string)interleaved,rate=(int){},channels=(int){}\" ! audioconvert ! audioresample ! autoaudiosink",
+                " appsrc name=asrc is-live=false do-timestamp=false block=true max-bytes=4194304 format=time caps=\"audio/x-raw,format=(string)S16LE,layout=(string)interleaved,rate=(int){},channels=(int){}\" ! queue max-size-buffers=0 max-size-bytes=0 max-size-time=8000000000 ! audioconvert ! audioresample ! autoaudiosink",
                 sr, ch
             )
         }
         Some(AudioCodec::TrueHd) => {
-            " appsrc name=asrc is-live=true do-timestamp=true format=time ! decodebin ! audioconvert ! audioresample ! autoaudiosink".to_string()
+            format!(
+                "{} ! decodebin ! audioconvert ! audioresample ! autoaudiosink",
+                asrc_head
+            )
         }
         None => String::new(),
     };
 
     let launch_desc = format!(
-        "appsrc name=vsrc is-live=true do-timestamp=true format=time ! {} ! {} ! videoconvert ! {}{}",
+        "appsrc name=vsrc is-live=false do-timestamp=false block=true max-bytes=16777216 format=time ! queue max-size-buffers=0 max-size-bytes=0 max-size-time=8000000000 ! {} ! {} ! videoconvert ! {}{}",
         parser, dec_elem, vsink, audio_branch
     );
     let launch_c = CString::new(launch_desc).unwrap();
@@ -1939,6 +2011,9 @@ fn run_single_route_attempt(
                             // Wait for IDR/CRA keyframe when returning from off-screen audio mode
                         } else {
                             awaiting_keyframe_resume = false;
+                            let base = first_pts_90k.unwrap_or(vf.pts_90k);
+                            let pts_ns = Some(pts_90k_to_gst_ns(vf.pts_90k, base));
+                            let dts_ns = Some(pts_90k_to_gst_ns(vf.dts_90k, base));
                             if vf.codec == VideoCodec::Av1 {
                                 let has_seq_hdr = vf
                                     .avcc_hvcc_data
@@ -1951,18 +2026,24 @@ fn run_single_route_attempt(
                                     obus.extend_from_slice(&param_sets[0]);
                                     obus.extend_from_slice(&vf.avcc_hvcc_data);
                                     unsafe {
-                                        push_slice_to_appsrc(api, graph.vsrc, &obus);
+                                        push_slice_to_appsrc(api, graph.vsrc, &obus, pts_ns, dts_ns);
                                     }
                                 } else {
                                     unsafe {
-                                        push_slice_to_appsrc(api, graph.vsrc, &vf.avcc_hvcc_data);
+                                        push_slice_to_appsrc(
+                                            api,
+                                            graph.vsrc,
+                                            &vf.avcc_hvcc_data,
+                                            pts_ns,
+                                            dts_ns,
+                                        );
                                     }
                                 }
                             } else {
                                 let annex_b =
                                     avcc_to_annex_b(&param_sets, &vf.avcc_hvcc_data, vf.is_keyframe);
                                 unsafe {
-                                    push_slice_to_appsrc(api, graph.vsrc, &annex_b);
+                                    push_slice_to_appsrc(api, graph.vsrc, &annex_b, pts_ns, dts_ns);
                                 }
                             }
                         }
@@ -2041,26 +2122,40 @@ fn run_single_route_attempt(
                         }
                     }
 
+                    let a_base = first_pts_90k.unwrap_or(af.pts_90k);
+                    let a_pts_ns = Some(pts_90k_to_gst_ns(af.pts_90k, a_base));
                     unsafe {
                         if passthrough_audio && af.codec.supports_iec61937_passthrough() {
                             if let Some(burst) = pack_iec61937_burst(af) {
-                                push_slice_to_appsrc(api, graph.asrc, &burst);
+                                push_slice_to_appsrc(api, graph.asrc, &burst, a_pts_ns, a_pts_ns);
                             }
                         } else if af.codec.supports_software_decode() {
                             match af.codec {
                                 AudioCodec::AacLc | AudioCodec::HeAacV1 | AudioCodec::HeAacV2 => {
                                     let adts = wrap_raw_aac_in_adts(&aac_asc, &af.data);
-                                    push_slice_to_appsrc(api, graph.asrc, &adts);
+                                    push_slice_to_appsrc(api, graph.asrc, &adts, a_pts_ns, a_pts_ns);
                                 }
                                 AudioCodec::Flac if !aac_asc.is_empty() && af.new_format.is_some() => {
                                     let mut with_hdr =
                                         Vec::with_capacity(aac_asc.len() + af.data.len());
                                     with_hdr.extend_from_slice(&aac_asc);
                                     with_hdr.extend_from_slice(&af.data);
-                                    push_slice_to_appsrc(api, graph.asrc, &with_hdr);
+                                    push_slice_to_appsrc(
+                                        api,
+                                        graph.asrc,
+                                        &with_hdr,
+                                        a_pts_ns,
+                                        a_pts_ns,
+                                    );
                                 }
                                 _ => {
-                                    push_slice_to_appsrc(api, graph.asrc, &af.data);
+                                    push_slice_to_appsrc(
+                                        api,
+                                        graph.asrc,
+                                        &af.data,
+                                        a_pts_ns,
+                                        a_pts_ns,
+                                    );
                                 }
                             }
                         }
@@ -2201,13 +2296,14 @@ fn run_single_route_attempt(
             }
         }
         EngineRoute::RustPipeline(ContainerFormat::HlsManifest) => {
-            let mut tracker = HlsLiveTracker::new(2);
+            let mut tracker = HlsLiveTracker::new(3);
             let mut manifest_url = url.to_string();
             let mut hls_sub_uris: Vec<(usize, String)> = Vec::new();
             let mut fetched_init_map: Option<String> = None;
             let mut fetched_vtt_segs: HashSet<String> = HashSet::new();
 
             while !stop.load(Ordering::Relaxed) {
+                let poll_start = Instant::now();
                 match http_get_bytes_with_policy(
                     &manifest_url,
                     user_agent,
@@ -2300,25 +2396,35 @@ fn run_single_route_attempt(
                                         break;
                                     }
                                 }
+                                let mut downloaded_any = false;
                                 while let Some(seg) = tracker.pop_next_segment() {
                                     if stop.load(Ordering::Relaxed) {
                                         break;
                                     }
-                                    if let Ok(seg_bytes) = http_get_bytes_with_policy(
+                                    downloaded_any = true;
+                                    session.notify_segment_boundary(seg.discontinuity);
+                                    let seg_res = http_stream_chunks_with_policy(
                                         &seg.uri,
                                         user_agent,
                                         referer,
-                                        12_000,
+                                        15_000,
                                         policy,
                                         Some(router),
-                                    ) {
-                                        stream_succeeded = true;
-                                        session.notify_segment_boundary(seg.discontinuity);
-                                        let evs = session.push_chunk(&seg_bytes);
-                                        if let Some(fb) = handle_events(&evs, &mut session) {
-                                            fallback_reason = Some(fb);
-                                            break;
-                                        }
+                                        stop,
+                                        |chunk| {
+                                            stream_succeeded = true;
+                                            let evs = session.push_chunk(chunk);
+                                            if let Some(fb) = handle_events(&evs, &mut session) {
+                                                fallback_reason = Some(fb);
+                                                return false;
+                                            }
+                                            true
+                                        },
+                                    );
+                                    if fallback_reason.is_some() || stop.load(Ordering::Relaxed) {
+                                        break;
+                                    }
+                                    if seg_res.is_ok() {
                                         let fl = session.flush();
                                         if let Some(fb) = handle_events(&fl, &mut session) {
                                             fallback_reason = Some(fb);
@@ -2382,9 +2488,16 @@ fn run_single_route_attempt(
                                 if fallback_reason.is_some() || media.is_endlist {
                                     break;
                                 }
-                                let sleep_ms =
-                                    (media.target_duration_secs * 650.0).max(400.0) as u64;
-                                thread::sleep(Duration::from_millis(sleep_ms));
+                                let min_poll_ms = if downloaded_any {
+                                    (media.target_duration_secs * 450.0).clamp(450.0, 2000.0) as u64
+                                } else {
+                                    (media.target_duration_secs * 250.0).clamp(350.0, 1000.0) as u64
+                                };
+                                let remaining = Duration::from_millis(min_poll_ms)
+                                    .saturating_sub(poll_start.elapsed());
+                                if remaining > Duration::from_millis(40) {
+                                    thread::sleep(remaining);
+                                }
                             }
                         }
                     }

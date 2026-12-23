@@ -444,3 +444,133 @@ seg_10.m4s
     assert_eq!(af_fmt.magic_cookie, vec![0x11, 0x90]);
 }
 
+#[test]
+fn fmp4_streams_samples_progressively_before_mdat_completes_and_preserves_dts_without_tfdt() {
+    // Build minimal CMAF init segment with H.264 track 1 (90 kHz timescale).
+    let ftyp = mp4_box(b"ftyp", b"iso5\x00\x00\x00\x01iso6mp41");
+    let mut tkhd_v = vec![0u8; 84];
+    tkhd_v[12..16].copy_from_slice(&1u32.to_be_bytes());
+    let mut mdhd_v = vec![0u8; 24];
+    mdhd_v[12..16].copy_from_slice(&90_000u32.to_be_bytes());
+    let mut hdlr_v = vec![0u8; 25];
+    hdlr_v[8..12].copy_from_slice(b"vide");
+    let sps = vec![0x67, 0x64, 0x00, 0x28];
+    let pps = vec![0x68, 0xEE, 0x3C, 0x80];
+    let mut avcc_body = vec![1, 0x64, 0x00, 0x28, 0xFF, 0xE1];
+    avcc_body.extend_from_slice(&(sps.len() as u16).to_be_bytes());
+    avcc_body.extend_from_slice(&sps);
+    avcc_body.push(1);
+    avcc_body.extend_from_slice(&(pps.len() as u16).to_be_bytes());
+    avcc_body.extend_from_slice(&pps);
+    let mut avc1_body = vec![0u8; 78];
+    avc1_body[24..26].copy_from_slice(&1280u16.to_be_bytes());
+    avc1_body[26..28].copy_from_slice(&720u16.to_be_bytes());
+    avc1_body.extend_from_slice(&mp4_box(b"avcC", &avcc_body));
+    let mut stsd_v = vec![0u8; 8];
+    stsd_v[4..8].copy_from_slice(&1u32.to_be_bytes());
+    stsd_v.extend_from_slice(&mp4_box(b"avc1", &avc1_body));
+    let mut mdia_v = Vec::new();
+    mdia_v.extend_from_slice(&mp4_box(b"mdhd", &mdhd_v));
+    mdia_v.extend_from_slice(&mp4_box(b"hdlr", &hdlr_v));
+    mdia_v.extend_from_slice(&mp4_box(b"minf", &mp4_box(b"stbl", &mp4_box(b"stsd", &stsd_v))));
+    let mut trak_v = Vec::new();
+    trak_v.extend_from_slice(&mp4_box(b"tkhd", &tkhd_v));
+    trak_v.extend_from_slice(&mp4_box(b"mdia", &mdia_v));
+    let mut init_seg = ftyp;
+    init_seg.extend_from_slice(&mp4_box(b"moov", &mp4_box(b"trak", &trak_v)));
+
+    // Create 3 distinct video frames inside one large mdat (~96 KiB) with an intervening `free` box.
+    let make_frame = |nal_type: u8, body_len: usize| -> Vec<u8> {
+        let mut f = Vec::with_capacity(4 + 1 + body_len);
+        f.extend_from_slice(&((1 + body_len) as u32).to_be_bytes());
+        f.push(nal_type);
+        f.resize(4 + 1 + body_len, 0xAA);
+        f
+    };
+    let f1 = make_frame(0x65, 32 * 1024);
+    let f2 = make_frame(0x41, 32 * 1024);
+    let f3 = make_frame(0x41, 32 * 1024);
+    let free_gap = mp4_box(b"free", &[0u8; 16]);
+
+    let build_moof = |data_off: i32, include_tfdt: bool, base_dts: u32, sizes: &[usize]| -> Vec<u8> {
+        let mut tfhd = vec![0u8; 8];
+        tfhd[4..8].copy_from_slice(&1u32.to_be_bytes());
+        let mut trun = vec![0x00, 0x00, 0x03, 0x01]; // data_offset + dur + size
+        trun.extend_from_slice(&(sizes.len() as u32).to_be_bytes());
+        trun.extend_from_slice(&data_off.to_be_bytes());
+        for &sz in sizes {
+            trun.extend_from_slice(&3000u32.to_be_bytes()); // 33.3ms @ 90kHz
+            trun.extend_from_slice(&(sz as u32).to_be_bytes());
+        }
+        let mut traf = Vec::new();
+        traf.extend_from_slice(&mp4_box(b"tfhd", &tfhd));
+        if include_tfdt {
+            let mut tfdt = vec![0u8; 8];
+            tfdt[4..8].copy_from_slice(&base_dts.to_be_bytes());
+            traf.extend_from_slice(&mp4_box(b"tfdt", &tfdt));
+        }
+        traf.extend_from_slice(&mp4_box(b"trun", &trun));
+        mp4_box(b"moof", &mp4_box(b"traf", &traf))
+    };
+
+    let moof1_probe = build_moof(0, true, 90_000, &[f1.len(), f2.len(), f3.len()]);
+    let moof1 = build_moof(
+        (moof1_probe.len() + free_gap.len() + 8) as i32,
+        true,
+        90_000,
+        &[f1.len(), f2.len(), f3.len()],
+    );
+    let mut mdat1_body = Vec::new();
+    mdat1_body.extend_from_slice(&f1);
+    mdat1_body.extend_from_slice(&f2);
+    mdat1_body.extend_from_slice(&f3);
+    let mdat1 = mp4_box(b"mdat", &mdat1_body);
+
+    let mut frag1 = Vec::new();
+    frag1.extend_from_slice(&moof1);
+    frag1.extend_from_slice(&free_gap);
+    frag1.extend_from_slice(&mdat1);
+
+    let mut sess = TsMediaSession::new("https://cdn.example.com/live/index.m3u8", 500.0);
+    assert!(sess.set_fmp4_init(&init_seg));
+
+    // Feed fragment 1 in small 8 KiB network chunks and assert frame 1 arrives BEFORE the end of mdat!
+    let mut emitted_pts = Vec::new();
+    let mut first_frame_chunk_idx = None;
+    let chunks: Vec<&[u8]> = frag1.chunks(8 * 1024).collect();
+    for (idx, ch) in chunks.iter().enumerate() {
+        for ev in sess.push_chunk(ch) {
+            if let PipelineEvent::VideoFrame(vf) = ev {
+                if first_frame_chunk_idx.is_none() {
+                    first_frame_chunk_idx = Some(idx);
+                }
+                emitted_pts.push(vf.pts_90k);
+            }
+        }
+    }
+    assert_eq!(emitted_pts, vec![90_000, 93_000, 96_000]);
+    assert!(
+        first_frame_chunk_idx.unwrap() < chunks.len() / 2,
+        "fMP4 demuxer must emit early frames progressively before full mdat finishes (chunk {:?} of {})",
+        first_frame_chunk_idx,
+        chunks.len()
+    );
+
+    // Fragment 2 omits `tfdt`: DTS must continue smoothly from 99_000 instead of resetting to 0!
+    let f4 = make_frame(0x65, 1024);
+    let moof2_probe = build_moof(0, false, 0, &[f4.len()]);
+    let moof2 = build_moof((moof2_probe.len() + 8) as i32, false, 0, &[f4.len()]);
+    let mut frag2 = moof2;
+    frag2.extend_from_slice(&mp4_box(b"mdat", &f4));
+    let evs2 = sess.push_chunk(&frag2);
+    let pts2: Vec<i64> = evs2
+        .iter()
+        .filter_map(|e| match e {
+            PipelineEvent::VideoFrame(vf) => Some(vf.pts_90k),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(pts2, vec![99_000]);
+}
+
+

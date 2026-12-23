@@ -243,7 +243,7 @@ struct JniMediaSessionBox {
     queue: Arc<Mutex<VecDeque<Vec<u8>>>>,
 }
 
-const MAX_QUEUED_PACKETS: usize = 2_048;
+const MAX_QUEUED_PACKETS: usize = 4_096;
 
 fn pts_90k_to_us(pts_90k: i64) -> i64 {
     ((pts_90k as i128 * 1_000_000) / 90_000) as i64
@@ -428,7 +428,20 @@ fn serialize_subtitle_cues(cues: &[SubtitleCue], queue: &Mutex<VecDeque<Vec<u8>>
 
 fn push_bounded(q: &mut VecDeque<Vec<u8>>, pkt: Vec<u8>) {
     if q.len() >= MAX_QUEUED_PACKETS {
-        q.pop_front();
+        // Never evict format/fallback control packets when trimming old media samples.
+        if let Some(idx) = q.iter().position(|p| {
+            if p.len() < 4 {
+                return true;
+            }
+            let kind = u32::from_le_bytes([p[0], p[1], p[2], p[3]]);
+            kind == JNI_EVENT_VIDEO_SAMPLE
+                || kind == JNI_EVENT_AUDIO_SAMPLE
+                || kind == JNI_EVENT_SUBTITLE
+        }) {
+            q.remove(idx);
+        } else {
+            q.pop_front();
+        }
     }
     q.push_back(pkt);
 }
