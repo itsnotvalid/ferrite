@@ -12,6 +12,27 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) pair
 
 ---
 
+## [v0.3.0-pre.6] — 2026-12-23 (Pre-release)
+
+**Tag:** `v0.3.0-pre.6` · **Compare:** [`v0.3.0-pre.5...v0.3.0-pre.6`](https://github.com/ngjames/ferrite/compare/v0.3.0-pre.5...v0.3.0-pre.6)
+
+Fixes the burst-download → stall → stop playback cycle in the Rust media core across fMP4 HLS, TS HLS, HTTP-TS, HTTP-FLV, and UDP/RTP on all platforms; adds progressive CMAF `mdat` streaming and missing-`tfdt` DTS continuity; validates fragmented HLS startup and Media Foundation codec reporting; converts the JNI test harness from Java to Kotlin (`NativeBridgeJniTest.kt`, zero `.java` files remaining); and upgrades GitHub Actions CI with `threeal/cache-action@v1.0.0` in a 3-stage test-before-package pipeline.
+
+### Release Highlights
+
+#### Rust Media Core & Cross-Platform Buffering / Pacing Fixes
+- **Progressive CMAF / fMP4 Demuxing (`crates/ferrite-media/src/fmp4.rs`)**: Stream samples incrementally as `mdat` network chunks arrive instead of buffering multi-megabyte `mdat` boxes before emitting frame 1; account for intervening boxes (`free`/`skip`/`emsg`) between `moof` and `mdat`; preserve per-track DTS continuity when encoders omit `tfdt`; added regression test `fmp4_streams_samples_progressively_before_mdat_completes_and_preserves_dts_without_tfdt`.
+- **Fragmented HLS Validation & Windows MF Diagnostics (`d601229`, `51d6b90`)**: Validate `#EXT-X-MAP` init segments (`set_fmp4_init`), reject unsupported byte-range / external-audio / changing-map layouts cleanly before advancing the live window, and stop guessing Windows Media Foundation codec/acceleration capabilities when unavailable.
+- **Apple Pull-Driven Queues & Chunked HTTP/2 HLS (`apps/apple/Sources/Ferrite/Player/RustSampleBufferEngine.swift`)**: Replaced drop-on-full `enqueue` calls with pull-driven FIFO sample queues (`requestMediaDataWhenReady`), prebuffer + underrun rebuffering clock protection, discontinuity barriers, HLS-safe `1.00x` sawtooth rate pacing, persistent keep-alive `ChunkedHLSClient` (eliminating per-byte `AsyncBytes` overhead), HLS/TCP flow-control backpressure, and RFC 8216 poll-start manifest reload timing.
+- **Android Non-Dropping Queues & Backpressure (`FerriteCodecEngine.kt`, `crates/ferrite-ffi/src/jni_bridge.rs`)**: Added network buffer high-water backpressure, non-dropping deferred `MediaCodec` queues, blocking `AudioTrack` PCM writes with 4× buffer headroom, pause/stall clock re-anchoring, HLS-safe rate pacing, and a 4096-packet JNI queue protecting format/fallback control packets.
+- **Linux & Windows Streaming Pacing (`apps/linux/src/gst_media.rs`, `apps/windows/src/win32_media.rs`)**: Stamped real rebased PTS/DTS onto GStreamer `GstBuffer`s with `do-timestamp=false block=true` and 8-second per-branch queues on Linux; switched Linux & Windows HLS loops to progressive chunk streaming (`http_stream_chunks_with_policy`) with poll-start reload pacing.
+
+#### Testing & CI Workflow
+- **Pure-Kotlin Android JNI Verification (`apps/android/app/src/test/java/io/ngjames/ferrite/NativeBridgeJniTest.kt`)**: Replaced `crates/ferrite-ffi/tests/NativeBridge.java` with a Kotlin JUnit suite testing the production `NativeBridge` object directly against `libferrite_ffi.so` via Gradle `testDebugUnitTest`, removing the last `.java` file from the repository.
+- **Cached 3-Stage CI Pipeline (`.github/workflows/ci.yml`)**: Integrated `threeal/cache-action@v1.0.0` across all runners (`core-tests`, `linux-packages x86_64/arm64`, `windows-packages`, `apple-packages`, `android-packages`) and rearranged jobs into Stage 1 fast Core gate → Stage 2 parallel OS tests-before-packaging → Stage 3 tagged pre-release publication.
+
+---
+
 ## [v0.3.0-pre.5] — 2026-12-22 (Pre-release)
 
 **Tag:** `v0.3.0-pre.5` · **Compare:** [`v0.3.0-pre.4...v0.3.0-pre.5`](https://github.com/ngjames/ferrite/compare/v0.3.0-pre.4...v0.3.0-pre.5)
