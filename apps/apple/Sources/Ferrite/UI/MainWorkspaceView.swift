@@ -79,166 +79,185 @@ public struct MainWorkspaceView: View {
         }
     }
 
-    public var body: some View {
-        Group {
-            if viewModel.isVideoFullscreen {
-                Group {
-                    if viewModel.universal.activeTab == .video || viewModel.primaryPlayer.isVodPlayback {
-                        VideoPlayerTabView(viewModel: viewModel)
-                    } else {
-                        playerStageColumn
-                    }
-                }
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .ignoresSafeArea()
-                .transition(.opacity.combined(with: .scale(scale: 0.985)))
-            } else {
-                #if os(iOS)
-                if #available(iOS 18.0, *), isIPadLayout {
-                    // Native Apple iPadOS 18/26 HIG: sidebarAdaptable floating Liquid Glass top tab bar
-                    // that seamlessly morphs into a collapsible sidebar and adapts in Split View / Stage Manager.
-                    TabView(selection: Binding(
-                        get: { viewModel.universal.activeTab },
-                        set: { newTab in
-                            withAnimation(.spring(response: 0.30, dampingFraction: 0.85)) {
-                                viewModel.universal.activeTab = newTab
-                            }
-                        }
-                    )) {
-                        ForEach(WorkspaceTab.allCases) { tab in
-                            Tab(tab.rawValue, systemImage: tab.systemImage, value: tab) {
-                                tabDestinationView(for: tab)
-                                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-                            }
-                        }
-                    }
-                    .tabViewStyle(.sidebarAdaptable)
-                } else {
-                    standardChromeLayout
-                }
-                #else
-                standardChromeLayout
-                #endif
-            }
-        }
-        .animation(.spring(response: 0.30, dampingFraction: 0.86), value: viewModel.isVideoFullscreen)
-        .preferredColorScheme(viewModel.universal.themeMode.colorScheme)
-        .tint(viewModel.universal.accentPalette.color)
-        .background(viewModel.universal.themeMode == .amoledBlack ? Color.black : Color.clear)
-        .onChange(of: scenePhase) { _, newPhase in
-            viewModel.handleSceneActivityChange(isActive: newPhase == .active)
-        }
-        .sheet(isPresented: $viewModel.isShowingImportSheet) {
-            ImportPlaylistSheet(viewModel: viewModel)
-        }
-        .sheet(item: $editingPlaylist) { playlist in
-            editLiveFeedSheet(for: playlist)
-        }
-        .sheet(isPresented: $viewModel.isShowingCastSheet) {
-            CastControlSheet(viewModel: viewModel)
-        }
-        .sheet(isPresented: $viewModel.isShowingNetworkSheet) {
-            NetworkProxySheet(viewModel: viewModel)
-        }
-        .overlay(alignment: .top) {
-            if let toast = viewModel.transientToastMessage, !toast.isEmpty {
-                HStack(spacing: 8) {
-                    Image(systemName: "exclamationmark.shield.fill")
-                        .font(.callout.weight(.semibold))
-                        .foregroundStyle(.orange)
-                    Text(toast)
-                        .font(.caption.weight(.medium))
-                        .lineLimit(2)
-                        .multilineTextAlignment(.leading)
-                }
-                .padding(.horizontal, 14)
-                .padding(.vertical, 9)
-                .liquidGlassCapsule(tint: .orange, interactive: false)
-                .padding(.top, 12)
-                .padding(.horizontal, 16)
-                .allowsHitTesting(false)
-                .transition(.move(edge: .top).combined(with: .opacity))
-            }
-        }
-        .animation(.spring(response: 0.28, dampingFraction: 0.86), value: viewModel.transientToastMessage)
-        #if os(macOS)
-        .toolbar {
-            ToolbarItem(placement: .navigation) {
-                if viewModel.universal.activeTab == .liveTV {
-                    Button {
-                        withAnimation(.spring(response: 0.26, dampingFraction: 0.84)) {
-                            isSidebarCollapsed.toggle()
-                        }
-                    } label: {
-                        Label(
-                            isSidebarCollapsed ? "Show Sidebar" : "Hide Sidebar",
-                            systemImage: "sidebar.left"
-                        )
-                    }
-                    .help(isSidebarCollapsed ? "Show Resizable Sidebar" : "Hide Resizable Sidebar")
-                }
-            }
-
-            ToolbarItem(placement: .principal) {
-                Picker("Workspace", selection: Binding(
-                    get: { viewModel.universal.activeTab },
-                    set: { newTab in
-                        withAnimation(.spring(response: 0.28, dampingFraction: 0.84)) {
-                            viewModel.universal.activeTab = newTab
-                        }
-                    }
-                )) {
+    @ViewBuilder
+    private var workspaceRootContent: some View {
+        if viewModel.isVideoFullscreen {
+            fullscreenPlayerStage
+        } else {
+            #if os(iOS)
+            if #available(iOS 18.0, *), isIPadLayout {
+                // Native Apple iPadOS 18/26 HIG: sidebarAdaptable floating Liquid Glass top tab bar
+                // that seamlessly morphs into a collapsible sidebar and adapts in Split View / Stage Manager.
+                TabView(selection: activeTabBinding) {
                     ForEach(WorkspaceTab.allCases) { tab in
-                        Text(tab.shortToolbarTitle)
-                            .tag(tab)
+                        Tab(tab.rawValue, systemImage: tab.systemImage, value: tab) {
+                            tabDestinationView(for: tab)
+                                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        }
                     }
                 }
-                .pickerStyle(.segmented)
-                .labelsHidden()
+                .tabViewStyle(.sidebarAdaptable)
+            } else {
+                standardChromeLayout
             }
+            #else
+            standardChromeLayout
+            #endif
+        }
+    }
 
-            ToolbarItemGroup(placement: .primaryAction) {
-                if viewModel.universal.activeTab == .liveTV {
-                    Button {
-                        viewModel.isShowingImportSheet = true
-                    } label: {
-                        Label("Add Feed", systemImage: "plus")
-                    }
-                    .help("Add M3U / Xtream Live Feed")
+    @ViewBuilder
+    private var fullscreenPlayerStage: some View {
+        Group {
+            if viewModel.universal.activeTab == .video || viewModel.primaryPlayer.isVodPlayback {
+                VideoPlayerTabView(viewModel: viewModel)
+            } else {
+                playerStageColumn
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .ignoresSafeArea()
+        .transition(.opacity.combined(with: .scale(scale: 0.985)))
+    }
 
-                    Button {
-                        viewModel.toggleMultiView()
-                    } label: {
-                        Label(
-                            "Multi-View",
-                            systemImage: viewModel.isMultiViewEnabled ? "square.grid.2x2.fill" : "square.grid.2x2"
-                        )
-                    }
-                    .help("Toggle 4-Stream Multi-View Grid")
-
-                    Button {
-                        viewModel.isShowingEPGInspector.toggle()
-                    } label: {
-                        Label("Programme Guide", systemImage: "sidebar.right")
-                    }
-                    .help("Toggle Programme Guide & Catch-up Inspector")
+    private var activeTabBinding: Binding<WorkspaceTab> {
+        Binding(
+            get: { viewModel.universal.activeTab },
+            set: { newTab in
+                withAnimation(.spring(response: 0.28, dampingFraction: 0.84)) {
+                    viewModel.universal.activeTab = newTab
                 }
             }
+        )
+    }
+
+    @ViewBuilder
+    private var transientHttpToastOverlay: some View {
+        if let toast = viewModel.transientToastMessage, !toast.isEmpty {
+            HStack(spacing: 8) {
+                Image(systemName: "exclamationmark.shield.fill")
+                    .font(.callout.weight(.semibold))
+                    .foregroundStyle(.orange)
+                Text(toast)
+                    .font(.caption.weight(.medium))
+                    .lineLimit(2)
+                    .multilineTextAlignment(.leading)
+            }
+            .padding(.horizontal, 14)
+            .padding(.vertical, 9)
+            .liquidGlassCapsule(tint: .orange, interactive: false)
+            .padding(.top, 12)
+            .padding(.horizontal, 16)
+            .allowsHitTesting(false)
+            .transition(.move(edge: .top).combined(with: .opacity))
         }
-        .toolbar(viewModel.isVideoFullscreen ? .hidden : .visible, for: .windowToolbar)
-        .background(MacWindowChromeConfigurator(isFullscreen: viewModel.isVideoFullscreen))
-        #endif
-        .alert(
-            "Ferrite Notice",
-            isPresented: Binding(
-                get: { viewModel.bannerError != nil },
-                set: { if !$0 { viewModel.bannerError = nil } }
-            )
-        ) {
-            Button("OK", role: .cancel) { viewModel.bannerError = nil }
-        } message: {
-            Text(viewModel.bannerError ?? "")
+    }
+
+    #if os(macOS)
+    @ToolbarContentBuilder
+    private var macWindowToolbarContent: some ToolbarContent {
+        ToolbarItem(placement: .navigation) {
+            if viewModel.universal.activeTab == .liveTV {
+                Button {
+                    withAnimation(.spring(response: 0.26, dampingFraction: 0.84)) {
+                        isSidebarCollapsed.toggle()
+                    }
+                } label: {
+                    Label(
+                        isSidebarCollapsed ? "Show Sidebar" : "Hide Sidebar",
+                        systemImage: "sidebar.left"
+                    )
+                }
+                .help(isSidebarCollapsed ? "Show Resizable Sidebar" : "Hide Resizable Sidebar")
+            }
         }
+
+        ToolbarItem(placement: .principal) {
+            Picker("Workspace", selection: activeTabBinding) {
+                ForEach(WorkspaceTab.allCases) { tab in
+                    Text(tab.shortToolbarTitle)
+                        .tag(tab)
+                }
+            }
+            .pickerStyle(.segmented)
+            .labelsHidden()
+        }
+
+        ToolbarItemGroup(placement: .primaryAction) {
+            if viewModel.universal.activeTab == .liveTV {
+                Button {
+                    viewModel.isShowingImportSheet = true
+                } label: {
+                    Label("Add Feed", systemImage: "plus")
+                }
+                .help("Add M3U / Xtream Live Feed")
+
+                Button {
+                    viewModel.toggleMultiView()
+                } label: {
+                    Label(
+                        "Multi-View",
+                        systemImage: viewModel.isMultiViewEnabled ? "square.grid.2x2.fill" : "square.grid.2x2"
+                    )
+                }
+                .help("Toggle 4-Stream Multi-View Grid")
+
+                Button {
+                    viewModel.isShowingEPGInspector.toggle()
+                } label: {
+                    Label("Programme Guide", systemImage: "sidebar.right")
+                }
+                .help("Toggle Programme Guide & Catch-up Inspector")
+            }
+        }
+    }
+    #endif
+
+    private var workspaceBaseView: some View {
+        workspaceRootContent
+            .animation(.spring(response: 0.30, dampingFraction: 0.86), value: viewModel.isVideoFullscreen)
+            .preferredColorScheme(viewModel.universal.themeMode.colorScheme)
+            .tint(viewModel.universal.accentPalette.color)
+            .background(viewModel.universal.themeMode == .amoledBlack ? Color.black : Color.clear)
+            .onChange(of: scenePhase) { _, newPhase in
+                viewModel.handleSceneActivityChange(isActive: newPhase == .active)
+            }
+            .overlay(alignment: .top) {
+                transientHttpToastOverlay
+            }
+            .animation(.spring(response: 0.28, dampingFraction: 0.86), value: viewModel.transientToastMessage)
+    }
+
+    public var body: some View {
+        workspaceBaseView
+            #if os(macOS)
+            .toolbar { macWindowToolbarContent }
+            .toolbar(viewModel.isVideoFullscreen ? .hidden : .visible, for: .windowToolbar)
+            .background(MacWindowChromeConfigurator(isFullscreen: viewModel.isVideoFullscreen))
+            #endif
+            .sheet(isPresented: $viewModel.isShowingImportSheet) {
+                ImportPlaylistSheet(viewModel: viewModel)
+            }
+            .sheet(item: $editingPlaylist) { playlist in
+                editLiveFeedSheet(for: playlist)
+            }
+            .sheet(isPresented: $viewModel.isShowingCastSheet) {
+                CastControlSheet(viewModel: viewModel)
+            }
+            .sheet(isPresented: $viewModel.isShowingNetworkSheet) {
+                NetworkProxySheet(viewModel: viewModel)
+            }
+            .alert(
+                "Ferrite Notice",
+                isPresented: Binding(
+                    get: { viewModel.bannerError != nil },
+                    set: { if !$0 { viewModel.bannerError = nil } }
+                )
+            ) {
+                Button("OK", role: .cancel) { viewModel.bannerError = nil }
+            } message: {
+                Text(viewModel.bannerError ?? "")
+            }
     }
 
     private var standardChromeLayout: some View {
