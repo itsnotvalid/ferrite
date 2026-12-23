@@ -711,6 +711,77 @@ pub unsafe extern "C" fn ferrite_media_session_flush(handle: *mut FerriteMediaSe
 }
 
 #[no_mangle]
+pub unsafe extern "C" fn ferrite_media_session_set_external_audio_fmp4_init(
+    handle: *mut FerriteMediaSessionHandle,
+    data: *const u8,
+    len: usize,
+) -> bool {
+    if handle.is_null() || data.is_null() || len == 0 {
+        return false;
+    }
+    catch_unwind(AssertUnwindSafe(|| {
+        (*handle)
+            .session
+            .set_external_audio_fmp4_init(slice::from_raw_parts(data, len))
+    }))
+    .unwrap_or(false)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn ferrite_media_session_notify_external_audio_segment(
+    handle: *mut FerriteMediaSessionHandle,
+    discontinuity: bool,
+) {
+    if handle.is_null() {
+        return;
+    }
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        (*handle)
+            .session
+            .notify_external_audio_segment(discontinuity);
+    }));
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn ferrite_media_session_push_external_audio(
+    handle: *mut FerriteMediaSessionHandle,
+    chunk_ptr: *const u8,
+    chunk_len: usize,
+) -> i32 {
+    if handle.is_null() || (chunk_ptr.is_null() && chunk_len > 0) {
+        return -1;
+    }
+    catch_unwind(AssertUnwindSafe(|| {
+        let h = &mut *handle;
+        let chunk = if chunk_len == 0 {
+            &[][..]
+        } else {
+            slice::from_raw_parts(chunk_ptr, chunk_len)
+        };
+        let events = h.session.push_external_audio_chunk(chunk);
+        dispatch_pipeline_events(&h.callbacks, &events);
+        0
+    }))
+    .unwrap_or(-2)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn ferrite_media_session_flush_external_audio(
+    handle: *mut FerriteMediaSessionHandle,
+) -> i32 {
+    if handle.is_null() {
+        return -1;
+    }
+    catch_unwind(AssertUnwindSafe(|| {
+        let h = &mut *handle;
+        let events = h.session.flush_external_audio();
+        dispatch_pipeline_events(&h.callbacks, &events);
+        0
+    }))
+    .unwrap_or(-2)
+}
+
+#[no_mangle]
 pub unsafe extern "C" fn ferrite_media_session_recommended_rate(
     handle: *mut FerriteMediaSessionHandle,
     buffered_ms: f64,
@@ -1370,9 +1441,6 @@ fn hls_variant_json(best: Option<&ferrite_media::HlsVariant>) -> String {
     let Some(best) = best else {
         return r#"{"kind":"fallback","reason":"empty_master"}"#.to_string();
     };
-    if best.has_external_audio {
-        return r#"{"kind":"fallback","reason":"hls_external_audio"}"#.to_string();
-    }
     let mut out = String::from("{\"kind\":\"variant\",\"uri\":");
     push_json_str(&mut out, &best.uri);
     out.push_str(",\"bandwidth\":");
@@ -1393,6 +1461,12 @@ fn hls_variant_json(best: Option<&ferrite_media::HlsVariant>) -> String {
     push_json_str(&mut out, &best.resolution_label());
     out.push_str(",\"videoRange\":");
     push_json_str(&mut out, best.effective_video_range());
+    out.push_str(",\"audioGroup\":");
+    push_json_opt_str(&mut out, best.audio_group.as_deref());
+    out.push_str(",\"audioUri\":");
+    push_json_opt_str(&mut out, best.audio_uri.as_deref());
+    out.push_str(",\"hasExternalAudio\":");
+    out.push_str(if best.has_external_audio { "true" } else { "false" });
     out.push('}');
     out
 }

@@ -12,6 +12,32 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) pair
 
 ---
 
+## [v0.3.0-pre.8] — 2026-12-23 (Pre-release)
+
+**Tag:** `v0.3.0-pre.8` · **Compare:** [`v0.3.0-pre.7...v0.3.0-pre.8`](https://github.com/ngjames/ferrite/compare/v0.3.0-pre.7...v0.3.0-pre.8)
+
+Adopts macOS 26 native **Liquid Glass unified toolbar** chrome with draggable glass window surfaces across macOS, Linux, and Windows; implements native pure-Rust **HLS external audio rendition (`#EXT-X-MEDIA:TYPE=AUDIO`)** playback (eliminating `hls_external_audio` fallbacks across fMP4, MPEG-TS, and RFC 8216 packed audio); and resolves Apple App Transport Security (ATS) HTTP blocking with a non-blocking auto-dismissing unencrypted HTTP toast notice.
+
+### Release Highlights
+
+#### Native Liquid Glass Upper Bar & Cross-OS Top-Bar Window Dragging
+- **macOS Native Liquid Glass Unified Toolbar (`FerriteApp.swift`, `MainWorkspaceView.swift`, `LiquidGlassDesign.swift`, `UniversalModels.swift`)**: Adopted `.windowStyle(.titleBar)` + `.windowToolbarStyle(.unified(showsTitle: false))`, moved workspace navigation into SwiftUI `.toolbar` (`ToolbarItem(placement: .principal)` segmented `Picker` with macOS 26's draggable Liquid Glass selection lens, leading `.navigation` sidebar toggle, and trailing `.primaryAction` Live TV actions), and added `MacWindowChromePolicy` / `MacWindowChromeConfigurator` (`titleVisibility = .hidden`, `titlebarAppearsTransparent = true`, `.fullSizeContentView`, `isMovableByWindowBackground = !isFullscreen`, `.unified` toolbar style) so dragging the glass upper bar moves the window smoothly.
+- **Linux & Windows Top-Bar Dragging (`apps/linux/src/gtk_ui.rs`, `apps/windows/src/win32_ui.rs`)**: Wrapped the GTK4 top workspace bar in dynamically loaded `GtkWindowHandle` on Linux (Wayland & X11) and forwarded empty top-bar clicks to `WM_NCLBUTTONDOWN` (`HTCAPTION`) on Windows.
+
+#### Native Rust HLS External Audio Renditions (`hls_external_audio` Fix)
+- **HLS Audio Rendition Parsing (`crates/ferrite-media/src/hls.rs`)**: Added `HlsAudioRendition` and `parse_hls_audio_renditions`, resolving `#EXT-X-MEDIA:TYPE=AUDIO` (`DEFAULT=YES` > `AUTOSELECT=YES` > playlist order) into `HlsVariant.audio_group` and `HlsVariant.audio_uri`.
+- **Dual-Rendition Rust Demuxer (`crates/ferrite-media/src/pipeline.rs`)**: Added `ExternalAudioState` inside `TsMediaSession` (`set_external_audio_fmp4_init`, `notify_external_audio_segment`, `push_external_audio_chunk`, `flush_external_audio`) supporting **CMAF/fMP4 audio**, **MPEG-TS audio**, and **RFC 8216 §3.4 Packed Audio** (parsing ID3v2 `PRIV` `com.apple.streaming.transportStreamTimestamp` `90 kHz` timestamps followed by ADTS AAC, AC-3, E-AC-3, MP2/MP3, or LOAS/LATM) on the shared `90 kHz` timeline.
+- **C-ABI, JNI & All 4 Platform HLS Drivers (`crates/ferrite-ffi/`, `RustSampleBufferEngine.swift`, `FerriteCodecEngine.kt`, `gst_media.rs`, `win32_media.rs`)**: Updated `hls_variant_json` to return `audioUri` instead of `hls_external_audio` fallback, exported 4 new C-ABI and JNI external-audio functions, and wired companion external-audio HLS fetchers (with dedicated audio headroom pacing on Apple and clean cancellation across all OSes).
+
+#### Apple ATS & Android HTTP Stream Compatibility + Auto-Dismissing HTTP Toast
+- **Unblocked HTTP IPTV/HLS Streams (`apps/apple/Info.plist`, `apps/apple/project.yml`, `apps/android/app/src/main/res/xml/network_security_config.xml`)**: Enabled `NSAllowsArbitraryLoads` and `NSAllowsArbitraryLoadsInMedia` alongside `NSAllowsLocalNetworking` across macOS, iOS/iPadOS, and tvOS (and `cleartextTrafficPermitted="true"` on Android) so standard `http://` IPTV feeds and HLS segments load without OS transport rejection.
+- **Non-Blocking Auto-Dismissing Unencrypted HTTP Pop-up (`AppViewModel.swift`, `HybridPlayerCoordinator.swift`, `MainWorkspaceView.swift`, `TvOSLivingRoomView.swift`)**: Added a compact, floating Liquid Glass toast banner (`.allowsHitTesting(false)`) that appears for 3.5 seconds and auto-dismisses whenever an unencrypted `http://` stream, playlist, Xtream server, or EPG feed is used—never rejecting playback.
+
+#### Verification & New Tests
+- Added Rust integration tests (`hls_external_audio_rendition_selection_and_packed_id3_adts_demux`, `hls_external_audio_fmp4_and_video_fmp4_dual_rendition_session`), C-ABI smoke tests (`c_abi_smoke.c`), Android Kotlin JNI tests (`NativeBridgeJniTest.kt`), and Apple XCTest coverage (`SecurityAuditTests.swift`) for `MacWindowChromePolicy`, ATS `Info.plist` keys, and auto-dismissing HTTP toasts.
+
+---
+
 ## [v0.3.0-pre.7] — 2026-12-23 (Pre-release)
 
 **Tag:** `v0.3.0-pre.7` · **Compare:** [`v0.3.0-pre.6...v0.3.0-pre.7`](https://github.com/ngjames/ferrite/compare/v0.3.0-pre.6...v0.3.0-pre.7)

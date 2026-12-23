@@ -198,6 +198,7 @@ public final class RustSampleBufferEngine: NSObject {
     private var activeDataTask: URLSessionDataTask?
     private var isDataTaskSuspended: Bool = false
     private var hlsLoopTask: Task<Void, Never>?
+    private var hlsExternalAudioTask: Task<Void, Never>?
     private var hlsSubtitleTask: Task<Void, Never>?
     private var metricsTimer: DispatchSourceTimer?
 
@@ -609,6 +610,7 @@ public final class RustSampleBufferEngine: NSObject {
 
     private func stopSync() {
         hlsLoopTask?.cancel()
+        hlsExternalAudioTask?.cancel()
         hlsSubtitleTask?.cancel()
         activeDataTask?.cancel()
         metricsTimer?.cancel()
@@ -629,6 +631,8 @@ public final class RustSampleBufferEngine: NSObject {
         sessionGeneration &+= 1
         hlsLoopTask?.cancel()
         hlsLoopTask = nil
+        hlsExternalAudioTask?.cancel()
+        hlsExternalAudioTask = nil
         hlsSubtitleTask?.cancel()
         hlsSubtitleTask = nil
         activeDataTask?.cancel()
@@ -729,6 +733,37 @@ public final class RustSampleBufferEngine: NSObject {
                     return true
                 }
                 return aheadMs >= highWaterMs
+            }
+            if !shouldWait {
+                return
+            }
+            try? await Task.sleep(nanoseconds: 80_000_000)
+        }
+    }
+
+    private func waitForAudioBufferHeadroom(highWaterMs: Double) async {
+        while !Task.isCancelled {
+            let shouldWait: Bool = mediaQueue.sync {
+                guard self.sessionHandle != nil else { return false }
+                if self.audioQueueCount >= 900 {
+                    return true
+                }
+                guard let maxAudPTS = self.highestBufferedAudioPTS90k else {
+                    return false
+                }
+                let audioAheadMs: Double
+                if self.hasLockedClock {
+                    let curSec = CMTimeGetSeconds(self.synchronizer.currentTime())
+                    audioAheadMs = curSec.isFinite ? max(0.0, (Double(maxAudPTS) / 90_000.0 - curSec) * 1000.0) : 0.0
+                } else if let anchor = self.firstAudioPTS90k {
+                    audioAheadMs = max(0.0, Double(maxAudPTS - anchor) / 90.0)
+                } else {
+                    audioAheadMs = 0.0
+                }
+                if self.isPaused && audioAheadMs >= 2_500.0 {
+                    return true
+                }
+                return audioAheadMs >= highWaterMs
             }
             if !shouldWait {
                 return
@@ -867,6 +902,18 @@ public final class RustSampleBufferEngine: NSObject {
                     )
 
                     if action.kind == "variant", let variantURI = action.uri, let nextURL = URL(string: variantURI) {
+                        if let audioURI = action.audioUri, !audioURI.isEmpty, let audioURL = URL(string: audioURI) {
+                            self.mediaQueue.async { [weak self] in
+                                guard let self, self.sessionGeneration == gen else { return }
+                                self.startHlsExternalAudioFetcherLocked(
+                                    audioManifestURL: audioURL,
+                                    userAgent: userAgent,
+                                    referer: referer,
+                                    proxyMode: proxyMode,
+                                    proxyURL: proxyURL
+                                )
+                            }
+                        }
                         currentManifestURL = nextURL
                         continue
                     }
@@ -1013,6 +1060,172 @@ public final class RustSampleBufferEngine: NSObject {
                         }
                         return
                     }
+                    try? await Task.sleep(nanoseconds: 400_000_000)
+                }
+            }
+        }
+    }
+
+    private func startHlsExternalAudioFetcherLocked(
+        audioManifestURL: URL,
+        userAgent: String?,
+        referer: String?,
+        proxyMode: ProxyModePreference,
+        proxyURL: String
+    ) {
+        hlsExternalAudioTask?.cancel()
+        let gen = sessionGeneration
+        hlsExternalAudioTask = Task.detached(priority: .userInitiated) { [weak self] in
+            guard let audioHls = ferrite_hls_session_new(3) else { return }
+            defer { ferrite_hls_session_free(audioHls) }
+
+            let client = ChunkedHLSClient(proxyMode: proxyMode, proxyURL: proxyURL)
+            defer { client.invalidateAndCancel() }
+
+            var currentAudioURL = audioManifestURL
+            var fetchedAudioInitMapURI: String? = nil
+            var consecutiveErrors = 0
+
+            while !Task.isCancelled {
+                guard let self else { return }
+                let pollStartedAt = CACurrentMediaTime()
+                do {
+                    var req = URLRequest(url: currentAudioURL)
+                    req.cachePolicy = .reloadIgnoringLocalCacheData
+                    Self.applyCustomHeaders(&req, userAgent: userAgent, referer: referer)
+                    let (mData, mResp) = try await client.fetchData(for: req)
+                    if let http = mResp as? HTTPURLResponse, !(200..<300).contains(http.statusCode) {
+                        consecutiveErrors += 1
+                        if consecutiveErrors >= 4 { return }
+                        try await Task.sleep(nanoseconds: 400_000_000)
+                        continue
+                    }
+                    consecutiveErrors = 0
+                    let effectiveURL = mResp.url ?? currentAudioURL
+                    currentAudioURL = effectiveURL
+                    guard let mText = String(data: mData, encoding: .utf8) else { return }
+
+                    let rawPtr = effectiveURL.absoluteString.withCString { uCStr in
+                        mText.withCString { tCStr in
+                            ferrite_hls_session_ingest_json(audioHls, uCStr, tCStr, 0)
+                        }
+                    }
+                    guard let rawPtr else { return }
+                    let jsonStr = String(cString: rawPtr)
+                    ferrite_string_free(rawPtr)
+
+                    let action = try JSONDecoder().decode(HlsIngestResponse.self, from: Data(jsonStr.utf8))
+                    if action.kind == "variant", let vURI = action.uri, let nextURL = URL(string: vURI) {
+                        currentAudioURL = nextURL
+                        continue
+                    }
+                    if action.kind == "fallback" {
+                        return
+                    }
+
+                    let targetDur = max(0.5, action.targetDuration ?? 2.0)
+                    let isVod = (action.isEndlist == true)
+
+                    if let mapURI = action.initMapUri, mapURI != fetchedAudioInitMapURI {
+                        guard let mapURL = URL(string: mapURI) else { return }
+                        var mapReq = URLRequest(url: mapURL)
+                        Self.applyCustomHeaders(&mapReq, userAgent: userAgent, referer: referer)
+                        let (mapBytes, mapResp) = try await client.fetchData(for: mapReq)
+                        if Task.isCancelled { return }
+                        guard let http = mapResp as? HTTPURLResponse,
+                              (200..<300).contains(http.statusCode), !mapBytes.isEmpty else {
+                            return
+                        }
+                        let ready = self.mediaQueue.sync {
+                            guard !Task.isCancelled, self.sessionGeneration == gen, let h = self.sessionHandle else { return false }
+                            return mapBytes.withUnsafeBytes { rawBuf in
+                                ferrite_media_session_set_external_audio_fmp4_init(
+                                    h, rawBuf.bindMemory(to: UInt8.self).baseAddress, rawBuf.count
+                                )
+                            }
+                        }
+                        if !ready { return }
+                        fetchedAudioInitMapURI = mapURI
+                    }
+
+                    let segments = action.segments ?? []
+                    let highWaterMs = isVod
+                        ? 10_000.0
+                        : max(8_000.0, targetDur * 2.5 * 1000.0)
+
+                    for seg in segments {
+                        if Task.isCancelled { return }
+                        await self.waitForAudioBufferHeadroom(highWaterMs: highWaterMs)
+                        if Task.isCancelled { return }
+                        guard let segURL = URL(string: seg.uri) else { continue }
+
+                        var segReq = URLRequest(url: segURL)
+                        Self.applyCustomHeaders(&segReq, userAgent: userAgent, referer: referer)
+                        let (chunkStream, segResp): (AsyncThrowingStream<Data, Error>, URLResponse)
+                        do {
+                            (chunkStream, segResp) = try await client.streamChunks(for: segReq)
+                        } catch {
+                            if Task.isCancelled { return }
+                            continue
+                        }
+                        if let http = segResp as? HTTPURLResponse, !(200..<300).contains(http.statusCode) {
+                            continue
+                        }
+                        if Task.isCancelled { return }
+
+                        let segAlive: Bool = self.mediaQueue.sync {
+                            guard self.sessionGeneration == gen, let h = self.sessionHandle else { return false }
+                            if seg.discontinuity {
+                                self.markNextAudioDiscontinuity = true
+                            }
+                            ferrite_media_session_notify_external_audio_segment(h, seg.discontinuity)
+                            return true
+                        }
+                        if !segAlive { return }
+
+                        do {
+                            for try await dataChunk in chunkStream {
+                                if Task.isCancelled { return }
+                                if dataChunk.isEmpty { continue }
+                                let pushed: Bool = self.mediaQueue.sync {
+                                    guard self.sessionGeneration == gen, let h = self.sessionHandle else { return false }
+                                    dataChunk.withUnsafeBytes { rawBuf in
+                                        if let base = rawBuf.bindMemory(to: UInt8.self).baseAddress {
+                                            _ = ferrite_media_session_push_external_audio(h, base, rawBuf.count)
+                                        }
+                                    }
+                                    return true
+                                }
+                                if !pushed { return }
+                            }
+                        } catch {
+                            if Task.isCancelled { return }
+                            continue
+                        }
+
+                        if Task.isCancelled { return }
+                        let flushed: Bool = self.mediaQueue.sync {
+                            guard self.sessionGeneration == gen, let h = self.sessionHandle else { return false }
+                            _ = ferrite_media_session_flush_external_audio(h)
+                            return true
+                        }
+                        if !flushed { return }
+                    }
+
+                    if isVod { return }
+
+                    let elapsed = CACurrentMediaTime() - pollStartedAt
+                    let minPollPeriod = segments.isEmpty
+                        ? max(0.35, min(1.0, targetDur * 0.25))
+                        : max(0.45, min(2.0, targetDur * 0.45))
+                    let remainingSleep = minPollPeriod - elapsed
+                    if remainingSleep > 0.05 {
+                        try await Task.sleep(nanoseconds: UInt64(remainingSleep * 1_000_000_000))
+                    }
+                } catch {
+                    if Task.isCancelled { return }
+                    consecutiveErrors += 1
+                    if consecutiveErrors >= 4 { return }
                     try? await Task.sleep(nanoseconds: 400_000_000)
                 }
             }

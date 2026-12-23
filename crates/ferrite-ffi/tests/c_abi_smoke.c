@@ -315,9 +315,25 @@ int main(void) {
     assert(segments && strstr(segments, "\"initMapUri\":\"https://x.test/live/init.mp4\""));
     assert(strstr(segments, "https://x.test/live/part.m4s"));
     ferrite_string_free(segments);
+
+    const char *split_audio_hls =
+        "#EXTM3U\n"
+        "#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"aud\",NAME=\"English\",DEFAULT=YES,URI=\"audio.m3u8\"\n"
+        "#EXT-X-STREAM-INF:BANDWIDTH=4500000,RESOLUTION=1920x1080,AUDIO=\"aud\"\n"
+        "video.m3u8\n";
+    char *split_var = ferrite_hls_session_ingest_with_options_json(
+        hls, media_url, split_audio_hls, 0, 0, "auto"
+    );
+    assert(split_var != NULL);
+    assert(strstr(split_var, "\"kind\":\"variant\"") != NULL);
+    assert(strstr(split_var, "\"uri\":\"https://x.test/live/video.m3u8\"") != NULL);
+    assert(strstr(split_var, "\"audioUri\":\"https://x.test/live/audio.m3u8\"") != NULL);
+    assert(strstr(split_var, "\"hasExternalAudio\":true") != NULL);
+    assert(strstr(split_var, "hls_external_audio") == NULL);
+    ferrite_string_free(split_var);
     ferrite_hls_session_free(hls);
 
-    // 3. Phase 3: HTTP-FLV Push Session -> Zero-Copy Audio Callbacks + Format Stats + Subtitles
+    // 3. Phase 3: HTTP-FLV Push Session -> Zero-Copy Audio Callbacks + External HLS Audio + Format Stats + Subtitles
     FerriteMediaCallbacks cbs;
     memset(&cbs, 0, sizeof(cbs));
     cbs.on_audio_format = on_afmt;
@@ -327,6 +343,7 @@ int main(void) {
     assert(ms != NULL);
     const uint8_t invalid_init[] = {1, 2, 3};
     assert(!ferrite_media_session_set_fmp4_init(ms, invalid_init, sizeof(invalid_init)));
+    assert(!ferrite_media_session_set_external_audio_fmp4_init(ms, invalid_init, sizeof(invalid_init)));
 
     const uint8_t flv_bytes[] = {
         'F', 'L', 'V', 0x01, 0x04, 0, 0, 0, 9,
@@ -341,6 +358,23 @@ int main(void) {
 
     assert(ferrite_media_session_push(ms, flv_bytes, sizeof(flv_bytes)) == 0);
     assert(g_audio_formats == 1 && g_audio_samples == 1);
+
+    // Push RFC 8216 §3.4 ID3v2-timestamped (90000 ticks = 1.0s) packed ADTS AAC external audio frame
+    const uint8_t packed_adts[] = {
+        // ID3v2.4 header: body_len = 63 (10B PRIV frame header + 45B owner\0 + 8B BE u64 90000)
+        'I', 'D', '3', 0x04, 0x00, 0x00, 0x00, 0x00, 0x00, 63,
+        'P', 'R', 'I', 'V', 0x00, 0x00, 0x00, 53, 0x00, 0x00,
+        'c','o','m','.','a','p','p','l','e','.','s','t','r','e','a','m','i','n','g','.',
+        't','r','a','n','s','p','o','r','t','S','t','r','e','a','m','T','i','m','e','s','t','a','m','p','\0',
+        0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x5F, 0x90,
+        // 11-byte ADTS AAC-LC frame (48 kHz stereo, 1024 samples)
+        0xFF, 0xF1, 0x4C, 0x80, 0x01, 0x7F, 0xFC,
+        0x21, 0x10, 0x04, 0x60
+    };
+    ferrite_media_session_notify_external_audio_segment(ms, false);
+    assert(ferrite_media_session_push_external_audio(ms, packed_adts, sizeof(packed_adts)) == 0);
+    assert(ferrite_media_session_flush_external_audio(ms) == 0);
+    assert(g_audio_samples == 2);
 
     char *fmt_stats = ferrite_media_session_format_stats_json(ms, "auto");
     assert(fmt_stats != NULL);
@@ -361,7 +395,7 @@ int main(void) {
     ferrite_string_free(cues_json);
 
     FerriteDemuxStats st = ferrite_media_session_stats(ms);
-    assert(st.audio_frames == 1 && st.ts_packets == 2);
+    assert(st.audio_frames == 2 && st.ts_packets == 2);
     ferrite_media_session_free(ms);
 
     char *caps = ferrite_engine_capabilities_json();
@@ -370,6 +404,6 @@ int main(void) {
     assert(strstr(caps, "\"dolbyVisionPolicy\"") != NULL);
     ferrite_string_free(caps);
 
-    printf("All Ferrite C-ABI verifications (Catalog, M3U8 Filters, M3U8 Resolution Cap, Library Delete, Format Stats, MCP, HDR, Audio, Subtitles, Smart Routing, Cast, Capabilities) passed!\n");
+    printf("All Ferrite C-ABI verifications (Catalog, M3U8 Filters, M3U8 Resolution Cap, External HLS Audio, Library Delete, Format Stats, MCP, HDR, Audio, Subtitles, Smart Routing, Cast, Capabilities) passed!\n");
     return 0;
 }

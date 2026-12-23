@@ -174,6 +174,10 @@ object NativeBridge {
     @JvmStatic external fun nativeSessionSetFmp4Init(sessionHandle: Long, data: ByteArray): Int
     @JvmStatic external fun nativeSessionPush(sessionHandle: Long, chunk: ByteArray, offset: Int, length: Int): Int
     @JvmStatic external fun nativeSessionFlush(sessionHandle: Long): Int
+    @JvmStatic external fun nativeSessionSetExternalAudioFmp4Init(sessionHandle: Long, data: ByteArray): Int
+    @JvmStatic external fun nativeSessionNotifyExternalAudioSegment(sessionHandle: Long, discontinuity: Boolean)
+    @JvmStatic external fun nativeSessionPushExternalAudio(sessionHandle: Long, chunk: ByteArray, offset: Int, length: Int): Int
+    @JvmStatic external fun nativeSessionFlushExternalAudio(sessionHandle: Long): Int
     @JvmStatic external fun nativeSessionDrainDirect(sessionHandle: Long, directBuf: ByteBuffer): Int
     @JvmStatic external fun nativeSessionRecommendedRate(
         sessionHandle: Long,

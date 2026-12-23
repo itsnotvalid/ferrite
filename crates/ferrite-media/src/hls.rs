@@ -2,7 +2,7 @@
 // Copyright (c) 2026 James Ng
 
 use crate::probe::FallbackReason;
-use std::collections::{HashSet, VecDeque};
+use std::collections::VecDeque;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum HdrPreference {
@@ -39,7 +39,11 @@ pub struct HlsVariant {
     /// Apple HLS `SUPPLEMENTAL-CODECS` (e.g. `"dvh1.08.07/db4h"` for Dolby Vision).
     pub supplemental_codecs: Option<String>,
     pub audio_channels: Option<u8>,
-    /// Selecting the video playlist alone would discard a separate audio rendition.
+    /// Optional `#EXT-X-STREAM-INF` `AUDIO="..."` rendition group identifier.
+    pub audio_group: Option<String>,
+    /// Resolved external audio playlist URI when `AUDIO="..."` references a separate `#EXT-X-MEDIA:TYPE=AUDIO` URI.
+    pub audio_uri: Option<String>,
+    /// True when this variant references an external `#EXT-X-MEDIA:TYPE=AUDIO` playlist URI.
     pub has_external_audio: bool,
 }
 
@@ -219,27 +223,7 @@ pub fn parse_hls_manifest(base_url: &str, text: &str) -> HlsManifest {
         .any(|l| l.trim_start().starts_with("#EXT-X-STREAM-INF:"));
 
     if is_master {
-        let mut external_audio = HashSet::new();
-        for attrs in body
-            .lines()
-            .filter_map(|l| l.trim().strip_prefix("#EXT-X-MEDIA:"))
-        {
-            let mut audio = false;
-            let mut group = "";
-            let mut uri = "";
-            for (key, value) in split_hls_attributes(attrs) {
-                let value = value.trim_matches('"');
-                match key {
-                    "TYPE" => audio = value.eq_ignore_ascii_case("AUDIO"),
-                    "GROUP-ID" => group = value,
-                    "URI" => uri = value,
-                    _ => {}
-                }
-            }
-            if audio && !group.is_empty() && !uri.is_empty() {
-                external_audio.insert(group);
-            }
-        }
+        let audio_renditions = parse_hls_audio_renditions(base_url, body);
         let mut variants = Vec::new();
         let mut pending_inf: Option<&str> = None;
 
@@ -264,7 +248,7 @@ pub fn parse_hls_manifest(base_url: &str, text: &str) -> HlsManifest {
                 let mut video_range = None;
                 let mut supplemental_codecs = None;
                 let mut audio_channels = None;
-                let mut has_external_audio = false;
+                let mut audio_group: Option<String> = None;
 
                 for (k, v) in split_hls_attributes(attrs) {
                     match k {
@@ -282,7 +266,12 @@ pub fn parse_hls_manifest(base_url: &str, text: &str) -> HlsManifest {
                             frame_rate = v.parse::<f32>().ok().filter(|f| f.is_finite() && *f > 0.0)
                         }
                         "CODECS" => codecs = Some(v.trim_matches('"').to_string()),
-                        "AUDIO" => has_external_audio = external_audio.contains(v.trim_matches('"')),
+                        "AUDIO" => {
+                            let g = v.trim_matches('"').trim();
+                            if !g.is_empty() {
+                                audio_group = Some(g.to_string());
+                            }
+                        }
                         "VIDEO-RANGE" => video_range = Some(v.trim_matches('"').to_uppercase()),
                         "SUPPLEMENTAL-CODECS" => {
                             supplemental_codecs = Some(v.trim_matches('"').to_string())
@@ -295,6 +284,20 @@ pub fn parse_hls_manifest(base_url: &str, text: &str) -> HlsManifest {
                     }
                 }
 
+                let chosen_audio = audio_group.as_deref().and_then(|group_id| {
+                    audio_renditions
+                        .iter()
+                        .enumerate()
+                        .filter(|(_, r)| r.group_id == group_id && !r.uri.is_empty())
+                        .max_by_key(|(idx, r)| (r.is_default, r.autoselect, std::cmp::Reverse(*idx)))
+                        .map(|(_, r)| r)
+                });
+                let audio_uri = chosen_audio.map(|r| r.uri.clone());
+                let has_external_audio = audio_uri.is_some();
+                if audio_channels.is_none() {
+                    audio_channels = chosen_audio.and_then(|r| r.channels);
+                }
+
                 variants.push(HlsVariant {
                     uri: resolve_relative_url(base_url, line),
                     bandwidth,
@@ -305,6 +308,8 @@ pub fn parse_hls_manifest(base_url: &str, text: &str) -> HlsManifest {
                     video_range,
                     supplemental_codecs,
                     audio_channels,
+                    audio_group,
+                    audio_uri,
                     has_external_audio,
                 });
             }
@@ -796,6 +801,89 @@ pub fn parse_hls_subtitle_renditions(base_url: &str, text: &str) -> Vec<HlsSubti
                     language,
                     is_default,
                     is_forced,
+                    uri: u,
+                });
+            }
+        }
+    }
+
+    out
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HlsAudioRendition {
+    pub group_id: String,
+    pub name: String,
+    pub language: Option<String>,
+    pub channels: Option<u8>,
+    pub is_default: bool,
+    pub autoselect: bool,
+    pub uri: String,
+}
+
+/// Extracts `#EXT-X-MEDIA:TYPE=AUDIO` renditions with external `URI`s from an HLS Master Multivariant manifest.
+pub fn parse_hls_audio_renditions(base_url: &str, text: &str) -> Vec<HlsAudioRendition> {
+    let mut out = Vec::new();
+    let body = text.strip_prefix('\u{feff}').unwrap_or(text);
+
+    for raw in body.lines() {
+        let line = raw.trim();
+        let Some(attrs) = line.strip_prefix("#EXT-X-MEDIA:") else {
+            continue;
+        };
+        let mut is_audio = false;
+        let mut group_id = String::new();
+        let mut name = String::new();
+        let mut language = None;
+        let mut channels = None;
+        let mut is_default = false;
+        let mut autoselect = false;
+        let mut uri = None;
+
+        for (k, v) in split_hls_attributes(attrs) {
+            let unquoted = v.trim_matches('"').trim();
+            match k {
+                "TYPE" => is_audio = unquoted.eq_ignore_ascii_case("AUDIO"),
+                "GROUP-ID" => group_id = unquoted.to_string(),
+                "NAME" => name = unquoted.to_string(),
+                "LANGUAGE" => {
+                    if !unquoted.is_empty() {
+                        language = Some(unquoted.to_ascii_lowercase());
+                    }
+                }
+                "CHANNELS" => {
+                    let ch_str = unquoted.split('/').next().unwrap_or("");
+                    channels = ch_str.parse::<u8>().ok();
+                }
+                "DEFAULT" => is_default = unquoted.eq_ignore_ascii_case("YES"),
+                "AUTOSELECT" => autoselect = unquoted.eq_ignore_ascii_case("YES"),
+                "URI" => {
+                    if !unquoted.is_empty() {
+                        let resolved = resolve_relative_url(base_url, unquoted);
+                        if !resolved.is_empty() {
+                            uri = Some(resolved);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        if is_audio && !group_id.is_empty() {
+            if let Some(u) = uri {
+                if name.is_empty() {
+                    name = language
+                        .as_deref()
+                        .unwrap_or("Audio")
+                        .to_ascii_uppercase();
+                }
+                out.push(HlsAudioRendition {
+                    group_id,
+                    name,
+                    language,
+                    channels,
+                    is_default,
+                    autoselect,
                     uri: u,
                 });
             }

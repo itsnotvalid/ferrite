@@ -72,7 +72,7 @@ public extension View {
         #if os(tvOS)
         self.background(.thinMaterial)
         #else
-        self.background(.bar)
+        self.background(.ultraThinMaterial)
         #endif
     }
 }

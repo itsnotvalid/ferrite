@@ -84,8 +84,10 @@ public final class AppViewModel {
     public var castDevices: [CastDeviceItem] = []
     public var castSession = CastSessionRecord()
     public var bannerError: String?
+    public var transientToastMessage: String?
 
     private var clockTimerTask: Task<Void, Never>?
+    private var transientToastTask: Task<Void, Never>?
     nonisolated(unsafe) private var notificationObservers: [NSObjectProtocol] = []
 
     public init() {
@@ -99,6 +101,9 @@ public final class AppViewModel {
         primaryPlayer.catalogRef = self.catalog
         primaryPlayer.onCatchupFinished = { [weak self] channel, finishedCtx in
             self?.advanceAfterCatchup(channel: channel, finished: finishedCtx)
+        }
+        primaryPlayer.onUnencryptedHTTPNotice = { [weak self] url in
+            self?.notifyIfUnencryptedHTTP(url, context: "stream")
         }
 
         loadPersistedSettings()
@@ -311,6 +316,9 @@ public final class AppViewModel {
         s.subtitlePosition = primaryPlayer.subtitlePosition
         s.hlsMaxHeight = primaryPlayer.hlsMaxHeight
         s.audioOutputModeCode = primaryPlayer.audioOutputModeCode
+        s.onUnencryptedHTTPNotice = { [weak self] url in
+            self?.notifyIfUnencryptedHTTP(url, context: "stream")
+        }
         return s
     }
 
@@ -548,6 +556,34 @@ public final class AppViewModel {
         return true
     }
 
+    public static func isUnencryptedHTTPURL(_ url: URL) -> Bool {
+        guard let scheme = url.scheme?.lowercased(),
+              scheme == "http",
+              let host = url.host,
+              !host.isEmpty
+        else { return false }
+        return true
+    }
+
+    public func showTransientToast(_ message: String, durationSeconds: Double = 3.5) {
+        let trimmed = message.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        transientToastTask?.cancel()
+        transientToastMessage = trimmed
+        let nanos = UInt64(max(0.15, durationSeconds) * 1_000_000_000.0)
+        transientToastTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: nanos)
+            guard !Task.isCancelled else { return }
+            self?.transientToastMessage = nil
+        }
+    }
+
+    public func notifyIfUnencryptedHTTP(_ url: URL, context: String = "stream") {
+        guard Self.isUnencryptedHTTPURL(url) else { return }
+        let host = url.host ?? "remote server"
+        showTransientToast("Unencrypted HTTP \(context) (\(host)) — continuing without HTTPS", durationSeconds: 3.5)
+    }
+
     public func importFromURL(name: String, urlString: String) async {
         guard let catalog else { return }
         guard let url = URL(string: urlString.trimmingCharacters(in: .whitespacesAndNewlines)),
@@ -556,6 +592,7 @@ public final class AppViewModel {
             bannerError = "Invalid playlist URL (only http:// and https:// are supported)"
             return
         }
+        notifyIfUnencryptedHTTP(url, context: "playlist")
         do {
             let summary = try await catalog.importPlaylistFromURL(name: name, url: url)
             selectedPlaylistId = summary.id
@@ -579,6 +616,7 @@ public final class AppViewModel {
             bannerError = "Invalid Xtream server URL (only http:// and https:// are supported)"
             return
         }
+        notifyIfUnencryptedHTTP(parsedSrv, context: "Xtream server")
         do {
             let summary = try await catalog.importXtreamAccount(
                 name: name,
@@ -604,6 +642,9 @@ public final class AppViewModel {
             .filter(Self.isSafeHttpURL)
 
         guard !validURLs.isEmpty else { return }
+        if let firstHttp = validURLs.first(where: Self.isUnencryptedHTTPURL) {
+            notifyIfUnencryptedHTTP(firstHttp, context: "EPG guide")
+        }
         isSyncingEPG = true
         epgStatusText = "Syncing XMLTV guide…"
 
@@ -632,6 +673,7 @@ public final class AppViewModel {
               let url = URL(string: src),
               Self.isSafeHttpURL(url)
         else { return }
+        notifyIfUnencryptedHTTP(url, context: "playlist")
         if playlist.sourceKind == "m3u" {
             do {
                 let sum = try await catalog.importPlaylistFromURL(
@@ -671,6 +713,7 @@ public final class AppViewModel {
             bannerError = "Invalid Live Feed URL (only http:// and https:// are supported)"
             return
         }
+        notifyIfUnencryptedHTTP(url, context: "playlist")
         do {
             let sum = try await catalog.importPlaylistFromURL(
                 existingId: playlist.id,

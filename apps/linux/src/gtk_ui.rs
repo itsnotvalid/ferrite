@@ -92,6 +92,8 @@ pub struct GtkApi {
     pub gtk_box_new: unsafe extern "C" fn(c_int, c_int) -> *mut GtkWidget,
     pub gtk_box_append: unsafe extern "C" fn(*mut GtkWidget, *mut GtkWidget),
     pub gtk_box_remove: Option<unsafe extern "C" fn(*mut GtkWidget, *mut GtkWidget)>,
+    pub gtk_window_handle_new: Option<unsafe extern "C" fn() -> *mut GtkWidget>,
+    pub gtk_window_handle_set_child: Option<unsafe extern "C" fn(*mut GtkWidget, *mut GtkWidget)>,
     pub gtk_widget_get_first_child: Option<unsafe extern "C" fn(*mut GtkWidget) -> *mut GtkWidget>,
     pub gtk_widget_get_parent: Option<unsafe extern "C" fn(*mut GtkWidget) -> *mut GtkWidget>,
 
@@ -203,6 +205,8 @@ impl GtkApi {
                     gtk_box_new: gtk.sym("gtk_box_new")?,
                     gtk_box_append: gtk.sym("gtk_box_append")?,
                     gtk_box_remove: gtk.sym("gtk_box_remove").ok(),
+                    gtk_window_handle_new: gtk.sym("gtk_window_handle_new").ok(),
+                    gtk_window_handle_set_child: gtk.sym("gtk_window_handle_set_child").ok(),
                     gtk_widget_get_first_child: gtk.sym("gtk_widget_get_first_child").ok(),
                     gtk_widget_get_parent: gtk.sym("gtk_widget_get_parent").ok(),
 
@@ -1153,7 +1157,6 @@ unsafe extern "C" fn on_app_activate(app: *mut GtkApplication, user_data: *mut c
     // 0. Top Workspace Mode Bar (7 workspaces: Library, Live TV, dedicated Video, TV Guide, Shares, Plugins, Preferences)
     let tab_bar = (gtk.gtk_box_new)(GTK_ORIENTATION_HORIZONTAL, 6);
     add_class(gtk, tab_bar, "tabbar");
-    ctx.tab_bar_box = tab_bar;
     (gtk.gtk_box_append)(tab_bar, make_btn(gtk, "Library", on_tab_library_clicked, user_data));
     (gtk.gtk_box_append)(tab_bar, make_btn(gtk, "Live TV", on_tab_livetv_clicked, user_data));
     (gtk.gtk_box_append)(tab_bar, make_btn(gtk, "Video", on_tab_video_clicked, user_data));
@@ -1165,7 +1168,22 @@ unsafe extern "C" fn on_app_activate(app: *mut GtkApplication, user_data: *mut c
     (gtk.gtk_box_append)(tab_bar, spacer);
     (gtk.gtk_box_append)(tab_bar, make_btn(gtk, "PiP", on_pip_toggle_clicked, user_data));
     (gtk.gtk_box_append)(tab_bar, make_btn(gtk, "Preferences", on_tab_settings_clicked, user_data));
-    (gtk.gtk_box_append)(root_vbox, tab_bar);
+    if let (Some(handle_new), Some(handle_set_child)) =
+        (gtk.gtk_window_handle_new, gtk.gtk_window_handle_set_child)
+    {
+        let handle = handle_new();
+        if !handle.is_null() {
+            handle_set_child(handle, tab_bar);
+            ctx.tab_bar_box = handle;
+            (gtk.gtk_box_append)(root_vbox, handle);
+        } else {
+            ctx.tab_bar_box = tab_bar;
+            (gtk.gtk_box_append)(root_vbox, tab_bar);
+        }
+    } else {
+        ctx.tab_bar_box = tab_bar;
+        (gtk.gtk_box_append)(root_vbox, tab_bar);
+    }
 
     // 1. Left Resizable Sidebar (min width 160px, initial persisted `sidebar_width`)
     let sidebar = (gtk.gtk_box_new)(GTK_ORIENTATION_VERTICAL, 8);

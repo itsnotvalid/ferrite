@@ -519,3 +519,78 @@ public struct LiquidGlassSettingsCard<Content: View>: View {
         .liquidGlassCard(cornerRadius: 20)
     }
 }
+
+#if os(macOS)
+/// Configures an AppKit `NSWindow` for macOS 26 native Liquid Glass unified toolbar chrome
+/// so content extends beneath the translucent glass bar and dragging the glass surface moves the window.
+@MainActor
+public enum MacWindowChromePolicy {
+    public static func configure(_ window: NSWindow, isFullscreen: Bool) {
+        window.titleVisibility = .hidden
+        window.titlebarAppearsTransparent = true
+        window.isMovableByWindowBackground = !isFullscreen
+        if !window.styleMask.contains(.fullSizeContentView) {
+            window.styleMask.insert(.fullSizeContentView)
+        }
+        window.toolbarStyle = .unified
+        window.toolbar?.isVisible = !isFullscreen
+    }
+}
+
+/// Invisible NSView hook that applies `MacWindowChromePolicy` whenever the hosting window attaches or toggles fullscreen.
+public struct MacWindowChromeConfigurator: NSViewRepresentable {
+    public var isFullscreen: Bool
+
+    public init(isFullscreen: Bool) {
+        self.isFullscreen = isFullscreen
+    }
+
+    public func makeNSView(context: Context) -> ChromeObserverView {
+        let view = ChromeObserverView()
+        view.isFullscreen = isFullscreen
+        return view
+    }
+
+    public func updateNSView(_ nsView: ChromeObserverView, context: Context) {
+        nsView.isFullscreen = isFullscreen
+        nsView.applyWindowPolicy()
+    }
+
+    public final class ChromeObserverView: NSView {
+        public var isFullscreen: Bool = false
+
+        public override func viewDidMoveToWindow() {
+            super.viewDidMoveToWindow()
+            applyWindowPolicy()
+        }
+
+        public func applyWindowPolicy() {
+            guard let window else { return }
+            let fullscreen = isFullscreen
+            Task { @MainActor in
+                MacWindowChromePolicy.configure(window, isFullscreen: fullscreen)
+            }
+        }
+    }
+}
+
+/// Native AppKit drag surface allowing users to drag the window directly from custom glass regions.
+public struct MacWindowDragRegion: NSViewRepresentable {
+    public init() {}
+
+    public func makeNSView(context: Context) -> DragHandleNSView {
+        DragHandleNSView()
+    }
+
+    public func updateNSView(_ nsView: DragHandleNSView, context: Context) {}
+
+    public final class DragHandleNSView: NSView {
+        public override var mouseDownCanMoveWindow: Bool { true }
+
+        public override func mouseDown(with event: NSEvent) {
+            window?.performDrag(with: event)
+        }
+    }
+}
+#endif
+

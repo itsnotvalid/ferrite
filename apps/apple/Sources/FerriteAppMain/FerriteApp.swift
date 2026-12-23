@@ -35,6 +35,8 @@ struct FerriteApp: App {
             MainWorkspaceView(viewModel: viewModel)
                 .frame(minWidth: 960, minHeight: 600)
         }
+        .windowStyle(.titleBar)
+        .windowToolbarStyle(.unified(showsTitle: false))
         .windowResizability(.contentMinSize)
         .defaultSize(width: 1380, height: 840)
         .commands {

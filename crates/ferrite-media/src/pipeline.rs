@@ -188,8 +188,321 @@ enum ActiveDemuxMode {
     Fmp4(Fmp4Demuxer),
 }
 
+enum ExternalAudioMode {
+    Undecided,
+    Fmp4(Fmp4Demuxer),
+    MpegTs,
+    PackedAudio,
+}
+
+/// Companion demuxer for HLS `#EXT-X-MEDIA:TYPE=AUDIO` separate audio renditions.
+/// Supports all three RFC 8216 segment container types:
+/// - CMAF / fMP4 audio (`#EXT-X-MAP` init + `moof`/`mdat`)
+/// - MPEG-TS audio-only transport segments
+/// - RFC 8216 §3.4 Packed Audio (optional leading ID3v2 `PRIV` `com.apple.streaming.transportStreamTimestamp`
+///   followed by raw ADTS AAC, AC-3, E-AC-3, MP2/MP3, or LOAS/LATM)
+struct ExternalAudioState {
+    mode: ExternalAudioMode,
+    probe_prefix: Vec<u8>,
+    ts_demuxer: MpegTsDemuxer,
+    audio_framer: BroadcastAudioFramer,
+    packed_buf: Vec<u8>,
+    packed_pts_90k: i64,
+    packed_pts_initialized: bool,
+}
+
+impl ExternalAudioState {
+    const MAX_PACKED_SEGMENT_BYTES: usize = 16 * 1024 * 1024;
+
+    fn new() -> Self {
+        Self {
+            mode: ExternalAudioMode::Undecided,
+            probe_prefix: Vec::new(),
+            ts_demuxer: MpegTsDemuxer::new(),
+            audio_framer: BroadcastAudioFramer::new(),
+            packed_buf: Vec::new(),
+            packed_pts_90k: 0,
+            packed_pts_initialized: false,
+        }
+    }
+
+    fn set_fmp4_init(&mut self, bytes: &[u8]) -> bool {
+        let Some(demux) = Fmp4Demuxer::from_init(bytes) else {
+            return false;
+        };
+        self.mode = ExternalAudioMode::Fmp4(demux);
+        self.probe_prefix.clear();
+        self.packed_buf.clear();
+        true
+    }
+
+    fn notify_segment_boundary(&mut self, discontinuity: bool) {
+        self.ts_demuxer.notify_segment_boundary(discontinuity);
+        self.packed_buf.clear();
+        if discontinuity {
+            self.probe_prefix.clear();
+            if let ExternalAudioMode::Fmp4(ref mut fmp4) = self.mode {
+                fmp4.notify_discontinuity();
+            }
+            self.audio_framer.reset();
+            self.packed_pts_initialized = false;
+        }
+    }
+
+    fn push_chunk(&mut self, chunk: &[u8]) -> Vec<NormalizedAudioFrame> {
+        let mut frames = Vec::new();
+        if chunk.is_empty() {
+            return frames;
+        }
+
+        let buffered;
+        let data = if matches!(self.mode, ExternalAudioMode::Undecided)
+            && (!self.probe_prefix.is_empty() || chunk.len() < 16)
+        {
+            self.probe_prefix.extend_from_slice(chunk);
+            if self.probe_prefix.len() < 16 {
+                return frames;
+            }
+            buffered = std::mem::take(&mut self.probe_prefix);
+            buffered.as_slice()
+        } else {
+            chunk
+        };
+
+        if matches!(self.mode, ExternalAudioMode::Undecided) {
+            if looks_like_fmp4(data) {
+                self.mode = ExternalAudioMode::Fmp4(Fmp4Demuxer::new());
+            } else if crate::probe::detect_mpeg_ts_sync(data).is_some()
+                || (data.len() >= 188 && data[0] == 0x47)
+            {
+                self.mode = ExternalAudioMode::MpegTs;
+            } else {
+                self.mode = ExternalAudioMode::PackedAudio;
+            }
+        }
+
+        match self.mode {
+            ExternalAudioMode::Fmp4(ref mut fmp4) => {
+                for ev in fmp4.push_bytes(data) {
+                    if let PipelineEvent::AudioFrame(af) = ev {
+                        frames.push(af);
+                    }
+                }
+            }
+            ExternalAudioMode::MpegTs => {
+                let demuxed = self.ts_demuxer.push_bytes(data);
+                self.consume_ts_audio(demuxed, &mut frames);
+            }
+            ExternalAudioMode::PackedAudio | ExternalAudioMode::Undecided => {
+                let remaining = Self::MAX_PACKED_SEGMENT_BYTES.saturating_sub(self.packed_buf.len());
+                if remaining > 0 {
+                    let take = remaining.min(data.len());
+                    self.packed_buf.extend_from_slice(&data[..take]);
+                }
+            }
+        }
+        frames
+    }
+
+    fn flush(&mut self) -> Vec<NormalizedAudioFrame> {
+        let mut frames = Vec::new();
+        if matches!(self.mode, ExternalAudioMode::Undecided) && !self.probe_prefix.is_empty() {
+            let prefix = std::mem::take(&mut self.probe_prefix);
+            if looks_like_fmp4(&prefix) {
+                self.mode = ExternalAudioMode::Fmp4(Fmp4Demuxer::new());
+                frames.extend(self.push_chunk(&prefix));
+            } else if crate::probe::detect_mpeg_ts_sync(&prefix).is_some() {
+                self.mode = ExternalAudioMode::MpegTs;
+                frames.extend(self.push_chunk(&prefix));
+            } else {
+                self.mode = ExternalAudioMode::PackedAudio;
+                self.packed_buf.extend_from_slice(&prefix);
+            }
+        }
+
+        match self.mode {
+            ExternalAudioMode::Fmp4(_) => {}
+            ExternalAudioMode::MpegTs => {
+                let demuxed = self.ts_demuxer.flush();
+                self.consume_ts_audio(demuxed, &mut frames);
+            }
+            ExternalAudioMode::PackedAudio => {
+                if !self.packed_buf.is_empty() {
+                    let raw = std::mem::take(&mut self.packed_buf);
+                    self.decode_packed_audio_segment(&raw, &mut frames);
+                }
+            }
+            ExternalAudioMode::Undecided => {}
+        }
+        frames
+    }
+
+    fn consume_ts_audio(
+        &mut self,
+        packets: Vec<DemuxPacket>,
+        out: &mut Vec<NormalizedAudioFrame>,
+    ) {
+        for pkt in packets {
+            if let DemuxPacket::AudioPes {
+                codec,
+                pts_90k,
+                payload,
+            } = pkt
+            {
+                out.extend(self.audio_framer.push_pes(codec, &payload, pts_90k));
+            }
+        }
+    }
+
+    fn decode_packed_audio_segment(&mut self, raw: &[u8], out: &mut Vec<NormalizedAudioFrame>) {
+        let (payload, id3_pts) = strip_id3v2_and_extract_hls_timestamp(raw);
+        if let Some(ts_90k) = id3_pts {
+            self.packed_pts_90k = ts_90k;
+            self.packed_pts_initialized = true;
+        }
+        if payload.is_empty() {
+            return;
+        }
+        let Some(codec) = detect_packed_audio_codec(payload) else {
+            return;
+        };
+        let base_pts = self.packed_pts_90k;
+        let emitted = self.audio_framer.push_pes(codec, payload, base_pts);
+        let mut last_end_pts = base_pts;
+        let sr = self
+            .audio_framer
+            .current_format()
+            .map(|f| f.sample_rate)
+            .filter(|&sr| sr > 0)
+            .unwrap_or(48_000) as i128;
+        for f in &emitted {
+            let dur_90k = ((f.sample_count as i128 * 90_000) / sr) as i64;
+            last_end_pts = f.pts_90k.saturating_add(dur_90k);
+        }
+        if !emitted.is_empty() {
+            self.packed_pts_90k = last_end_pts;
+            self.packed_pts_initialized = true;
+            out.extend(emitted);
+        }
+    }
+}
+
+/// Strips one or more leading ID3v2 tags from an RFC 8216 §3.4 packed audio segment and
+/// extracts the `90 kHz` MPEG-2 TS timestamp from `PRIV` owner
+/// `"com.apple.streaming.transportStreamTimestamp"`, if present.
+fn strip_id3v2_and_extract_hls_timestamp(mut data: &[u8]) -> (&[u8], Option<i64>) {
+    const HLS_TS_OWNER: &[u8] = b"com.apple.streaming.transportStreamTimestamp\0";
+    let mut extracted_pts: Option<i64> = None;
+
+    while data.len() >= 10 && &data[..3] == b"ID3" {
+        let ver_major = data[3];
+        let flags = data[5];
+        if (data[6] | data[7] | data[8] | data[9]) & 0x80 != 0 {
+            break;
+        }
+        let body_len = (((data[6] & 0x7F) as usize) << 21)
+            | (((data[7] & 0x7F) as usize) << 14)
+            | (((data[8] & 0x7F) as usize) << 7)
+            | ((data[9] & 0x7F) as usize);
+        let footer_len = if (flags & 0x10) != 0 { 10usize } else { 0usize };
+        let total_len = match 10usize.checked_add(body_len).and_then(|v| v.checked_add(footer_len)) {
+            Some(n) if n <= data.len() => n,
+            _ => break,
+        };
+        let tag_body = &data[10..10 + body_len];
+        let mut pos = 0usize;
+        // Skip optional extended header
+        if (flags & 0x40) != 0 && tag_body.len() >= 4 {
+            let ext_len = if ver_major >= 4 {
+                (((tag_body[0] & 0x7F) as usize) << 21)
+                    | (((tag_body[1] & 0x7F) as usize) << 14)
+                    | (((tag_body[2] & 0x7F) as usize) << 7)
+                    | ((tag_body[3] & 0x7F) as usize)
+            } else {
+                u32::from_be_bytes([tag_body[0], tag_body[1], tag_body[2], tag_body[3]]) as usize + 4
+            };
+            pos = pos.saturating_add(ext_len).min(tag_body.len());
+        }
+        while pos + 10 <= tag_body.len() {
+            let frame_id = &tag_body[pos..pos + 4];
+            if frame_id == [0, 0, 0, 0] {
+                break;
+            }
+            let frame_size = if ver_major >= 4 {
+                (((tag_body[pos + 4] & 0x7F) as usize) << 21)
+                    | (((tag_body[pos + 5] & 0x7F) as usize) << 14)
+                    | (((tag_body[pos + 6] & 0x7F) as usize) << 7)
+                    | ((tag_body[pos + 7] & 0x7F) as usize)
+            } else {
+                u32::from_be_bytes([
+                    tag_body[pos + 4],
+                    tag_body[pos + 5],
+                    tag_body[pos + 6],
+                    tag_body[pos + 7],
+                ]) as usize
+            };
+            pos += 10;
+            if frame_size == 0 || pos + frame_size > tag_body.len() {
+                break;
+            }
+            if frame_id == b"PRIV" {
+                let payload = &tag_body[pos..pos + frame_size];
+                if payload.starts_with(HLS_TS_OWNER) && payload.len() >= HLS_TS_OWNER.len() + 8 {
+                    let ts_bytes = &payload[HLS_TS_OWNER.len()..HLS_TS_OWNER.len() + 8];
+                    let raw_u64 = u64::from_be_bytes([
+                        ts_bytes[0],
+                        ts_bytes[1],
+                        ts_bytes[2],
+                        ts_bytes[3],
+                        ts_bytes[4],
+                        ts_bytes[5],
+                        ts_bytes[6],
+                        ts_bytes[7],
+                    ]);
+                    // RFC 8216 §3.4: 33-bit MPEG-2 TS 90 kHz timestamp stored in big-endian u64
+                    extracted_pts = Some((raw_u64 & 0x1_FFFF_FFFF) as i64);
+                }
+            }
+            pos += frame_size;
+        }
+        data = &data[total_len..];
+    }
+    (data, extracted_pts)
+}
+
+fn detect_packed_audio_codec(payload: &[u8]) -> Option<crate::audio::AudioCodec> {
+    use crate::audio::AudioCodec;
+    let scan_limit = payload.len().min(2048);
+    let mut i = 0usize;
+    while i + 2 <= scan_limit {
+        let b0 = payload[i];
+        let b1 = payload[i + 1];
+        if b0 == 0x0B && b1 == 0x77 && i + 6 <= payload.len() {
+            let bsid = payload[i + 5] >> 3;
+            return Some(if bsid > 10 { AudioCodec::Eac3 } else { AudioCodec::Ac3 });
+        }
+        if b0 == 0xFF && (b1 & 0xF6) == 0xF0 {
+            return Some(AudioCodec::AacLc);
+        }
+        if b0 == 0xFF && (b1 & 0xE0) == 0xE0 {
+            let layer = (b1 >> 1) & 0x03;
+            if layer == 1 {
+                return Some(AudioCodec::Mp3);
+            } else if layer == 2 {
+                return Some(AudioCodec::Mp2);
+            }
+        }
+        if b0 == 0x56 && (b1 & 0xE0) == 0xE0 {
+            return Some(AudioCodec::AacLatm);
+        }
+        i += 1;
+    }
+    None
+}
+
 /// Unified push/datagram media session supporting:
 /// - Raw HTTP-TS, HLS-TS, and disguised-image TS segments
+/// - CMAF / fMP4 HLS segments (`#EXT-X-MAP`) and separate `#EXT-X-MEDIA:TYPE=AUDIO` renditions
 /// - HTTP-FLV & Enhanced RTMP/FLV (`AVC`, `HEVC`, `AV1`, `Dolby Vision`, + `AAC`/`HE-AAC`/`E-AC-3`/`AC-4`/`Opus`/`FLAC`/`MP3`/`LPCM`)
 /// - UDP / RTP multicast & unicast datagrams with 16-bit sequence reordering
 /// - 7 HDR electro-optical & dynamic formats (`SDR`, `HLG`, `HDR10`, `HDR10+`, `Dolby Vision`, `HDR Vivid`, `SL-HDR`)
@@ -200,6 +513,7 @@ pub struct TsMediaSession {
     mode: ActiveDemuxMode,
     probe_prefix: Vec<u8>,
     demuxer: MpegTsDemuxer,
+    external_audio: ExternalAudioState,
     rtp_reorder: RtpReorderBuffer,
     video_norm: Option<VideoBitstreamNormalizer>,
     audio_framer: BroadcastAudioFramer,
@@ -225,6 +539,7 @@ impl TsMediaSession {
             mode: ActiveDemuxMode::Undecided,
             probe_prefix: Vec::new(),
             demuxer: MpegTsDemuxer::new(),
+            external_audio: ExternalAudioState::new(),
             rtp_reorder: RtpReorderBuffer::new(16),
             video_norm: None,
             audio_framer: BroadcastAudioFramer::new(),
@@ -405,6 +720,49 @@ impl TsMediaSession {
         self.last_video_format = None;
         self.last_audio_format = None;
         true
+    }
+
+    /// Install an `#EXT-X-MAP` initialization segment for an external HLS `#EXT-X-MEDIA:TYPE=AUDIO` rendition.
+    pub fn set_external_audio_fmp4_init(&mut self, bytes: &[u8]) -> bool {
+        if !self.external_audio.set_fmp4_init(bytes) {
+            return false;
+        }
+        self.bytes_received += bytes.len() as u64;
+        self.last_audio_format = None;
+        true
+    }
+
+    /// Notifies the external audio rendition demuxer of a new HLS audio segment boundary.
+    pub fn notify_external_audio_segment(&mut self, discontinuity: bool) {
+        self.external_audio.notify_segment_boundary(discontinuity);
+    }
+
+    /// Feeds bytes from an external HLS `#EXT-X-MEDIA:TYPE=AUDIO` segment (fMP4, MPEG-TS, or RFC 8216 packed audio).
+    pub fn push_external_audio_chunk(&mut self, chunk: &[u8]) -> Vec<PipelineEvent> {
+        if chunk.is_empty() {
+            return Vec::new();
+        }
+        self.bytes_received += chunk.len() as u64;
+        let frames = self.external_audio.push_chunk(chunk);
+        self.wrap_external_audio_frames(frames)
+    }
+
+    /// Flushes any buffered audio frames at the end of an external HLS audio segment.
+    pub fn flush_external_audio(&mut self) -> Vec<PipelineEvent> {
+        let frames = self.external_audio.flush();
+        self.wrap_external_audio_frames(frames)
+    }
+
+    fn wrap_external_audio_frames(&mut self, frames: Vec<NormalizedAudioFrame>) -> Vec<PipelineEvent> {
+        let mut events = Vec::with_capacity(frames.len());
+        for af in frames {
+            if let Some(ref fmt) = af.new_format {
+                self.last_audio_format = Some(fmt.clone());
+            }
+            self.audio_frames_emitted += 1;
+            events.push(PipelineEvent::AudioFrame(af));
+        }
+        events
     }
 
     /// Feeds an ordered TCP/HTTP chunk (MPEG-TS, HTTP-FLV, or CMAF fMP4).

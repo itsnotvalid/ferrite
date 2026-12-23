@@ -1608,6 +1608,117 @@ pub unsafe extern "C" fn Java_io_ngjames_ferrite_NativeBridge_nativeSessionFlush
 }
 
 #[no_mangle]
+pub unsafe extern "C" fn Java_io_ngjames_ferrite_NativeBridge_nativeSessionSetExternalAudioFmp4Init(
+    env: JNIEnv,
+    _class: JClass,
+    session_handle: JLong,
+    data: JByteArray,
+) -> JInt {
+    if session_handle == 0 || data.is_null() {
+        return -1;
+    }
+    catch_unwind(AssertUnwindSafe(|| {
+        let boxed = &*(session_handle as *const JniMediaSessionBox);
+        let JniSessionBackend::Push { session } = &boxed.backend else {
+            return -1;
+        };
+        jni_with_byte_array(env, data, |bytes| {
+            let Ok(mut s) = session.lock() else {
+                return -2;
+            };
+            if s.set_external_audio_fmp4_init(bytes) {
+                0
+            } else {
+                -1
+            }
+        })
+        .unwrap_or(-1)
+    }))
+    .unwrap_or(-2)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn Java_io_ngjames_ferrite_NativeBridge_nativeSessionNotifyExternalAudioSegment(
+    _env: JNIEnv,
+    _class: JClass,
+    session_handle: JLong,
+    discontinuity: JBoolean,
+) {
+    if session_handle == 0 {
+        return;
+    }
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        let boxed = &*(session_handle as *const JniMediaSessionBox);
+        if let JniSessionBackend::Push { session } = &boxed.backend {
+            if let Ok(mut s) = session.lock() {
+                s.notify_external_audio_segment(discontinuity != 0);
+            }
+        }
+    }));
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn Java_io_ngjames_ferrite_NativeBridge_nativeSessionPushExternalAudio(
+    env: JNIEnv,
+    _class: JClass,
+    session_handle: JLong,
+    chunk: JByteArray,
+    offset: JInt,
+    length: JInt,
+) -> JInt {
+    if session_handle == 0 || length < 0 || offset < 0 {
+        return -1;
+    }
+    catch_unwind(AssertUnwindSafe(|| {
+        let boxed = &*(session_handle as *const JniMediaSessionBox);
+        let JniSessionBackend::Push { session } = &boxed.backend else {
+            return -1;
+        };
+        jni_with_byte_array(env, chunk, |bytes| {
+            let start = offset as usize;
+            let len = length as usize;
+            if start.saturating_add(len) > bytes.len() {
+                return -1;
+            }
+            let Ok(mut s) = session.lock() else {
+                return -2;
+            };
+            let events = s.push_external_audio_chunk(&bytes[start..start + len]);
+            drop(s);
+            serialize_pipeline_events(&events, &boxed.queue);
+            0
+        })
+        .unwrap_or(-1)
+    }))
+    .unwrap_or(-2)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn Java_io_ngjames_ferrite_NativeBridge_nativeSessionFlushExternalAudio(
+    _env: JNIEnv,
+    _class: JClass,
+    session_handle: JLong,
+) -> JInt {
+    if session_handle == 0 {
+        return -1;
+    }
+    catch_unwind(AssertUnwindSafe(|| {
+        let boxed = &*(session_handle as *const JniMediaSessionBox);
+        let JniSessionBackend::Push { session } = &boxed.backend else {
+            return 0;
+        };
+        let Ok(mut s) = session.lock() else {
+            return -2;
+        };
+        let events = s.flush_external_audio();
+        drop(s);
+        serialize_pipeline_events(&events, &boxed.queue);
+        0
+    }))
+    .unwrap_or(-2)
+}
+
+#[no_mangle]
 pub unsafe extern "C" fn Java_io_ngjames_ferrite_NativeBridge_nativeSessionDrainDirect(
     env: JNIEnv,
     _class: JClass,

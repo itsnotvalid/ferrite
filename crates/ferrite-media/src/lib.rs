@@ -32,11 +32,11 @@ pub use containers::{
 pub use flv::FlvDemuxer;
 pub use fmp4::{looks_like_fmp4, Fmp4Demuxer};
 pub use hls::{
-    list_hls_resolutions, list_hls_resolutions_from_manifest, parse_hls_manifest,
-    parse_hls_subtitle_renditions, resolve_relative_url, select_best_variant,
-    select_best_variant_with_hdr, select_best_variant_with_options, HdrPreference, HlsLiveTracker,
-    HlsManifest, HlsMediaPlaylist, HlsResolutionOption, HlsSegment, HlsSubtitleRendition,
-    HlsVariant,
+    list_hls_resolutions, list_hls_resolutions_from_manifest, parse_hls_audio_renditions,
+    parse_hls_manifest, parse_hls_subtitle_renditions, resolve_relative_url, select_best_variant,
+    select_best_variant_with_hdr, select_best_variant_with_options, HdrPreference,
+    HlsAudioRendition, HlsLiveTracker, HlsManifest, HlsMediaPlaylist, HlsResolutionOption,
+    HlsSegment, HlsSubtitleRendition, HlsVariant,
 };
 pub use mpv_backend::{
     requires_ffmpeg_fallback_for_path, MpvConfig, MpvRuntimeEngine, MpvTelemetrySnapshot,

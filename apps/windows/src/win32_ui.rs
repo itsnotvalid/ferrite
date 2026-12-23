@@ -72,6 +72,7 @@ const WM_PAINT: UINT = 0x000F;
 const WM_ERASEBKGND: UINT = 0x0014;
 const WM_SETCURSOR: UINT = 0x0020;
 const WM_GETMINMAXINFO: UINT = 0x0024;
+const WM_NCLBUTTONDOWN: UINT = 0x00A1;
 const WM_KEYDOWN: UINT = 0x0100;
 const WM_CHAR: UINT = 0x0102;
 const WM_COMMAND: UINT = 0x0111;
@@ -83,6 +84,7 @@ const WM_RBUTTONDOWN: UINT = 0x0204;
 const WM_MOUSEWHEEL: UINT = 0x020A;
 const SIZE_MINIMIZED: WPARAM = 1;
 const HTCLIENT: usize = 1;
+const HTCAPTION: WPARAM = 2;
 
 const MF_STRING: UINT = 0x0000;
 const MF_CHECKED: UINT = 0x0008;
@@ -347,6 +349,7 @@ extern "system" {
     fn SetCursor(h_cursor: HCURSOR) -> HCURSOR;
     fn SetCapture(h_wnd: HWND) -> HWND;
     fn ReleaseCapture() -> BOOL;
+    fn SendMessageW(h_wnd: HWND, msg: UINT, w_param: WPARAM, l_param: LPARAM) -> LRESULT;
     fn LoadIconW(h_instance: HINSTANCE, lp_icon_name: *const u16) -> HICON;
     fn SetTimer(
         h_wnd: HWND,
@@ -3022,15 +3025,19 @@ unsafe extern "system" fn wnd_proc(
                 return 0;
             }
 
-            // 2. Top WinUI 3 Navigation Bar
+            // 2. Top WinUI 3 Navigation Bar (buttons switch tabs/actions; empty glass bar drags the window)
             if !hide_chrome && layout.tab_bar.contains(mx, my) {
                 let hdr = compute_header_actions(layout.tab_bar);
+                let mut handled_tab_bar_hit = false;
                 if hdr.pip.contains(mx, my) {
                     toggle_pip_mini(hwnd, rt);
+                    handled_tab_bar_hit = true;
                 } else if hdr.clipboard.contains(mx, my) {
                     import_from_clipboard(hwnd, rt);
+                    handled_tab_bar_hit = true;
                 } else if hdr.open_file.contains(mx, my) {
                     open_file_dialog_and_ingest(hwnd, rt);
+                    handled_tab_bar_hit = true;
                 } else if mx >= 10 && mx < hdr.open_file.x - 6 {
                     let tab_w = 92;
                     let rel_x = mx - 10;
@@ -3046,8 +3053,14 @@ unsafe extern "system" fn wnd_proc(
                                 rt.app.reload_universal_lists();
                             }
                             sync_video_window_rect(hwnd, rt);
+                            handled_tab_bar_hit = true;
                         }
                     }
+                }
+                if !handled_tab_bar_hit {
+                    ReleaseCapture();
+                    SendMessageW(hwnd, WM_NCLBUTTONDOWN, HTCAPTION, 0);
+                    return 0;
                 }
             } else if !hide_chrome && layout.sidebar.contains(mx, my) {
                 let open_btn = RectI32 {

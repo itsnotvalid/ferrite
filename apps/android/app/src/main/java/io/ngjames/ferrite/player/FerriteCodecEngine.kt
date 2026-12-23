@@ -146,12 +146,14 @@ class FerriteCodecEngine(private val appContext: Context) {
     private val fetchedVttUrls = HashSet<String>()
 
     private var networkThread: Thread? = null
+    private var hlsAudioThread: Thread? = null
     private var decoderThread: Thread? = null
     private var multicastLock: WifiManager.MulticastLock? = null
 
     @Volatile private var sessionHandle: Long = 0L
     private val sessionLock = Any()
     @Volatile private var activeHttpConn: java.net.HttpURLConnection? = null
+    @Volatile private var activeAudioHttpConn: java.net.HttpURLConnection? = null
     @Volatile private var latestPlayedPtsUs: Long = Long.MIN_VALUE
     @Volatile private var highestQueuedPtsUs: Long = Long.MIN_VALUE
     @Volatile private var isHlsStream: Boolean = false
@@ -323,8 +325,13 @@ class FerriteCodecEngine(private val appContext: Context) {
         paused.set(false)
         val connToClose = activeHttpConn
         activeHttpConn = null
+        val audioConnToClose = activeAudioHttpConn
+        activeAudioHttpConn = null
         if (connToClose != null) {
             Thread({ try { connToClose.disconnect() } catch (_: Throwable) {} }, "ferrite-conn-close").start()
+        }
+        if (audioConnToClose != null) {
+            Thread({ try { audioConnToClose.disconnect() } catch (_: Throwable) {} }, "ferrite-aud-conn-close").start()
         }
         try {
             audioTrack?.let {
@@ -334,13 +341,17 @@ class FerriteCodecEngine(private val appContext: Context) {
             }
         } catch (_: Throwable) {}
         networkThread?.interrupt()
+        hlsAudioThread?.interrupt()
         decoderThread?.interrupt()
         val netT = networkThread
+        val audT = hlsAudioThread
         val decT = decoderThread
         try { netT?.join(2_500) } catch (_: InterruptedException) {}
+        try { audT?.join(2_500) } catch (_: InterruptedException) {}
         try { decT?.join(2_500) } catch (_: InterruptedException) {}
-        val workersStillAlive = (netT?.isAlive == true) || (decT?.isAlive == true)
+        val workersStillAlive = (netT?.isAlive == true) || (audT?.isAlive == true) || (decT?.isAlive == true)
         networkThread = null
+        hlsAudioThread = null
         decoderThread = null
 
         releaseMulticastLock()
@@ -541,6 +552,10 @@ class FerriteCodecEngine(private val appContext: Context) {
                 )
                 when (action.optString("kind")) {
                     "variant" -> {
+                        val audioUri = action.optString("audioUri", "").takeIf { it.isNotBlank() && it != "null" }
+                        if (audioUri != null) {
+                            startHlsExternalAudioLoop(audioUri, userAgent, referer)
+                        }
                         manifestUrl = action.getString("uri")
                         continue
                     }
@@ -605,6 +620,144 @@ class FerriteCodecEngine(private val appContext: Context) {
             }
         } finally {
             NativeBridge.nativeHlsDestroy(hlsHandle)
+        }
+    }
+
+    private fun startHlsExternalAudioLoop(audioUrl: String, userAgent: String?, referer: String?) {
+        val expectedHandle = sessionHandle
+        if (expectedHandle == 0L || !running.get()) return
+        hlsAudioThread?.interrupt()
+        val t = Thread({
+            val audioHls = NativeBridge.nativeHlsCreate(3)
+            if (audioHls == 0L) return@Thread
+            try {
+                var currentAudioUrl = audioUrl
+                var fetchedAudioInitMapUri: String? = null
+                var consecutiveErrors = 0
+                while (running.get() && !Thread.currentThread().isInterrupted && sessionHandle == expectedHandle) {
+                    val pollStartNs = System.nanoTime()
+                    val mText: String
+                    try {
+                        val (finalUrl, bodyBytes) = fetchWithFinalUrl(currentAudioUrl, userAgent, referer)
+                        currentAudioUrl = finalUrl
+                        mText = String(bodyBytes, Charsets.UTF_8)
+                        consecutiveErrors = 0
+                    } catch (_: InterruptedException) {
+                        return@Thread
+                    } catch (_: Exception) {
+                        consecutiveErrors += 1
+                        if (consecutiveErrors >= 4) return@Thread
+                        try { Thread.sleep(400L) } catch (_: InterruptedException) { return@Thread }
+                        continue
+                    }
+                    if (!running.get() || sessionHandle != expectedHandle) return@Thread
+
+                    val action = JSONObject(
+                        NativeBridge.nativeHlsIngestJson(audioHls, currentAudioUrl, mText, 0L)
+                    )
+                    when (action.optString("kind")) {
+                        "variant" -> {
+                            currentAudioUrl = action.getString("uri")
+                            continue
+                        }
+                        "fallback" -> return@Thread
+                        "segments" -> {
+                            val targetDur = action.optDouble("targetDuration", 2.0).coerceAtLeast(0.5)
+                            val isVod = action.optBoolean("isEndlist")
+                            val initMapUri = action.optString("initMapUri", "").takeIf { it.isNotBlank() && it != "null" }
+                            if (initMapUri != null && initMapUri != fetchedAudioInitMapUri) {
+                                val initBytes = try {
+                                    fetchWithHeaders(initMapUri, userAgent, referer)
+                                } catch (_: Exception) {
+                                    null
+                                }
+                                if (!running.get() || Thread.currentThread().isInterrupted || sessionHandle != expectedHandle) return@Thread
+                                if (initBytes == null || initBytes.isEmpty() ||
+                                    NativeBridge.nativeSessionSetExternalAudioFmp4Init(expectedHandle, initBytes) != 0) {
+                                    return@Thread
+                                }
+                                fetchedAudioInitMapUri = initMapUri
+                            }
+                            val segs = action.optJSONArray("segments")
+                            val count = segs?.length() ?: 0
+                            val highWaterMs = if (isVod) 10_000.0 else (targetDur * 2_500.0).coerceAtLeast(8_000.0)
+                            for (i in 0 until count) {
+                                if (!running.get() || sessionHandle != expectedHandle) return@Thread
+                                waitForBufferHeadroom(highWaterMs)
+                                if (!running.get() || sessionHandle != expectedHandle) return@Thread
+                                val seg = segs!!.getJSONObject(i)
+                                streamExternalAudioSegmentToSession(
+                                    expectedHandle = expectedHandle,
+                                    urlStr = seg.getString("uri"),
+                                    discontinuity = seg.optBoolean("discontinuity"),
+                                    userAgent = userAgent,
+                                    referer = referer
+                                )
+                            }
+                            if (isVod) return@Thread
+                            val elapsedMs = (System.nanoTime() - pollStartNs) / 1_000_000L
+                            val minPollPeriodMs = if (count == 0) {
+                                (targetDur * 250.0).toLong().coerceIn(350L, 1_000L)
+                            } else {
+                                (targetDur * 450.0).toLong().coerceIn(450L, 2_000L)
+                            }
+                            val remainingMs = minPollPeriodMs - elapsedMs
+                            if (remainingMs > 50L) {
+                                try { Thread.sleep(remainingMs) } catch (_: InterruptedException) { return@Thread }
+                            }
+                        }
+                    }
+                }
+            } catch (_: Throwable) {
+                // Clean exit when session stops or audio rendition terminates
+            } finally {
+                NativeBridge.nativeHlsDestroy(audioHls)
+            }
+        }, "ferrite-hls-audio")
+        hlsAudioThread = t
+        t.start()
+    }
+
+    private fun streamExternalAudioSegmentToSession(
+        expectedHandle: Long,
+        urlStr: String,
+        discontinuity: Boolean,
+        userAgent: String?,
+        referer: String?
+    ) {
+        val conn = CatalogRepository.openConnectionWithPolicy(
+            urlStr = urlStr,
+            timeoutMs = 15_000,
+            ipStackMode = activeIpStackMode,
+            proxyMode = activeProxyMode,
+            proxyUrl = activeProxyUrl,
+            userAgent = userAgent,
+            referer = referer
+        )
+        activeAudioHttpConn = conn
+        try {
+            val code = conn.responseCode
+            if (code !in 200..299) return
+            if (sessionHandle != expectedHandle) return
+            NativeBridge.nativeSessionNotifyExternalAudioSegment(expectedHandle, discontinuity)
+            val buf = ByteArray(32 * 1024)
+            conn.inputStream.use { input ->
+                while (running.get() && !Thread.currentThread().isInterrupted && sessionHandle == expectedHandle) {
+                    val n = input.read(buf)
+                    if (n <= 0) break
+                    if (sessionHandle == expectedHandle) {
+                        NativeBridge.nativeSessionPushExternalAudio(expectedHandle, buf, 0, n)
+                    }
+                }
+            }
+            if (sessionHandle == expectedHandle) {
+                NativeBridge.nativeSessionFlushExternalAudio(expectedHandle)
+            }
+        } catch (_: Exception) {
+            // Skip failed audio segment without aborting playback
+        } finally {
+            if (activeAudioHttpConn === conn) activeAudioHttpConn = null
+            conn.disconnect()
         }
     }
 

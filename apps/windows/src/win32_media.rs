@@ -1444,8 +1444,11 @@ fn run_windows_single_route(
         }
         EngineRoute::RustPipeline(ContainerFormat::HlsManifest) => {
             let mut tracker = HlsLiveTracker::new(3);
+            let mut audio_tracker = HlsLiveTracker::new(3);
             let mut fetched_init_map: Option<String> = None;
+            let mut fetched_audio_init_map: Option<String> = None;
             let mut manifest_url = url.to_string();
+            let mut audio_manifest_url: Option<String> = None;
             let mut hls_sub_uris: Vec<(usize, String)> = Vec::new();
             let mut fetched_vtt_segs: HashSet<String> = HashSet::new();
 
@@ -1494,10 +1497,7 @@ fn run_windows_single_route(
                                     cur_max_h,
                                     HdrPreference::from_code(&pref_code),
                                 ) {
-                                    if best.has_external_audio {
-                                        fallback_reason = Some("hls_external_audio".to_string());
-                                        break;
-                                    }
+                                    audio_manifest_url = best.audio_uri.clone();
                                     manifest_url = best.uri.clone();
                                     continue;
                                 } else {
@@ -1529,39 +1529,130 @@ fn run_windows_single_route(
                                         fetched_init_map = Some(map_uri.clone());
                                     }
                                 }
+                                if let Some(ref aud_url) = audio_manifest_url {
+                                    if let Ok((_, aud_bytes)) = http_get_bytes_with_policy(
+                                        aud_url,
+                                        user_agent,
+                                        referer,
+                                        12_000,
+                                        policy,
+                                        Some(router),
+                                    ) {
+                                        let aud_txt = String::from_utf8_lossy(&aud_bytes);
+                                        if let HlsManifest::Media(aud_media) =
+                                            parse_hls_manifest(aud_url, &aud_txt)
+                                        {
+                                            if audio_tracker.ingest_playlist(&aud_media).is_ok() {
+                                                if let Some(aud_map) = &aud_media.init_map_uri {
+                                                    if fetched_audio_init_map.as_ref()
+                                                        != Some(aud_map)
+                                                    {
+                                                        if let Ok((_, init_b)) =
+                                                            http_get_bytes_with_policy(
+                                                                aud_map,
+                                                                user_agent,
+                                                                referer,
+                                                                12_000,
+                                                                policy,
+                                                                Some(router),
+                                                            )
+                                                        {
+                                                            if session
+                                                                .set_external_audio_fmp4_init(
+                                                                    &init_b,
+                                                                )
+                                                            {
+                                                                fetched_audio_init_map =
+                                                                    Some(aud_map.clone());
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
                                 let mut downloaded_any = false;
-                                while let Some(seg) = tracker.pop_next_segment() {
+                                loop {
+                                    let next_vid = tracker.pop_next_segment();
+                                    let next_aud = audio_tracker.pop_next_segment();
+                                    if next_vid.is_none() && next_aud.is_none() {
+                                        break;
+                                    }
                                     if stop.load(Ordering::Relaxed) {
                                         break;
                                     }
-                                    downloaded_any = true;
-                                    session.notify_segment_boundary(seg.discontinuity);
-                                    let seg_res = http_stream_chunks_with_policy(
-                                        &seg.uri,
-                                        user_agent,
-                                        referer,
-                                        15_000,
-                                        policy,
-                                        Some(router),
-                                        stop,
-                                        |_ct| {},
-                                        |chunk| {
-                                            let evs = session.push_chunk(chunk);
-                                            if let Some(fb) = process_events(&evs, &mut session) {
-                                                fallback_reason = Some(fb);
-                                                return false;
-                                            }
-                                            true
-                                        },
-                                    );
-                                    if fallback_reason.is_some() || stop.load(Ordering::Relaxed) {
-                                        break;
-                                    }
-                                    if seg_res.is_ok() {
-                                        let fl = session.flush();
-                                        if let Some(fb) = process_events(&fl, &mut session) {
-                                            fallback_reason = Some(fb);
+                                    if let Some(seg) = next_vid {
+                                        downloaded_any = true;
+                                        session.notify_segment_boundary(seg.discontinuity);
+                                        let seg_res = http_stream_chunks_with_policy(
+                                            &seg.uri,
+                                            user_agent,
+                                            referer,
+                                            15_000,
+                                            policy,
+                                            Some(router),
+                                            stop,
+                                            |_ct| {},
+                                            |chunk| {
+                                                let evs = session.push_chunk(chunk);
+                                                if let Some(fb) =
+                                                    process_events(&evs, &mut session)
+                                                {
+                                                    fallback_reason = Some(fb);
+                                                    return false;
+                                                }
+                                                true
+                                            },
+                                        );
+                                        if fallback_reason.is_some() || stop.load(Ordering::Relaxed)
+                                        {
                                             break;
+                                        }
+                                        if seg_res.is_ok() {
+                                            let fl = session.flush();
+                                            if let Some(fb) = process_events(&fl, &mut session) {
+                                                fallback_reason = Some(fb);
+                                                break;
+                                            }
+                                        }
+                                    }
+                                    if let Some(aseg) = next_aud {
+                                        if stop.load(Ordering::Relaxed) {
+                                            break;
+                                        }
+                                        downloaded_any = true;
+                                        session.notify_external_audio_segment(aseg.discontinuity);
+                                        let aseg_res = http_stream_chunks_with_policy(
+                                            &aseg.uri,
+                                            user_agent,
+                                            referer,
+                                            15_000,
+                                            policy,
+                                            Some(router),
+                                            stop,
+                                            |_ct| {},
+                                            |chunk| {
+                                                let evs = session.push_external_audio_chunk(chunk);
+                                                if let Some(fb) =
+                                                    process_events(&evs, &mut session)
+                                                {
+                                                    fallback_reason = Some(fb);
+                                                    return false;
+                                                }
+                                                true
+                                            },
+                                        );
+                                        if fallback_reason.is_some() || stop.load(Ordering::Relaxed)
+                                        {
+                                            break;
+                                        }
+                                        if aseg_res.is_ok() {
+                                            let fl = session.flush_external_audio();
+                                            if let Some(fb) = process_events(&fl, &mut session) {
+                                                fallback_reason = Some(fb);
+                                                break;
+                                            }
                                         }
                                     }
                                 }

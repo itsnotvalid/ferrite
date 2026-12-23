@@ -107,7 +107,27 @@ public struct TvOSLivingRoomView: View {
                     Spacer()
                 }
             }
+
+            if let toast = viewModel.transientToastMessage, !toast.isEmpty {
+                VStack {
+                    HStack(spacing: 10) {
+                        Image(systemName: "exclamationmark.shield.fill")
+                            .foregroundStyle(.orange)
+                        Text(toast)
+                            .font(.callout.weight(.medium))
+                            .lineLimit(2)
+                    }
+                    .padding(.horizontal, 22)
+                    .padding(.vertical, 12)
+                    .liquidGlassCapsule(tint: .orange, interactive: false)
+                    .padding(.top, 36)
+                    Spacer()
+                }
+                .allowsHitTesting(false)
+                .transition(.move(edge: .top).combined(with: .opacity))
+            }
         }
+        .animation(.spring(response: 0.28, dampingFraction: 0.86), value: viewModel.transientToastMessage)
         .preferredColorScheme(viewModel.universal.themeMode.colorScheme)
         .tint(viewModel.universal.accentPalette.color)
         .onChange(of: scenePhase) { _, newPhase in

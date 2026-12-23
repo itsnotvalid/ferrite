@@ -27,6 +27,18 @@ public enum WorkspaceTab: String, CaseIterable, Identifiable, Sendable {
         }
     }
 
+    public var shortToolbarTitle: String {
+        switch self {
+        case .library: return "Library"
+        case .video: return "Video"
+        case .liveTV: return "Live TV"
+        case .tvGuide: return "Guide"
+        case .shares: return "Shares"
+        case .plugins: return "Plugins"
+        case .settings: return "Settings"
+        }
+    }
+
     public var systemImage: String {
         switch self {
         case .library: return "film.stack"

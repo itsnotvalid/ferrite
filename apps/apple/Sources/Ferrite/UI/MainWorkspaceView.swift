@@ -140,6 +140,94 @@ public struct MainWorkspaceView: View {
         .sheet(isPresented: $viewModel.isShowingNetworkSheet) {
             NetworkProxySheet(viewModel: viewModel)
         }
+        .overlay(alignment: .top) {
+            if let toast = viewModel.transientToastMessage, !toast.isEmpty {
+                HStack(spacing: 8) {
+                    Image(systemName: "exclamationmark.shield.fill")
+                        .font(.callout.weight(.semibold))
+                        .foregroundStyle(.orange)
+                    Text(toast)
+                        .font(.caption.weight(.medium))
+                        .lineLimit(2)
+                        .multilineTextAlignment(.leading)
+                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 9)
+                .liquidGlassCapsule(tint: .orange, interactive: false)
+                .padding(.top, 12)
+                .padding(.horizontal, 16)
+                .allowsHitTesting(false)
+                .transition(.move(edge: .top).combined(with: .opacity))
+            }
+        }
+        .animation(.spring(response: 0.28, dampingFraction: 0.86), value: viewModel.transientToastMessage)
+        #if os(macOS)
+        .toolbar {
+            ToolbarItem(placement: .navigation) {
+                if viewModel.universal.activeTab == .liveTV {
+                    Button {
+                        withAnimation(.spring(response: 0.26, dampingFraction: 0.84)) {
+                            isSidebarCollapsed.toggle()
+                        }
+                    } label: {
+                        Label(
+                            isSidebarCollapsed ? "Show Sidebar" : "Hide Sidebar",
+                            systemImage: "sidebar.left"
+                        )
+                    }
+                    .help(isSidebarCollapsed ? "Show Resizable Sidebar" : "Hide Resizable Sidebar")
+                }
+            }
+
+            ToolbarItem(placement: .principal) {
+                Picker("Workspace", selection: Binding(
+                    get: { viewModel.universal.activeTab },
+                    set: { newTab in
+                        withAnimation(.spring(response: 0.28, dampingFraction: 0.84)) {
+                            viewModel.universal.activeTab = newTab
+                        }
+                    }
+                )) {
+                    ForEach(WorkspaceTab.allCases) { tab in
+                        Text(tab.shortToolbarTitle)
+                            .tag(tab)
+                    }
+                }
+                .pickerStyle(.segmented)
+                .labelsHidden()
+            }
+
+            ToolbarItemGroup(placement: .primaryAction) {
+                if viewModel.universal.activeTab == .liveTV {
+                    Button {
+                        viewModel.isShowingImportSheet = true
+                    } label: {
+                        Label("Add Feed", systemImage: "plus")
+                    }
+                    .help("Add M3U / Xtream Live Feed")
+
+                    Button {
+                        viewModel.toggleMultiView()
+                    } label: {
+                        Label(
+                            "Multi-View",
+                            systemImage: viewModel.isMultiViewEnabled ? "square.grid.2x2.fill" : "square.grid.2x2"
+                        )
+                    }
+                    .help("Toggle 4-Stream Multi-View Grid")
+
+                    Button {
+                        viewModel.isShowingEPGInspector.toggle()
+                    } label: {
+                        Label("Programme Guide", systemImage: "sidebar.right")
+                    }
+                    .help("Toggle Programme Guide & Catch-up Inspector")
+                }
+            }
+        }
+        .toolbar(viewModel.isVideoFullscreen ? .hidden : .visible, for: .windowToolbar)
+        .background(MacWindowChromeConfigurator(isFullscreen: viewModel.isVideoFullscreen))
+        #endif
         .alert(
             "Ferrite Notice",
             isPresented: Binding(
@@ -155,9 +243,11 @@ public struct MainWorkspaceView: View {
 
     private var standardChromeLayout: some View {
         VStack(spacing: 0) {
+            #if !os(macOS)
             if !isCompactPhoneLayout {
                 liquidGlassTopTabHeader
             }
+            #endif
 
             ZStack {
                 tabDestinationView(for: viewModel.universal.activeTab)

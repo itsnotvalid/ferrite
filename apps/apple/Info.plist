@@ -36,6 +36,10 @@
     <string>Ferrite uses your local network to receive UDP/RTP multicast IPTV streams and host the Apple TV LAN playlist importer.</string>
     <key>NSAppTransportSecurity</key>
     <dict>
+        <key>NSAllowsArbitraryLoads</key>
+        <true/>
+        <key>NSAllowsArbitraryLoadsInMedia</key>
+        <true/>
         <key>NSAllowsLocalNetworking</key>
         <true/>
     </dict>

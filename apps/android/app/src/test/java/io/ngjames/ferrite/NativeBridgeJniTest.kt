@@ -85,7 +85,14 @@ class NativeBridgeJniTest {
             val splitAudio = "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=900000,AUDIO=\"a\"\nvideo.m3u8\n" +
                 "#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID=\"a\",NAME=\"English\",URI=\"audio.m3u8\"\n"
             val split = NativeBridge.nativeHlsIngestWithOptionsJson(hls, mediaUrl, splitAudio, 0L, 0, "auto")
-            assertTrue(split, split.contains("\"reason\":\"hls_external_audio\"") && !split.contains("video.m3u8"))
+            assertTrue(
+                split,
+                split.contains("\"kind\":\"variant\"") &&
+                    split.contains("\"uri\":\"https://x.test/live/video.m3u8\"") &&
+                    split.contains("\"audioUri\":\"https://x.test/live/audio.m3u8\"") &&
+                    split.contains("\"hasExternalAudio\":true") &&
+                    !split.contains("hls_external_audio")
+            )
 
             val empty = NativeBridge.nativeHlsIngestWithOptionsJson(
                 hls, mediaUrl, "#EXTM3U\n#EXT-X-MAP:URI=\"init.mp4\"\n", 0L, 0, "auto"
@@ -330,6 +337,31 @@ class NativeBridgeJniTest {
             assertEquals("Breaking News Live", String(txtBytes, Charsets.UTF_8))
 
             assertEquals(0, NativeBridge.nativeSessionDrainDirect(session, direct))
+
+            assertNotEquals(
+                0,
+                NativeBridge.nativeSessionSetExternalAudioFmp4Init(session, byteArrayOf(1, 2, 3))
+            )
+            val packedAdts = byteArrayOf(
+                0xFF.toByte(), 0xF1.toByte(), 0x4C, 0x80.toByte(), 0x01, 0x7F, 0xFC.toByte(),
+                0x21, 0x10, 0x04, 0x60
+            )
+            NativeBridge.nativeSessionNotifyExternalAudioSegment(session, false)
+            assertEquals(
+                0,
+                NativeBridge.nativeSessionPushExternalAudio(session, packedAdts, 0, packedAdts.size)
+            )
+            assertEquals(0, NativeBridge.nativeSessionFlushExternalAudio(session))
+            val extLen1 = NativeBridge.nativeSessionDrainDirect(session, direct)
+            assertTrue("Expected external AUDIO_FORMAT or AUDIO_SAMPLE, got $extLen1", extLen1 >= 24)
+            val extType1 = direct.getInt(0)
+            if (extType1 == NativeBridge.EVENT_AUDIO_FORMAT) {
+                val extLen2 = NativeBridge.nativeSessionDrainDirect(session, direct)
+                assertTrue("Expected external AUDIO_SAMPLE after format, got $extLen2", extLen2 >= 24)
+                assertEquals(NativeBridge.EVENT_AUDIO_SAMPLE, direct.getInt(0))
+            } else {
+                assertEquals(NativeBridge.EVENT_AUDIO_SAMPLE, extType1)
+            }
 
             val subTracksJson = NativeBridge.nativeSessionGetSubtitleTracksJson(session)
             assertTrue("Unexpected subtitle tracks: $subTracksJson", subTracksJson.contains("Chinese SRT"))

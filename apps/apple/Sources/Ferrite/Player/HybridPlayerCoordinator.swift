@@ -131,6 +131,7 @@ public final class HybridPlayerCoordinator: Identifiable {
     public var diagnostics = PlaybackDiagnostics()
 
     public var onCatchupFinished: ((ChannelRecord, CatchupPlaybackContext) -> Void)?
+    public var onUnencryptedHTTPNotice: ((URL) -> Void)?
 
     private var watchdogTask: Task<Void, Never>?
     private var smartRouteTask: Task<Void, Never>?
@@ -719,6 +720,10 @@ public final class HybridPlayerCoordinator: Identifiable {
             isLoading = false
             isPlaying = false
             return
+        }
+
+        if url.scheme?.lowercased() == "http" {
+            onUnencryptedHTTPNotice?(url)
         }
 
         activeAttemptURL = url

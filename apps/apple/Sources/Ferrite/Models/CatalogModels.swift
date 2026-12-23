@@ -205,6 +205,9 @@ public struct HlsIngestResponse: Decodable, Sendable {
     public let codecs: String?
     public let resolutionLabel: String?
     public let videoRange: String?
+    public let audioGroup: String?
+    public let audioUri: String?
+    public let hasExternalAudio: Bool?
     public let reason: String?
     public let targetDuration: Double?
     public let isEndlist: Bool?

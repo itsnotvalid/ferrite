@@ -170,6 +170,21 @@ int32_t ferrite_media_session_push_datagram(
     size_t datagram_len
 );
 int32_t ferrite_media_session_flush(FerriteMediaSessionHandle *handle);
+bool ferrite_media_session_set_external_audio_fmp4_init(
+    FerriteMediaSessionHandle *handle,
+    const uint8_t *data,
+    size_t len
+);
+void ferrite_media_session_notify_external_audio_segment(
+    FerriteMediaSessionHandle *handle,
+    bool discontinuity
+);
+int32_t ferrite_media_session_push_external_audio(
+    FerriteMediaSessionHandle *handle,
+    const uint8_t *chunk_ptr,
+    size_t chunk_len
+);
+int32_t ferrite_media_session_flush_external_audio(FerriteMediaSessionHandle *handle);
 float ferrite_media_session_recommended_rate(
     FerriteMediaSessionHandle *handle,
     double buffered_ms,

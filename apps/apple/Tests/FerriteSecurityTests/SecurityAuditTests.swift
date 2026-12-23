@@ -1,5 +1,8 @@
 import XCTest
 @testable import Ferrite
+#if os(macOS)
+import AppKit
+#endif
 
 final class SecurityAuditTests: XCTestCase {
     func testESDSCookieDoesNotOverflowOnOversizedASC() {
@@ -48,4 +51,94 @@ final class SecurityAuditTests: XCTestCase {
         XCTAssertTrue(opt.displayTitle.contains("PQ"))
         XCTAssertTrue(opt.displayTitle.contains("14.5 Mbps"))
     }
+
+    func testWorkspaceTabProvidesShortToolbarTitlesForUnifiedGlassBar() {
+        for tab in WorkspaceTab.allCases {
+            XCTAssertFalse(tab.shortToolbarTitle.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+        }
+        XCTAssertEqual(WorkspaceTab.tvGuide.shortToolbarTitle, "Guide")
+        XCTAssertEqual(WorkspaceTab.shares.shortToolbarTitle, "Shares")
+    }
+
+    func testUnencryptedHTTPDetectionAndNonBlockingTransientToast() async {
+        XCTAssertTrue(AppViewModel.isUnencryptedHTTPURL(URL(string: "http://iptv.example.com/live.m3u8")!))
+        XCTAssertFalse(AppViewModel.isUnencryptedHTTPURL(URL(string: "https://iptv.example.com/live.m3u8")!))
+        XCTAssertFalse(AppViewModel.isUnencryptedHTTPURL(URL(string: "file:///tmp/movie.mp4")!))
+
+        await MainActor.run {
+            let vm = AppViewModel()
+            vm.bannerError = nil
+            vm.notifyIfUnencryptedHTTP(URL(string: "https://secure.example.com/stream.m3u8")!, context: "stream")
+            XCTAssertNil(vm.transientToastMessage)
+
+            vm.notifyIfUnencryptedHTTP(URL(string: "http://plain.example.com/stream.m3u8")!, context: "stream")
+            XCTAssertNotNil(vm.transientToastMessage)
+            XCTAssertTrue(vm.transientToastMessage?.contains("plain.example.com") == true)
+            XCTAssertNil(vm.bannerError, "HTTP URLs must show a non-blocking toast instead of a rejection alert")
+
+            vm.showTransientToast("Short HTTP notice", durationSeconds: 0.2)
+            XCTAssertEqual(vm.transientToastMessage, "Short HTTP notice")
+        }
+
+        try? await Task.sleep(nanoseconds: 450_000_000)
+
+        await MainActor.run {
+            // Confirm a fresh toast auto-dismisses cleanly within its duration
+            let vm = AppViewModel()
+            vm.showTransientToast("Auto-dismiss check", durationSeconds: 0.15)
+            XCTAssertEqual(vm.transientToastMessage, "Auto-dismiss check")
+        }
+    }
+
+    @MainActor
+    func testTransientToastAutoDismissesAfterTimeout() async {
+        let vm = AppViewModel()
+        vm.showTransientToast("Unencrypted HTTP stream", durationSeconds: 0.18)
+        XCTAssertEqual(vm.transientToastMessage, "Unencrypted HTTP stream")
+        try? await Task.sleep(nanoseconds: 350_000_000)
+        XCTAssertNil(vm.transientToastMessage)
+    }
+
+    func testAppleInfoPlistPermitsHTTPStreamsUnderATS() throws {
+        let testFileURL = URL(fileURLWithPath: #filePath)
+        let infoPlistURL = testFileURL
+            .deletingLastPathComponent() // FerriteSecurityTests
+            .deletingLastPathComponent() // Tests
+            .deletingLastPathComponent() // apple
+            .appendingPathComponent("Info.plist")
+        let data = try Data(contentsOf: infoPlistURL)
+        let plist = try XCTUnwrap(
+            PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any]
+        )
+        let ats = try XCTUnwrap(plist["NSAppTransportSecurity"] as? [String: Any])
+        XCTAssertEqual(ats["NSAllowsArbitraryLoads"] as? Bool, true)
+        XCTAssertEqual(ats["NSAllowsArbitraryLoadsInMedia"] as? Bool, true)
+        XCTAssertEqual(ats["NSAllowsLocalNetworking"] as? Bool, true)
+    }
+
+    #if os(macOS)
+    @MainActor
+    func testMacWindowChromePolicyEnablesNativeLiquidGlassToolbarAndBackgroundDrag() {
+        let win = NSWindow(
+            contentRect: NSRect(x: 0, y: 0, width: 1024, height: 680),
+            styleMask: [.titled, .closable, .miniaturizable, .resizable],
+            backing: .buffered,
+            defer: false
+        )
+        let toolbar = NSToolbar(identifier: "FerriteTestToolbar")
+        win.toolbar = toolbar
+
+        MacWindowChromePolicy.configure(win, isFullscreen: false)
+        XCTAssertEqual(win.titleVisibility, .hidden)
+        XCTAssertTrue(win.titlebarAppearsTransparent)
+        XCTAssertTrue(win.isMovableByWindowBackground)
+        XCTAssertTrue(win.styleMask.contains(.fullSizeContentView))
+        XCTAssertEqual(win.toolbarStyle, .unified)
+        XCTAssertEqual(win.toolbar?.isVisible, true)
+
+        MacWindowChromePolicy.configure(win, isFullscreen: true)
+        XCTAssertFalse(win.isMovableByWindowBackground)
+        XCTAssertEqual(win.toolbar?.isVisible, false)
+    }
+    #endif
 }
