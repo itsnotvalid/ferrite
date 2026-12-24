@@ -702,8 +702,8 @@ class CatalogRepository(context: Context) : Closeable {
                             "prefer_ipv4" -> all.firstOrNull { it is Inet4Address } ?: all.firstOrNull()
                             else -> null
                         }
-                        if (picked != null) {
-                            val ipLit = if (picked is Inet6Address) "[${picked.hostAddress.substringBefore('%')}]" else picked.hostAddress
+                        val ipLit = formatIpHostLiteral(picked)
+                        if (ipLit != null) {
                             val portSuffix = if (parsedOrig.port > 0) ":${parsedOrig.port}" else ""
                             originalHostHeader = "$host$portSuffix"
                             val pathPart = (parsedOrig.rawPath?.ifEmpty { "/" } ?: "/") + (parsedOrig.rawQuery?.let { "?$it" } ?: "")
@@ -744,6 +744,16 @@ class CatalogRepository(context: Context) : Closeable {
                 return conn.inputStream.use { readBoundedResponse(it) }
             } finally {
                 conn.disconnect()
+            }
+        }
+
+        internal fun formatIpHostLiteral(address: InetAddress?): String? {
+            val hostAddr = address?.hostAddress?.takeIf { it.isNotBlank() } ?: return null
+            return if (address is Inet6Address) {
+                val bare = hostAddr.substringBefore('%')
+                if (bare.isBlank()) null else "[$bare]"
+            } else {
+                hostAddr
             }
         }
 

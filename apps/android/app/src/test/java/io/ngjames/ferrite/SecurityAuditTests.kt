@@ -3,8 +3,11 @@ package io.ngjames.ferrite
 import io.ngjames.ferrite.player.PlaybackStats
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.net.Inet6Address
+import java.net.InetAddress
 
 class SecurityAuditTests {
     @Test
@@ -52,5 +55,21 @@ class SecurityAuditTests {
         assertEquals(0, stats.activeHlsMaxHeight)
         assertTrue(stats.incomingCodec.contains("H.265"))
         assertTrue(stats.playbackFormat.contains("HDR10"))
+    }
+
+    @Test
+    fun formatIpHostLiteralHandlesIpv4Ipv6ZoneIdsAndNull() {
+        assertNull(CatalogRepository.formatIpHostLiteral(null))
+        assertEquals("203.0.113.10", CatalogRepository.formatIpHostLiteral(InetAddress.getByName("203.0.113.10")))
+        assertEquals("[2001:db8:0:0:0:0:0:1]", CatalogRepository.formatIpHostLiteral(InetAddress.getByName("2001:db8::1")))
+        val scopedIpv6 = Inet6Address.getByAddress(
+            null,
+            byteArrayOf(
+                0xfe.toByte(), 0x80.toByte(), 0, 0, 0, 0, 0, 0,
+                0, 0, 0, 0, 0, 0, 0, 1
+            ),
+            7
+        )
+        assertEquals("[fe80:0:0:0:0:0:0:1]", CatalogRepository.formatIpHostLiteral(scopedIpv6))
     }
 }

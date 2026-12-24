@@ -436,7 +436,6 @@ class HybridAndroidPlayer(private val context: Context) : FerriteCodecEngine.Lis
         val shouldProbeSmart = overrideUrl == null &&
             routeIndex == null &&
             smartRoutingEnabled &&
-            cat != null &&
             (streamRoutes.size > 1 || (proxyMode.equals("smart", ignoreCase = true) && proxyUrl.isNotBlank()))
 
         if (shouldProbeSmart && cat != null) {
