@@ -44,8 +44,8 @@ public final class LanRemoteImportServer {
 
         listener.newConnectionHandler = { [weak self] conn in
             conn.start(queue: .global(qos: .userInitiated))
-            Self.handleHTTPConnection(conn, csrfToken: token) { payload in
-                Task { @MainActor in
+            Self.handleHTTPConnection(conn, csrfToken: token) { [weak self] payload in
+                Task { @MainActor [weak self] in
                     await self?.processSubmittedForm(payload)
                 }
             }

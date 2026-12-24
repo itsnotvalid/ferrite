@@ -199,7 +199,7 @@ public final class HybridPlayerCoordinator: Identifiable {
                     preferredIndex: chosenIdx,
                     timeoutMs: 850
                 )
-                await MainActor.run {
+                await MainActor.run { [weak self] in
                     guard let self, self.currentChannel?.id == chId else { return }
                     if let sel, self.availableRoutes.indices.contains(sel.selectedIndex) {
                         self.activeRouteIndex = sel.selectedIndex

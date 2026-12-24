@@ -53,7 +53,7 @@ public final class ChannelSnapshotService {
 
         Task.detached(priority: .utility) { [weak self] in
             let image = await Self.captureSingleKeyframe(url: url, userAgent: ua, referer: ref)
-            await MainActor.run {
+            await MainActor.run { [weak self] in
                 guard let self else { return }
                 self.inFlight.remove(chId)
                 if let image {

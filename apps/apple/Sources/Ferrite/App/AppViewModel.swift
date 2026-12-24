@@ -9,6 +9,18 @@ import AppKit
 import UIKit
 #endif
 
+private final class NotificationObserverToken {
+    private let observer: NSObjectProtocol
+
+    init(_ observer: NSObjectProtocol) {
+        self.observer = observer
+    }
+
+    deinit {
+        NotificationCenter.default.removeObserver(observer)
+    }
+}
+
 public enum SidebarFilter: Hashable {
     case allChannels
     case favorites
@@ -88,7 +100,7 @@ public final class AppViewModel {
 
     private var clockTimerTask: Task<Void, Never>?
     private var transientToastTask: Task<Void, Never>?
-    nonisolated(unsafe) private var notificationObservers: [NSObjectProtocol] = []
+    @ObservationIgnored private var notificationObservers: [NotificationObserverToken] = []
 
     public init() {
         do {
@@ -120,7 +132,7 @@ public final class AppViewModel {
             object: nil,
             queue: .main
         ) { [weak self] _ in
-            Task { @MainActor in
+            Task { @MainActor [weak self] in
                 guard let self else { return }
                 if self.playerTriggeredNativeFullscreen {
                     self.playerTriggeredNativeFullscreen = false
@@ -128,14 +140,8 @@ public final class AppViewModel {
                 }
             }
         }
-        notificationObservers = [exitObs]
+        notificationObservers = [NotificationObserverToken(exitObs)]
         #endif
-    }
-
-    deinit {
-        for obs in notificationObservers {
-            NotificationCenter.default.removeObserver(obs)
-        }
     }
 
     public func enterVideoFullscreen() {
@@ -204,7 +210,7 @@ public final class AppViewModel {
         let pct = Float(item.progressFraction * 100.0)
         Task.detached { [weak self] in
             if let segs = try? cat?.resolveSkipSegments(itemId: itemId) {
-                await MainActor.run { self?.universal.activeSkipSegments = segs }
+                await MainActor.run { [weak self] in self?.universal.activeSkipSegments = segs }
             }
             _ = cat?.traktScrobble(itemId: itemId, action: "start", progressPct: pct)
         }
@@ -942,7 +948,7 @@ public final class AppViewModel {
         let timeout: UInt32 = discoverOnLan ? 1300 : 0
         Task.detached(priority: .userInitiated) { [weak self] in
             let resp = try? catalog.discoverCastDevices(timeoutMs: timeout)
-            await MainActor.run {
+            await MainActor.run { [weak self] in
                 guard let self else { return }
                 self.isDiscoveringCast = false
                 if let resp {
@@ -979,11 +985,11 @@ public final class AppViewModel {
                     title: title,
                     logoURL: logo
                 )
-                await MainActor.run {
+                await MainActor.run { [weak self] in
                     self?.castSession = st
                 }
             } catch {
-                await MainActor.run {
+                await MainActor.run { [weak self] in
                     self?.bannerError = error.localizedDescription
                 }
             }
@@ -994,7 +1000,7 @@ public final class AppViewModel {
         guard let catalog else { return }
         Task.detached(priority: .userInitiated) { [weak self] in
             if let st = try? catalog.controlCasting(action: action, volume: volume) {
-                await MainActor.run {
+                await MainActor.run { [weak self] in
                     self?.castSession = st
                 }
             }

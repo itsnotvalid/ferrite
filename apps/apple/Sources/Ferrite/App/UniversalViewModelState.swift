@@ -216,16 +216,16 @@ public final class UniversalMediaState {
                 do {
                     if push {
                         let msg = try catalog.pushCloudSync()
-                        await MainActor.run { self?.statusToast = msg }
+                        await MainActor.run { [weak self] in self?.statusToast = msg }
                     } else {
                         let sum = try catalog.pullCloudSync()
-                        await MainActor.run {
+                        await MainActor.run { [weak self] in
                             self?.statusToast = "Pulled \(sum.mediaItemsRestored) items from WebDAV Sync"
                             self?.reloadAll(catalog: catalog)
                         }
                     }
                 } catch {
-                    await MainActor.run { self?.statusToast = error.localizedDescription }
+                    await MainActor.run { [weak self] in self?.statusToast = error.localizedDescription }
                 }
             }
         } else {

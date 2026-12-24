@@ -181,7 +181,11 @@ private final class ChunkedHLSClient: NSObject, URLSessionDataDelegate, @uncheck
 /// - Off-screen audio-only playback (suspending GPU video presentation while backgrounded)
 /// - Interlaced 1080i automatic GPU motion-adaptive deinterlacing (`MetalDeinterlaceEngine`)
 /// - 12 native CoreAudio formats + live PMT multi-track switching
-public final class RustSampleBufferEngine: NSObject {
+///
+/// Mutable engine state is confined to `mediaQueue` (the `...Locked` methods) or the main queue,
+/// and the format descriptions are guarded by `formatDescLock`, which is why the engine is
+/// `@unchecked Sendable`.
+public final class RustSampleBufferEngine: NSObject, @unchecked Sendable {
     public let displayLayer = AVSampleBufferDisplayLayer()
     public let metalDeinterlacer = MetalDeinterlaceEngine()
     public let audioRenderer = AVSampleBufferAudioRenderer()
@@ -267,11 +271,17 @@ public final class RustSampleBufferEngine: NSObject {
     private var pipController: AVPictureInPictureController?
     private var sessionGeneration: UInt64 = 0
 
-    private final class WeakURLSessionDelegateProxy: NSObject, URLSessionDataDelegate {
-        weak var target: RustSampleBufferEngine?
+    // Forwarding proxy for URLSessionDataDelegate (which inherits Sendable).
+    // URLSession invokes delegate callbacks serially on opQueue (underlyingQueue = mediaQueue,
+    // maxConcurrentOperationCount = 1). `target` is only written in init, and weak loads are
+    // thread-safe, so reading it from the delegate queue needs no extra locking.
+    private final class WeakURLSessionDelegateProxy: NSObject, URLSessionDataDelegate, @unchecked Sendable {
+        private weak var target: RustSampleBufferEngine?
+
         init(target: RustSampleBufferEngine) {
             self.target = target
         }
+
         func urlSession(
             _ session: URLSession,
             dataTask: URLSessionDataTask,
@@ -279,16 +289,21 @@ public final class RustSampleBufferEngine: NSObject {
             completionHandler: @escaping (URLSession.ResponseDisposition) -> Void
         ) {
             if let target {
-                target.urlSession(session, dataTask: dataTask, didReceive: response, completionHandler: completionHandler)
+                target.handleURLSessionResponseLocked(
+                    session,
+                    dataTask: dataTask,
+                    didReceive: response,
+                    completionHandler: completionHandler
+                )
             } else {
                 completionHandler(.cancel)
             }
         }
         func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
-            target?.urlSession(session, dataTask: dataTask, didReceive: data)
+            target?.handleURLSessionDataLocked(session, dataTask: dataTask, didReceive: data)
         }
         func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
-            target?.urlSession(session, task: task, didCompleteWithError: error)
+            target?.handleURLSessionCompleteLocked(session, task: task, didCompleteWithError: error)
         }
     }
 
@@ -2122,10 +2137,10 @@ public final class RustSampleBufferEngine: NSObject {
     }
 }
 
-// MARK: - URLSessionDataDelegate (Continuous HTTP-TS & HTTP-FLV Push Stream)
+// MARK: - URLSession Push Stream Handlers (invoked via WeakURLSessionDelegateProxy on mediaQueue)
 
-extension RustSampleBufferEngine: URLSessionDataDelegate {
-    public func urlSession(
+extension RustSampleBufferEngine {
+    fileprivate func handleURLSessionResponseLocked(
         _ session: URLSession,
         dataTask: URLSessionDataTask,
         didReceive response: URLResponse,
@@ -2174,7 +2189,11 @@ extension RustSampleBufferEngine: URLSessionDataDelegate {
         completionHandler(.allow)
     }
 
-    public func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
+    fileprivate func handleURLSessionDataLocked(
+        _ session: URLSession,
+        dataTask: URLSessionDataTask,
+        didReceive data: Data
+    ) {
         guard dataTask == activeDataTask, let h = sessionHandle, !data.isEmpty else { return }
         data.withUnsafeBytes { rawBuf in
             if let base = rawBuf.bindMemory(to: UInt8.self).baseAddress {
@@ -2184,7 +2203,7 @@ extension RustSampleBufferEngine: URLSessionDataDelegate {
         maybeSuspendOrResumeDataTaskLocked()
     }
 
-    public func urlSession(
+    fileprivate func handleURLSessionCompleteLocked(
         _ session: URLSession,
         task: URLSessionTask,
         didCompleteWithError error: Error?
