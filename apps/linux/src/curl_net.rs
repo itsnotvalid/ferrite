@@ -26,6 +26,7 @@ struct curl_slist {
 
 const CURLE_OK: c_int = 0;
 const CURLE_WRITE_ERROR: c_int = 23;
+const CURLE_ABORTED_BY_CALLBACK: c_int = 42;
 
 const CURLOPT_URL: c_int = 10002;
 const CURLOPT_WRITEDATA: c_int = 10001;
@@ -35,6 +36,9 @@ const CURLOPT_REFERER: c_int = 10016;
 const CURLOPT_HTTPHEADER: c_int = 10023;
 const CURLOPT_NOPROXY: c_int = 10177;
 const CURLOPT_WRITEFUNCTION: c_int = 20011;
+const CURLOPT_NOPROGRESS: c_int = 43;
+const CURLOPT_XFERINFODATA: c_int = 10057;
+const CURLOPT_XFERINFOFUNCTION: c_int = 20219;
 const CURLOPT_FOLLOWLOCATION: c_int = 52;
 const CURLOPT_SSL_VERIFYPEER: c_int = 64;
 const CURLOPT_MAXREDIRS: c_int = 68;
@@ -110,6 +114,18 @@ struct WriteCallbackCtx<'a> {
     aborted_by_caller: bool,
     bytes_delivered: usize,
     on_chunk: &'a mut dyn FnMut(&[u8]) -> bool,
+}
+
+// A stalled live stream may never deliver another write callback.
+unsafe extern "C" fn cancel_if_stopped(
+    userdata: *mut c_void,
+    _: i64,
+    _: i64,
+    _: i64,
+    _: i64,
+) -> c_int {
+    let stop = unsafe { &*userdata.cast::<AtomicBool>() };
+    stop.load(Ordering::Relaxed) as c_int
 }
 
 unsafe extern "C" fn curl_write_trampoline(
@@ -373,12 +389,28 @@ where
             CURLOPT_WRITEDATA,
             &mut ctx as *mut _ as *mut c_void,
         );
+        if (api.curl_easy_setopt)(
+            easy,
+            CURLOPT_XFERINFODATA,
+            stop_flag as *const AtomicBool as *const c_void,
+        ) != CURLE_OK
+            || (api.curl_easy_setopt)(
+                easy,
+                CURLOPT_XFERINFOFUNCTION,
+                cancel_if_stopped as *const c_void,
+            ) != CURLE_OK
+            || (api.curl_easy_setopt)(easy, CURLOPT_NOPROGRESS, 0 as c_long) != CURLE_OK
+        {
+            return Err(("libcurl cancellation setup failed".to_string(), 0, 0));
+        }
 
         let rc = (api.curl_easy_perform)(easy);
         let mut http_code: c_long = 0;
         (api.curl_easy_getinfo)(easy, CURLINFO_RESPONSE_CODE, &mut http_code as *mut c_long);
 
-        if rc != CURLE_OK && !(rc == CURLE_WRITE_ERROR && ctx.aborted_by_caller) {
+        let cancelled = (rc == CURLE_WRITE_ERROR && ctx.aborted_by_caller)
+            || (rc == CURLE_ABORTED_BY_CALLBACK && stop_flag.load(Ordering::Relaxed));
+        if rc != CURLE_OK && !cancelled {
             return Err((
                 format!("libcurl error code {}", rc),
                 http_code,
@@ -392,4 +424,59 @@ where
         let _ = ptr::null::<c_void>();
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
+    use std::net::TcpListener;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn stop_closes_a_stalled_stream_without_waiting_for_more_data() {
+        CurlApi::get().unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let url = format!("http://{}/live.ts", listener.local_addr().unwrap());
+        let stop = AtomicBool::new(false);
+        let (sent, first_chunk) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            let transfer = scope.spawn(|| {
+                let mut received = Vec::new();
+                http_stream_chunks(&url, None, None, 8_000, &stop, |chunk| {
+                    received.extend_from_slice(chunk);
+                    let _ = sent.send(());
+                    true
+                })
+                .unwrap();
+                received
+            });
+            let limit = Duration::from_secs(4);
+            let deadline = Instant::now() + limit;
+            let mut socket = loop {
+                match listener.accept() {
+                    Ok((socket, _)) => break socket,
+                    Err(e) if e.kind() == ErrorKind::WouldBlock && Instant::now() < deadline => {
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(e) => panic!("expected a stream request: {e}"),
+                }
+            };
+            socket.set_nonblocking(false).unwrap();
+            socket.set_read_timeout(Some(limit)).unwrap();
+            for line in BufReader::new(&socket).lines() {
+                if line.unwrap().is_empty() {
+                    break;
+                }
+            }
+            socket
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nx")
+                .unwrap();
+            first_chunk.recv_timeout(limit).unwrap();
+            stop.store(true, Ordering::Relaxed);
+            assert_eq!(socket.read(&mut [0]).unwrap(), 0);
+            assert_eq!(transfer.join().unwrap(), b"x");
+        });
+    }
 }

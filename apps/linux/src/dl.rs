@@ -12,7 +12,7 @@ use std::ffi::{c_char, c_int, c_void, CStr, CString};
 const RTLD_NOW: c_int = 2;
 const RTLD_LOCAL: c_int = 0x0;
 
-extern "C" {
+unsafe extern "C" {
     fn dlopen(filename: *const c_char, flags: c_int) -> *mut c_void;
     fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
     fn dlclose(handle: *mut c_void) -> c_int;
@@ -29,9 +29,9 @@ unsafe impl Sync for SharedLib {}
 
 impl SharedLib {
     pub fn open_any(candidates: &[&str]) -> Result<Self, String> {
-        let mut errors: Vec<String> = Vec::with_capacity(candidates.len());
+        let mut errors = Vec::with_capacity(candidates.len());
         for &soname in candidates {
-            let cs = CString::new(soname).unwrap();
+            let cs = CString::new(soname).map_err(|_| "invalid library name".to_string())?;
             let handle = unsafe { dlopen(cs.as_ptr(), RTLD_NOW | RTLD_LOCAL) };
             if !handle.is_null() {
                 return Ok(Self {
@@ -58,13 +58,13 @@ impl SharedLib {
     }
 
     pub unsafe fn sym<T: Copy>(&self, symbol: &str) -> Result<T, String> {
-        let cs = CString::new(symbol).unwrap();
-        let raw = dlsym(self.handle, cs.as_ptr());
+        let cs = CString::new(symbol).map_err(|_| "invalid symbol name".to_string())?;
+        let raw = unsafe { dlsym(self.handle, cs.as_ptr()) };
         if raw.is_null() {
             return Err(format!("Missing symbol `{}` in `{}`", symbol, self.name));
         }
-        debug_assert_eq!(std::mem::size_of::<T>(), std::mem::size_of::<*mut c_void>());
-        Ok(std::mem::transmute_copy(&raw))
+        assert_eq!(std::mem::size_of::<T>(), std::mem::size_of::<*mut c_void>());
+        Ok(unsafe { std::mem::transmute_copy(&raw) })
     }
 }
 

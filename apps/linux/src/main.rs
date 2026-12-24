@@ -6,6 +6,8 @@ pub mod curl_net;
 #[cfg(target_os = "linux")]
 pub mod dl;
 #[cfg(target_os = "linux")]
+mod gst_common;
+#[cfg(target_os = "linux")]
 pub mod gst_media;
 #[cfg(target_os = "linux")]
 pub mod gtk_ui;

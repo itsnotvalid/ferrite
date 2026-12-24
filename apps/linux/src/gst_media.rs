@@ -17,7 +17,7 @@ use std::ffi::{c_char, c_int, c_uint, c_void, CString};
 use std::io::ErrorKind;
 use std::ptr;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{mpsc, Arc, Mutex, OnceLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
@@ -33,6 +33,10 @@ use ferrite_media::{
 
 use crate::curl_net::{http_get_bytes_with_policy, http_stream_chunks_with_policy};
 use crate::dl::SharedLib;
+pub use crate::gst_common::{avcc_to_annex_b, wrap_raw_aac_in_adts};
+use crate::gst_common::{
+    hardware_decoders, is_local_media_uri, path_to_file_uri, playbin_for_uri, pts_90k_to_gst_ns,
+};
 
 pub type GstElement = c_void;
 pub type GstBuffer = c_void;
@@ -68,6 +72,7 @@ pub struct GstApi {
     >,
     gst_element_query_position: Option<unsafe extern "C" fn(*mut GstElement, c_int, *mut i64) -> c_int>,
     gst_element_query_duration: Option<unsafe extern "C" fn(*mut GstElement, c_int, *mut i64) -> c_int>,
+    gst_object_ref_sink: unsafe extern "C" fn(*mut c_void) -> *mut c_void,
     gst_object_unref: unsafe extern "C" fn(*mut c_void),
     gst_buffer_new_allocate: unsafe extern "C" fn(*mut c_void, usize, *mut c_void) -> *mut GstBuffer,
     gst_buffer_fill: unsafe extern "C" fn(*mut GstBuffer, usize, *const u8, usize) -> usize,
@@ -119,6 +124,7 @@ impl GstApi {
                     gst_element_seek: gst.sym("gst_element_seek").ok(),
                     gst_element_query_position: gst.sym("gst_element_query_position").ok(),
                     gst_element_query_duration: gst.sym("gst_element_query_duration").ok(),
+                    gst_object_ref_sink: gst.sym("gst_object_ref_sink")?,
                     gst_object_unref: gst.sym("gst_object_unref")?,
                     gst_buffer_new_allocate: gst.sym("gst_buffer_new_allocate")?,
                     gst_buffer_fill: gst.sym("gst_buffer_fill")?,
@@ -164,30 +170,6 @@ impl GstApi {
         codec: VideoCodec,
         decode_mode: &str,
     ) -> Option<(&'static str, bool)> {
-        let hw_candidates: &[&str] = match codec {
-            VideoCodec::H264 => &[
-                "vah264dec",
-                "vaapih264dec",
-                "nvh264dec",
-                "v4l2slh264dec",
-                "v4l2h264dec",
-            ],
-            VideoCodec::Hevc => &[
-                "vah265dec",
-                "vaapih265dec",
-                "nvh265dec",
-                "v4l2slh265dec",
-                "v4l2h265dec",
-            ],
-            VideoCodec::Av1 => &[
-                "vaav1dec",
-                "vaapiav1dec",
-                "nvav1dec",
-                "v4l2slav1dec",
-                "v4l2av1dec",
-            ],
-        };
-
         let sw_decoder = match codec {
             VideoCodec::H264 => "avdec_h264",
             VideoCodec::Hevc => "avdec_h265",
@@ -204,7 +186,7 @@ impl GstApi {
             return Some((sw_decoder, false));
         }
 
-        for &cand in hw_candidates {
+        for &cand in hardware_decoders(codec) {
             if self.has_factory(cand) {
                 return Some((cand, true));
             }
@@ -216,68 +198,6 @@ impl GstApi {
             Some((sw_decoder, false))
         }
     }
-}
-
-pub fn avcc_to_annex_b(parameter_sets: &[Vec<u8>], avcc_hvcc: &[u8], prepend_ps: bool) -> Vec<u8> {
-    let ps_len: usize = if prepend_ps {
-        parameter_sets.iter().map(|p| 4 + p.len()).sum()
-    } else {
-        0
-    };
-    let mut out = Vec::with_capacity(ps_len + avcc_hvcc.len());
-    if prepend_ps {
-        for ps in parameter_sets {
-            out.extend_from_slice(&[0, 0, 0, 1]);
-            out.extend_from_slice(ps);
-        }
-    }
-    let mut pos = 0usize;
-    while pos + 4 <= avcc_hvcc.len() {
-        let n = u32::from_be_bytes([
-            avcc_hvcc[pos],
-            avcc_hvcc[pos + 1],
-            avcc_hvcc[pos + 2],
-            avcc_hvcc[pos + 3],
-        ]) as usize;
-        pos += 4;
-        if n == 0 || pos + n > avcc_hvcc.len() {
-            break;
-        }
-        out.extend_from_slice(&[0, 0, 0, 1]);
-        out.extend_from_slice(&avcc_hvcc[pos..pos + n]);
-        pos += n;
-    }
-    out
-}
-
-/// Prepends a 7-byte ADTS header onto a raw AAC-LC / HE-AAC v1 (SBR) / HE-AAC v2 (SBR+PS) frame
-/// so GStreamer `aacparse ! decodebin` can synchronize mid-stream without out-of-band caps.
-pub fn wrap_raw_aac_in_adts(asc: &[u8], raw_aac: &[u8]) -> Vec<u8> {
-    let frame_len = raw_aac.len() + 7;
-    let (profile_minus_1, freq_idx, chan_cfg) = if asc.len() >= 2 {
-        let aot = (asc[0] >> 3) & 0x1F;
-        let f_idx = ((asc[0] & 0x07) << 1) | ((asc[1] >> 7) & 0x01);
-        let c_cfg = (asc[1] >> 3) & 0x07;
-        let adts_profile = if aot == 5 || aot == 29 || aot == 0 {
-            1u8
-        } else {
-            aot.saturating_sub(1) & 0x03
-        };
-        (adts_profile, f_idx, c_cfg)
-    } else {
-        (1u8, 3u8, 2u8)
-    };
-
-    let mut out = Vec::with_capacity(frame_len);
-    out.push(0xFF);
-    out.push(0xF1);
-    out.push((profile_minus_1 << 6) | ((freq_idx & 0x0F) << 2) | ((chan_cfg >> 2) & 0x01));
-    out.push(((chan_cfg & 0x03) << 6) | (((frame_len >> 11) & 0x03) as u8));
-    out.push(((frame_len >> 3) & 0xFF) as u8);
-    out.push((((frame_len & 0x07) as u8) << 5) | 0x1F);
-    out.push(0xFC);
-    out.extend_from_slice(raw_aac);
-    out
 }
 
 /// Purely local in-memory stream and decoder statistics for the on-screen Statistics overlay
@@ -369,6 +289,34 @@ impl ActiveGstGraph {
     }
 }
 
+// The worker can own a GstElement, but only GTK's main thread may read its
+// paintable. Keep a strong sink reference until the next UI tick or cancellation.
+struct VideoSink {
+    ptr: *mut GstElement,
+    api: &'static GstApi,
+}
+
+// GstElement supports transferring owned references between threads.
+unsafe impl Send for VideoSink {}
+
+impl Drop for VideoSink {
+    fn drop(&mut self) {
+        unsafe { (self.api.gst_object_unref)(self.ptr) };
+    }
+}
+
+struct VideoRequest {
+    sink: VideoSink,
+    ready: mpsc::Sender<()>,
+}
+
+// Starting the pipeline first can deadlock when the plugin holds its paintable
+// lock while waiting for GTK to initialize GL. Stop disconnects the channel.
+fn prepare_video(tx: &mpsc::Sender<VideoRequest>, sink: VideoSink) -> bool {
+    let (ready, wait) = mpsc::channel();
+    tx.send(VideoRequest { sink, ready }).is_ok() && wait.recv().is_ok()
+}
+
 pub struct LinuxHybridPlayer {
     stop_flag: Arc<AtomicBool>,
     paused_flag: Arc<AtomicBool>,
@@ -393,7 +341,8 @@ pub struct LinuxHybridPlayer {
     subtitle_tracks: Arc<Mutex<Vec<SubtitleTrackInfo>>>,
     mpv_engine: Arc<Mutex<Option<MpvRuntimeEngine>>>,
     pub hud: Arc<Mutex<LinuxHudMetrics>>,
-    pub pending_paintable: Arc<Mutex<Option<usize>>>,
+    pending_video: Option<mpsc::Receiver<VideoRequest>>,
+    clear_video: bool,
     worker: Option<JoinHandle<()>>,
 }
 
@@ -427,7 +376,8 @@ impl LinuxHybridPlayer {
                 rate: 1.0,
                 ..Default::default()
             })),
-            pending_paintable: Arc::new(Mutex::new(None)),
+            pending_video: None,
+            clear_video: false,
             worker: None,
         }
     }
@@ -711,6 +661,32 @@ impl LinuxHybridPlayer {
         next
     }
 
+    /// Called by GTK's UI tick. The paintable is borrowed for the callback.
+    pub(crate) unsafe fn apply_pending_video(&mut self, set: impl FnOnce(*mut GdkPaintable)) {
+        let clear = std::mem::take(&mut self.clear_video);
+        let Some(request) = self.pending_video.as_ref().and_then(|rx| rx.try_recv().ok()) else {
+            if clear {
+                set(ptr::null_mut());
+            }
+            return;
+        };
+        let sink = request.sink;
+        let mut paintable: *mut GdkPaintable = ptr::null_mut();
+        (sink.api.g_object_get_1)(
+            sink.ptr,
+            c"paintable".as_ptr(),
+            &mut paintable,
+            ptr::null::<c_char>(),
+        );
+        set(paintable);
+        if !paintable.is_null() {
+            (sink.api.g_object_unref)(paintable);
+            let _ = request.ready.send(());
+        } else if let Ok(mut hud) = self.hud.lock() {
+            hud.status_banner = Some("GTK video output unavailable".to_string());
+        }
+    }
+
     pub fn stop(&mut self) {
         self.stop_flag.store(true, Ordering::Relaxed);
         if let Ok(mut guard) = self.mpv_engine.lock() {
@@ -719,6 +695,9 @@ impl LinuxHybridPlayer {
                 drop(mpv);
             }
         }
+        // Drop any queued request before joining the worker waiting for GTK.
+        self.pending_video = None;
+        self.clear_video = true;
         if let Some(w) = self.worker.take() {
             let _ = w.join();
         }
@@ -814,7 +793,8 @@ impl LinuxHybridPlayer {
         let sub_tracks_out = Arc::clone(&self.subtitle_tracks);
         let mpv_slot = Arc::clone(&self.mpv_engine);
         let hud = Arc::clone(&self.hud);
-        let paintable_slot = Arc::clone(&self.pending_paintable);
+        let (video_tx, video_rx) = mpsc::channel();
+        self.pending_video = Some(video_rx);
 
         self.worker = thread::Builder::new()
             .name("ferrite-linux-gst".to_string())
@@ -846,7 +826,7 @@ impl LinuxHybridPlayer {
                     sub_tracks_out,
                     mpv_slot,
                     hud,
-                    paintable_slot,
+                    video_tx,
                 );
             })
             .ok();
@@ -878,12 +858,6 @@ struct GstBufferHeader {
 }
 
 const GST_CLOCK_TIME_NONE: u64 = u64::MAX;
-
-#[inline]
-fn pts_90k_to_gst_ns(pts_90k: i64, base_pts_90k: i64) -> u64 {
-    let rel = pts_90k.saturating_sub(base_pts_90k).max(0) as u128;
-    ((rel * 1_000_000_000) / 90_000) as u64
-}
 
 unsafe fn push_slice_to_appsrc(
     api: &GstApi,
@@ -917,46 +891,29 @@ unsafe fn push_slice_to_appsrc(
 /// Binds a `gtk4paintablesink` to a GStreamer `playbin3` / `playbin` element when available
 /// so local/VOD files render inline inside the `Video` tab `GtkPicture`.
 unsafe fn attach_gtk4_sink_to_playbin(
-    api: &GstApi,
+    api: &'static GstApi,
     playbin: *mut GstElement,
-    paintable_slot: &Mutex<Option<usize>>,
-) {
+    video_tx: &mpsc::Sender<VideoRequest>,
+) -> bool {
     if !api.has_factory("gtk4paintablesink") {
-        return;
+        return true;
     }
     let Some(make_fn) = api.gst_element_factory_make else {
-        return;
+        return true;
     };
-    let factory_c = CString::new("gtk4paintablesink").unwrap();
-    let name_c = CString::new("pbsink").unwrap();
-    let sink_el = make_fn(factory_c.as_ptr(), name_c.as_ptr());
+    let sink_el = make_fn(c"gtk4paintablesink".as_ptr(), c"pbsink".as_ptr());
     if sink_el.is_null() {
-        return;
+        return true;
     }
-    let prop_c = CString::new("paintable").unwrap();
-    let mut paintable_ptr: *mut c_void = ptr::null_mut();
-    (api.g_object_get_1)(
-        sink_el as *mut c_void,
-        prop_c.as_ptr(),
-        &mut paintable_ptr,
-        ptr::null::<c_void>(),
-    );
-    if !paintable_ptr.is_null() {
-        let old = paintable_slot
-            .lock()
-            .ok()
-            .and_then(|mut slot| slot.replace(paintable_ptr as usize));
-        if let Some(old_ptr) = old {
-            (api.g_object_unref)(old_ptr as *mut c_void);
-        }
-    }
-    let vsink_prop = CString::new("video-sink").unwrap();
+    // Keep our own reference independent of playbin's video-sink property.
+    (api.gst_object_ref_sink)(sink_el);
     (api.g_object_set_str)(
-        playbin as *mut c_void,
-        vsink_prop.as_ptr(),
+        playbin,
+        c"video-sink".as_ptr(),
         sink_el,
-        ptr::null::<c_void>(),
+        ptr::null::<c_char>(),
     );
+    prepare_video(video_tx, VideoSink { ptr: sink_el, api })
 }
 
 /// Pre-resolves an M3U8 master manifest when `hls_max_height > 0` or to populate discovered variant heights
@@ -1003,14 +960,14 @@ fn pre_resolve_hls_master_for_native_engine(
 }
 
 unsafe fn build_rust_appsrc_graph(
-    api: &GstApi,
+    api: &'static GstApi,
     v_codec: VideoCodec,
     decode_mode: &str,
     a_codec: Option<AudioCodec>,
     passthrough_audio: bool,
     lpcm_rate: u32,
     lpcm_channels: u8,
-    paintable_slot: &Mutex<Option<usize>>,
+    video_tx: &mpsc::Sender<VideoRequest>,
 ) -> Result<(ActiveGstGraph, String, String, bool), String> {
     let parser = match v_codec {
         VideoCodec::H264 => "h264parse",
@@ -1124,6 +1081,15 @@ unsafe fn build_rust_appsrc_graph(
         return Err("gst_parse_launch failed for appsrc pipeline".to_string());
     }
 
+    if use_gtk4_sink {
+        // gst_bin_get_by_name returns a full reference.
+        let sink = (api.gst_bin_get_by_name)(pipeline, c"vsink".as_ptr());
+        if sink.is_null() || !prepare_video(video_tx, VideoSink { ptr: sink, api }) {
+            (api.gst_object_unref)(pipeline);
+            return Err("GTK video output unavailable".to_string());
+        }
+    }
+
     let vsrc_c = CString::new("vsrc").unwrap();
     let vsrc = (api.gst_bin_get_by_name)(pipeline, vsrc_c.as_ptr());
 
@@ -1133,31 +1099,6 @@ unsafe fn build_rust_appsrc_graph(
     } else {
         ptr::null_mut()
     };
-
-    if use_gtk4_sink {
-        let vsink_c = CString::new("vsink").unwrap();
-        let sink_el = (api.gst_bin_get_by_name)(pipeline, vsink_c.as_ptr());
-        if !sink_el.is_null() {
-            let prop_c = CString::new("paintable").unwrap();
-            let mut paintable_ptr: *mut c_void = ptr::null_mut();
-            (api.g_object_get_1)(
-                sink_el as *mut c_void,
-                prop_c.as_ptr(),
-                &mut paintable_ptr,
-                ptr::null::<c_void>(),
-            );
-            if !paintable_ptr.is_null() {
-                let old = paintable_slot
-                    .lock()
-                    .ok()
-                    .and_then(|mut slot| slot.replace(paintable_ptr as usize));
-                if let Some(old_ptr) = old {
-                    (api.g_object_unref)(old_ptr as *mut c_void);
-                }
-            }
-            (api.gst_object_unref)(sink_el as *mut c_void);
-        }
-    }
 
     (api.gst_element_set_state)(pipeline, GST_STATE_PLAYING);
     let engine_badge = if is_hw {
@@ -1343,7 +1284,7 @@ fn run_gst_hybrid_worker(
     subtitle_tracks_out: Arc<Mutex<Vec<SubtitleTrackInfo>>>,
     mpv_slot: Arc<Mutex<Option<MpvRuntimeEngine>>>,
     hud_arc: Arc<Mutex<LinuxHudMetrics>>,
-    paintable_slot: Arc<Mutex<Option<usize>>>,
+    video_tx: mpsc::Sender<VideoRequest>,
 ) {
     let policy = net_policy_arc
         .lock()
@@ -1641,7 +1582,7 @@ fn run_gst_hybrid_worker(
             &audio_tracks_out,
             &subtitle_tracks_out,
             &hud_arc,
-            &paintable_slot,
+            &video_tx,
         );
 
         if ok || stop.load(Ordering::Relaxed) || routes.len() <= 1 {
@@ -1660,10 +1601,6 @@ fn run_gst_hybrid_worker(
             break;
         }
     }
-}
-
-pub(crate) fn is_local_media_uri(url: &str) -> bool {
-    url.starts_with("file://") || url.starts_with('/')
 }
 
 pub(crate) fn linux_mpv_blocked_reason(
@@ -1744,7 +1681,7 @@ fn run_single_route_attempt(
     audio_tracks_out: &Arc<Mutex<Vec<AudioTrackInfo>>>,
     subtitle_tracks_out: &Arc<Mutex<Vec<SubtitleTrackInfo>>>,
     hud_arc: &Arc<Mutex<LinuxHudMetrics>>,
-    paintable_slot: &Arc<Mutex<Option<usize>>>,
+    video_tx: &mpsc::Sender<VideoRequest>,
 ) -> bool {
     let start_time = Instant::now();
     let passthrough_audio = audio_out_mode == "passthrough";
@@ -1762,20 +1699,7 @@ fn run_single_route_attempt(
     let playbin_blocked = linux_playbin_blocked_reason(url, user_agent, referer, policy, router);
     if is_local_file || (engine_pref_str == "native" && playbin_blocked.is_none()) {
         let resolved_target = if is_local_file {
-            if url.starts_with('/') {
-                let mut enc = String::with_capacity(url.len() + 16);
-                enc.push_str("file://");
-                for &b in url.as_bytes() {
-                    if b.is_ascii_alphanumeric() || matches!(b, b'/' | b'-' | b'_' | b'.' | b'~') {
-                        enc.push(b as char);
-                    } else {
-                        enc.push_str(&format!("%{:02X}", b));
-                    }
-                }
-                enc
-            } else {
-                url.to_string()
-            }
+            path_to_file_uri(url)
         } else {
             pre_resolve_hls_master_for_native_engine(
                 url,
@@ -1789,11 +1713,7 @@ fn run_single_route_attempt(
             )
         };
         unsafe {
-            let bin_name = if api.has_factory("playbin3") {
-                "playbin3"
-            } else {
-                "playbin"
-            };
+            let bin_name = playbin_for_uri(&resolved_target, |name| api.has_factory(name));
             let launch = CString::new(bin_name).unwrap();
             let mut err: *mut c_void = ptr::null_mut();
             let pb = (api.gst_parse_launch)(launch.as_ptr(), &mut err);
@@ -1803,7 +1723,10 @@ fn run_single_route_attempt(
                 }
             }
             if !pb.is_null() {
-                attach_gtk4_sink_to_playbin(api, pb, paintable_slot);
+                if !attach_gtk4_sink_to_playbin(api, pb, video_tx) {
+                    (api.gst_object_unref)(pb);
+                    return false;
+                }
                 let uri_prop = CString::new("uri").unwrap();
                 if let Ok(url_c) = CString::new(resolved_target.as_str()) {
                     (api.g_object_set_str)(
@@ -1995,7 +1918,7 @@ fn run_single_route_attempt(
                                 passthrough_audio,
                                 active_sample_rate,
                                 active_channels,
-                                paintable_slot,
+                                video_tx,
                             ) {
                                 Ok((g, badge, dec_name, is_hw)) => {
                                     graph = g;
@@ -2110,7 +2033,7 @@ fn run_single_route_attempt(
                         if let Some(vc) = active_vcodec {
                             unsafe {
                                 graph.teardown(api);
-                                if let Ok((g, badge, dec_name, is_hw)) = build_rust_appsrc_graph(
+                                let (g, badge, dec_name, is_hw) = match build_rust_appsrc_graph(
                                     api,
                                     vc,
                                     &decode_mode_str,
@@ -2118,14 +2041,16 @@ fn run_single_route_attempt(
                                     passthrough_audio,
                                     active_sample_rate,
                                     active_channels,
-                                    paintable_slot,
+                                    video_tx,
                                 ) {
-                                    graph = g;
-                                    active_is_hw = is_hw;
-                                    if let Ok(mut h) = hud_arc.lock() {
-                                        h.engine_label = badge;
-                                        h.decoder_name = dec_name;
-                                    }
+                                    Ok(result) => result,
+                                    Err(reason) => return Some(reason),
+                                };
+                                graph = g;
+                                active_is_hw = is_hw;
+                                if let Ok(mut h) = hud_arc.lock() {
+                                    h.engine_label = badge;
+                                    h.decoder_name = dec_name;
                                 }
                             }
                         }
@@ -2658,7 +2583,10 @@ fn run_single_route_attempt(
                     }
                 }
                 if !pb.is_null() {
-                    attach_gtk4_sink_to_playbin(api, pb, paintable_slot);
+                    if !attach_gtk4_sink_to_playbin(api, pb, video_tx) {
+                        (api.gst_object_unref)(pb);
+                        return false;
+                    }
                     let uri_prop = CString::new("uri").unwrap();
                     if let Ok(url_c) = CString::new(resolved_fb_url.as_str()) {
                         (api.g_object_set_str)(
@@ -2821,6 +2749,55 @@ fn apply_mpv_stats_to_linux_hud(
 mod tests {
     use super::*;
     use ferrite_core::IpStackMode;
+
+    #[test]
+    fn stop_clears_video_once() {
+        let mut player = LinuxHybridPlayer::new();
+        player.stop();
+        let mut cleared = false;
+        unsafe {
+            player.apply_pending_video(|p| cleared = p.is_null());
+            player.apply_pending_video(|_| panic!("stale video update"));
+        }
+        assert!(cleared);
+    }
+
+    #[test]
+    #[ignore = "requires a display, GTK4 and gtk4paintablesink"]
+    fn gtk_prepares_video_before_playback_and_cancels_queued_sinks_on_stop() {
+        let api = GstApi::get().unwrap();
+        let gtk = SharedLib::open_any(&["libgtk-4.so.1"]).unwrap();
+        unsafe {
+            let init: unsafe extern "C" fn() -> c_int = gtk.sym("gtk_init_check").unwrap();
+            assert_ne!(init(), 0);
+        }
+        let mut player = LinuxHybridPlayer::new();
+        for cancel in [true, false] {
+            let (tx, rx) = mpsc::channel();
+            let make = api.gst_element_factory_make.unwrap();
+            let ptr = unsafe { make(c"gtk4paintablesink".as_ptr(), ptr::null()) };
+            assert!(!ptr.is_null());
+            let sink = VideoSink { ptr, api };
+            let worker_tx = tx.clone();
+            let (result, wait) = mpsc::channel();
+            player.worker = Some(thread::spawn(move || {
+                result.send(prepare_video(&worker_tx, sink)).unwrap();
+            }));
+            // Ensure the worker has queued a request before racing Stop against the UI tick.
+            let request = rx.recv_timeout(Duration::from_secs(2)).unwrap();
+            tx.send(request).unwrap();
+            player.pending_video = Some(rx);
+            assert_eq!(wait.try_recv(), Err(mpsc::TryRecvError::Empty));
+            if cancel {
+                player.stop();
+            }
+            let mut attached = None;
+            unsafe { player.apply_pending_video(|p| attached = Some(!p.is_null())) };
+            assert_eq!(attached, Some(!cancel));
+            assert_eq!(wait.recv_timeout(Duration::from_secs(2)), Ok(!cancel));
+            player.stop();
+        }
+    }
 
     #[test]
     fn linux_transport_guards_allow_local_files_and_block_proxy_or_header_bypass() {

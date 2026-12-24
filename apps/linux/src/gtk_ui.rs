@@ -923,12 +923,16 @@ pub fn run_linux_desktop_app() -> Result<(), String> {
             0,
         );
 
+        (gtk.g_signal_connect_data)(
+            app as *mut c_void,
+            c"shutdown".as_ptr(),
+            on_app_shutdown as *const c_void,
+            &mut *ctx as *mut LinuxGuiContext as *mut c_void,
+            ptr::null(),
+            0,
+        );
+
         let status = (gtk.g_application_run)(app, 0, ptr::null_mut());
-        if ctx.ui_tick_source_id != 0 {
-            (gtk.g_source_remove)(ctx.ui_tick_source_id);
-            ctx.ui_tick_source_id = 0;
-        }
-        ctx.player.stop();
         set_linux_send_to_tv_enabled(&mut ctx, false);
         set_linux_mcp_enabled(&mut ctx, false);
         (gtk.g_object_unref)(app as *mut c_void);
@@ -1105,6 +1109,17 @@ unsafe extern "C" fn on_window_key_pressed(
         }
     }
     0
+}
+
+unsafe extern "C" fn on_app_shutdown(_app: *mut GtkApplication, user_data: *mut c_void) {
+    let Ok(gtk) = GtkApi::get() else { return };
+    let ctx = &mut *(user_data as *mut LinuxGuiContext);
+    if ctx.ui_tick_source_id != 0 {
+        (gtk.g_source_remove)(ctx.ui_tick_source_id);
+        ctx.ui_tick_source_id = 0;
+    }
+    // While GTK owns the main context, the sink can only flush its paintable on this thread.
+    ctx.player.stop();
 }
 
 unsafe extern "C" fn on_app_activate(app: *mut GtkApplication, user_data: *mut c_void) {
@@ -4157,15 +4172,9 @@ unsafe extern "C" fn on_ui_tick(user_data: *mut c_void) -> c_int {
     drain_linux_mcp_commands(gtk, ctx);
     drain_linux_send_to_tv_commands(gtk, ctx);
 
-    if let Ok(mut slot) = ctx.player.pending_paintable.lock() {
-        if let Some(raw_ptr) = slot.take() {
-            let paintable = raw_ptr as *mut c_void;
-            (gtk.gtk_picture_set_paintable)(ctx.video_picture, paintable);
-            if let Ok(gst) = GstApi::get() {
-                (gst.g_object_unref)(paintable);
-            }
-        }
-    }
+    ctx.player.apply_pending_video(|paintable| {
+        (gtk.gtk_picture_set_paintable)(ctx.video_picture, paintable);
+    });
 
     let sys = ctx.sys_sampler.sample();
 
