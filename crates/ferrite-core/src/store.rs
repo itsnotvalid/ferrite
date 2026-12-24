@@ -2788,7 +2788,6 @@ fn unix_now() -> i64 {
 
 pub fn generate_secure_token() -> String {
     use sha2::{Digest, Sha256};
-    use std::io::Read;
     use std::sync::atomic::{AtomicU64, Ordering};
 
     static COUNTER: AtomicU64 = AtomicU64::new(1);
@@ -2796,6 +2795,8 @@ pub fn generate_secure_token() -> String {
 
     #[cfg(unix)]
     if let Ok(mut f) = std::fs::File::open("/dev/urandom") {
+        use std::io::Read;
+
         let mut buf = [0u8; 32];
         if f.read_exact(&mut buf).is_ok() {
             hasher.update(buf);

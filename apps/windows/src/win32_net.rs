@@ -125,22 +125,6 @@ impl Drop for WinHttpGuard {
     }
 }
 
-pub fn http_get_bytes(
-    url: &str,
-    user_agent: Option<&str>,
-    referer: Option<&str>,
-    timeout_ms: i32,
-) -> Result<(String, Vec<u8>), String> {
-    http_get_bytes_with_policy(
-        url,
-        user_agent,
-        referer,
-        timeout_ms,
-        &NetworkPolicy::default(),
-        None,
-    )
-}
-
 pub fn http_get_bytes_with_policy(
     url: &str,
     user_agent: Option<&str>,
@@ -178,32 +162,6 @@ pub fn http_get_bytes_with_policy(
         return Err(format!("HTTP response exceeded {} byte limit", MAX_HTTP_GET_BYTES));
     }
     Ok((ct_captured, out))
-}
-
-pub fn http_stream_chunks<FHeader, FChunk>(
-    url: &str,
-    user_agent: Option<&str>,
-    referer: Option<&str>,
-    timeout_ms: i32,
-    stop_flag: &AtomicBool,
-    on_content_type: FHeader,
-    on_chunk: FChunk,
-) -> Result<(), String>
-where
-    FHeader: FnMut(&str),
-    FChunk: FnMut(&[u8]) -> bool,
-{
-    http_stream_chunks_with_policy(
-        url,
-        user_agent,
-        referer,
-        timeout_ms,
-        &NetworkPolicy::default(),
-        None,
-        stop_flag,
-        on_content_type,
-        on_chunk,
-    )
 }
 
 #[allow(clippy::too_many_arguments)]

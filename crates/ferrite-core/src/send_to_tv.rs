@@ -832,15 +832,13 @@ fn create_unique_inbox_file(
 fn generate_random_hex_token() -> String {
     static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
     let mut entropy = [0u8; 32];
-    let mut filled = false;
     #[cfg(unix)]
-    {
-        if let Ok(mut f) = File::open("/dev/urandom") {
-            if f.read_exact(&mut entropy[..16]).is_ok() {
-                filled = true;
-            }
-        }
-    }
+    let filled = File::open("/dev/urandom")
+        .and_then(|mut f| f.read_exact(&mut entropy[..16]))
+        .is_ok();
+    #[cfg(not(unix))]
+    let filled = false;
+
     if !filled {
         use std::collections::hash_map::RandomState;
         use std::hash::{BuildHasher, Hasher};
