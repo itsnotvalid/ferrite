@@ -84,7 +84,12 @@ pub fn is_supported_media_file(name_or_url: &str) -> bool {
         .split('?')
         .next()
         .unwrap_or(name_or_url);
-    let Some((_, ext)) = clean.rsplit_once('.') else {
+    is_supported_media_filename(clean)
+}
+
+/// Local file names can contain literal URL query and fragment delimiters.
+pub fn is_supported_media_filename(name: &str) -> bool {
+    let Some((_, ext)) = name.rsplit_once('.') else {
         return false;
     };
     matches!(
@@ -252,7 +257,7 @@ pub fn scan_local_directory(
             continue;
         }
         let fname = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
-        if !is_supported_media_file(fname) {
+        if !is_supported_media_filename(fname) || !path.is_file() {
             continue;
         }
         let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("");
