@@ -38,13 +38,14 @@ jobs:
           sudo apt-get update -qq
           sudo apt-get install -y -qq clang libsqlite3-dev zlib1g-dev
       - name: Cache Rust dependencies & build outputs
-        uses: threeal/cache-action@v1.0.0
+        uses: actions/cache@v5
         with:
-          key: core-tests-linux-x86_64
-          version: ${{ hashFiles('**/Cargo.lock') }}
-          files: |
+          path: |
             .cargo/registry
             target
+          key: core-tests-linux-x86_64-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            core-tests-linux-x86_64-
       - name: 1. Run Core unit tests (`ferrite-core`, `ferrite-media`, `ferrite-ffi`)
         run: |
           set -o pipefail
@@ -113,13 +114,14 @@ jobs:
             -o /usr/local/bin/appimagetool
           sudo chmod +x /usr/local/bin/appimagetool
       - name: Cache Rust dependencies & build outputs
-        uses: threeal/cache-action@v1.0.0
+        uses: actions/cache@v5
         with:
-          key: linux-${{ matrix.arch_label }}
-          version: ${{ hashFiles('**/Cargo.lock') }}
-          files: |
+          path: |
             .cargo/registry
             target
+          key: linux-${{ matrix.arch_label }}-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            linux-${{ matrix.arch_label }}-
       - name: 1. Run Linux native unit tests
         run: cargo test -p ferrite-linux --bins
       - name: 2. Run Linux ${{ matrix.arch_label }} C-ABI functional test
@@ -138,7 +140,7 @@ jobs:
           ./scripts/build-linux.sh --package
           ls -lh dist/
       - name: Upload Linux ${{ matrix.arch_label }} Packages
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         with:
           name: Ferrite-Linux-${{ matrix.arch_label }}
           path: dist/*
@@ -174,13 +176,14 @@ jobs:
             choco install innosetup --no-progress -y
           }
       - name: Cache Rust dependencies & build outputs
-        uses: threeal/cache-action@v1.0.0
+        uses: actions/cache@v5
         with:
-          key: windows-x86_64-arm64
-          version: ${{ hashFiles('**/Cargo.lock') }}
-          files: |
+          path: |
             .cargo/registry
             target
+          key: windows-x86_64-arm64-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            windows-x86_64-arm64-
       - name: 1. Run Windows unit tests (Core & Win32 UI)
         shell: pwsh
         run: |
@@ -226,7 +229,7 @@ jobs:
           ./scripts/build-windows.ps1 -AllArch
           Get-ChildItem dist\
       - name: Upload Windows (x86_64 & ARM64) Packages
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         with:
           name: Ferrite-Windows-x86_64-and-arm64
           path: dist/*
@@ -250,14 +253,15 @@ jobs:
       - name: Install nightly rust-src for Apple TV (tvOS) cross-std
         run: rustup toolchain install nightly --profile minimal --component rust-src
       - name: Cache Rust & SwiftPM build outputs
-        uses: threeal/cache-action@v1.0.0
+        uses: actions/cache@v5
         with:
-          key: apple-macos-26
-          version: ${{ hashFiles('**/Cargo.lock', 'apps/apple/Package.swift') }}
-          files: |
+          path: |
             .cargo/registry
             target
             apps/apple/.build
+          key: apple-macos-26-${{ hashFiles('**/Cargo.lock', 'apps/apple/Package.swift') }}
+          restore-keys: |
+            apple-macos-26-
       - name: 1. Run macOS Core unit tests
         run: |
           set -o pipefail
@@ -318,7 +322,7 @@ jobs:
           fi
           ls -lh dist/
       - name: Upload Apple Packages (macOS DMGs, iOS/iPadOS IPA, tvOS IPA, XCFramework)
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         with:
           name: Ferrite-Apple-macOS-iOS-tvOS
           path: dist/*
@@ -339,21 +343,22 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: aarch64-linux-android,armv7-linux-androideabi,x86_64-linux-android
-      - uses: actions/setup-java@v4
+      - uses: actions/setup-java@v5
         with:
           distribution: temurin
           java-version: "17"
-      - uses: gradle/actions/setup-gradle@v4
+      - uses: gradle/actions/setup-gradle@v5
         with:
           gradle-version: "8.10.2"
       - name: Cache Rust NDK dependencies & build outputs
-        uses: threeal/cache-action@v1.0.0
+        uses: actions/cache@v5
         with:
-          key: android-ndk
-          version: ${{ hashFiles('**/Cargo.lock', 'apps/android/app/build.gradle.kts') }}
-          files: |
+          path: |
             .cargo/registry
             target
+          key: android-ndk-${{ hashFiles('**/Cargo.lock', 'apps/android/app/build.gradle.kts') }}
+          restore-keys: |
+            android-ndk-
       - name: 1. Run Android Kotlin unit & JNI functional tests (`testDebugUnitTest`)
         run: |
           sudo apt-get update -qq
@@ -445,7 +450,7 @@ jobs:
           fi
           ls -lh dist/
       - name: Upload Android & Android TV APKs
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v6
         with:
           name: Ferrite-Android-and-TV-APKs${{ steps.android_build.outputs.artifact_suffix }}
           path: dist/*
@@ -461,7 +466,7 @@ jobs:
     needs: [core-tests, linux-packages, windows-packages, apple-packages, android-packages]
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v7
         with:
           path: release-assets
           merge-multiple: true
@@ -476,7 +481,7 @@ jobs:
             rm -f "${unsigned[@]}"
           fi
       - name: Create GitHub Release with All Platform Binaries
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@v3
         with:
           name: Ferrite ${{ github.ref_name }}
           prerelease: true
