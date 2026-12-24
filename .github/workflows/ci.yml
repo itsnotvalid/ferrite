@@ -370,8 +370,10 @@ jobs:
             done
             exit 1
           fi
-      - name: 2. Build Rust NDK JNI & Android/TV Split + Universal Release APKs
+      # Signing secrets are not in the environment of the native build step (Cargo build scripts).
+      - name: 2. Build Rust NDK JNI libraries
         run: |
+          set -euo pipefail
           curl -fsSL https://www.sqlite.org/2024/sqlite-amalgamation-3460100.zip -o /tmp/sqlite.zip
           sha256sum /tmp/sqlite.zip
           if [[ -n "${SQLITE_AMALGAMATION_SHA256:-}" ]]; then
@@ -385,9 +387,58 @@ jobs:
             export ANDROID_NDK_HOME="$(ls -d "$ANDROID_HOME"/ndk/* | sort -V | tail -n 1)"
           fi
           chmod +x ./scripts/build-android.sh
-          set -o pipefail
-          if ! ./scripts/build-android.sh 2>&1 | tee /tmp/android-build.log; then
-            grep -E "(^e:|FAILURE:|error:|Execution failed|BUILD FAILED)" /tmp/android-build.log | tail -n 25 | while IFS= read -r line; do
+          if ! SKIP_GRADLE=1 ./scripts/build-android.sh 2>&1 | tee /tmp/android-native.log; then
+            grep -E "(^e:|FAILURE:|error:|ERROR:|Execution failed|BUILD FAILED)" /tmp/android-native.log | tail -n 25 | while IFS= read -r line; do
+              echo "::error::$line"
+            done
+            exit 1
+          fi
+      - name: 3. Build Android/TV Split + Universal Release APKs
+        id: android_build
+        env:
+          FERRITE_RELEASE_KEYSTORE_BASE64: ${{ secrets.FERRITE_RELEASE_KEYSTORE_BASE64 }}
+          FERRITE_RELEASE_STORE_PASSWORD: ${{ secrets.FERRITE_RELEASE_STORE_PASSWORD }}
+          FERRITE_RELEASE_KEY_ALIAS: ${{ secrets.FERRITE_RELEASE_KEY_ALIAS }}
+          FERRITE_RELEASE_KEY_PASSWORD: ${{ secrets.FERRITE_RELEASE_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          KEYSTORE_TMP=""
+          cleanup_keystore() {
+            if [[ -n "$KEYSTORE_TMP" && -f "$KEYSTORE_TMP" ]]; then
+              rm -f "$KEYSTORE_TMP"
+            fi
+          }
+          trap cleanup_keystore EXIT
+
+          BUILD_ARGS=()
+          ARTIFACT_SUFFIX="-Unsigned"
+          ANY_SIGNING_SECRET="${FERRITE_RELEASE_KEYSTORE_BASE64:-}${FERRITE_RELEASE_STORE_PASSWORD:-}${FERRITE_RELEASE_KEY_ALIAS:-}${FERRITE_RELEASE_KEY_PASSWORD:-}"
+          if [[ "${GITHUB_REF:-}" == refs/tags/v* && -n "$ANY_SIGNING_SECRET" ]]; then
+            if [[ -z "${FERRITE_RELEASE_KEYSTORE_BASE64:-}" || -z "${FERRITE_RELEASE_STORE_PASSWORD:-}" || -z "${FERRITE_RELEASE_KEY_ALIAS:-}" || -z "${FERRITE_RELEASE_KEY_PASSWORD:-}" ]]; then
+              echo "::error::Android release signing needs all four secrets: FERRITE_RELEASE_KEYSTORE_BASE64, FERRITE_RELEASE_STORE_PASSWORD, FERRITE_RELEASE_KEY_ALIAS, and FERRITE_RELEASE_KEY_PASSWORD."
+              exit 1
+            fi
+            KEYSTORE_TMP="$(mktemp "${RUNNER_TEMP:-/tmp}/ferrite-release-keystore.XXXXXX.jks")"
+            chmod 600 "$KEYSTORE_TMP"
+            printf '%s' "$FERRITE_RELEASE_KEYSTORE_BASE64" | tr -d '[:space:]' | base64 -d > "$KEYSTORE_TMP"
+            if [[ ! -s "$KEYSTORE_TMP" ]]; then
+              echo "::error::Decoded FERRITE_RELEASE_KEYSTORE_BASE64 is empty."
+              exit 1
+            fi
+            unset FERRITE_RELEASE_KEYSTORE_BASE64
+            export FERRITE_RELEASE_KEYSTORE="$KEYSTORE_TMP"
+            BUILD_ARGS+=(--require-signed)
+            ARTIFACT_SUFFIX=""
+          else
+            if [[ "${GITHUB_REF:-}" == refs/tags/v* ]]; then
+              echo "::warning::Android signing secrets are not configured; building unsigned APKs, which the release leaves out."
+            fi
+            unset FERRITE_RELEASE_KEYSTORE_BASE64 FERRITE_RELEASE_KEYSTORE FERRITE_RELEASE_STORE_PASSWORD FERRITE_RELEASE_KEY_ALIAS FERRITE_RELEASE_KEY_PASSWORD FERRITE_ALLOW_DEBUG_RELEASE_SIGNING
+          fi
+          echo "artifact_suffix=${ARTIFACT_SUFFIX}" >> "$GITHUB_OUTPUT"
+
+          if ! SKIP_NATIVE=1 ./scripts/build-android.sh "${BUILD_ARGS[@]}" 2>&1 | tee /tmp/android-build.log; then
+            grep -E "(^e:|FAILURE:|error:|ERROR:|Execution failed|BUILD FAILED)" /tmp/android-build.log | tail -n 25 | while IFS= read -r line; do
               echo "::error::$line"
             done
             exit 1
@@ -396,7 +447,7 @@ jobs:
       - name: Upload Android & Android TV APKs
         uses: actions/upload-artifact@v4
         with:
-          name: Ferrite-Android-and-TV-APKs
+          name: Ferrite-Android-and-TV-APKs${{ steps.android_build.outputs.artifact_suffix }}
           path: dist/*
 
   # ============================================================================
@@ -414,6 +465,16 @@ jobs:
         with:
           path: release-assets
           merge-multiple: true
+      # Signed APKs were already verified with apksigner by build-android.sh --require-signed.
+      - name: Leave unsigned or debug-signed Android APKs out of the release
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          unsigned=(release-assets/*-unsigned.apk release-assets/*-debug-signed.apk)
+          if [[ "${#unsigned[@]}" -gt 0 ]]; then
+            echo "::warning::Leaving unsigned or debug-signed Android APKs out of the release: ${unsigned[*]}"
+            rm -f "${unsigned[@]}"
+          fi
       - name: Create GitHub Release with All Platform Binaries
         uses: softprops/action-gh-release@v2
         with:

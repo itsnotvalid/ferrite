@@ -376,9 +376,14 @@ FERRITE_JNI_LIB_DIR="$PWD/target/release" gradle -p apps/android testDebugUnitTe
 ```bash
 export ANDROID_NDK_HOME=/path/to/android-ndk
 export SQLITE_AMALGAMATION_DIR=/path/to/sqlite-amalgamation
-# Builds Ferrite-0.3.0-android-{arm64-v8a,armeabi-v7a,x86_64,universal}.apk into dist/
+# Builds Ferrite-0.3.0-android-{arm64-v8a,armeabi-v7a,x86_64,universal}-unsigned.apk into dist/
 ./scripts/build-android.sh
 # Optional opt-in patent flags: --enable-vvc --enable-patent-hdr
+
+# Release-signed APKs (Ferrite-0.3.0-android-<abi>.apk), verified with apksigner from the Android SDK:
+export FERRITE_RELEASE_KEYSTORE=/path/to/release.jks
+export FERRITE_RELEASE_STORE_PASSWORD=... FERRITE_RELEASE_KEY_ALIAS=... FERRITE_RELEASE_KEY_PASSWORD=...
+./scripts/build-android.sh --require-signed
 ```
 
 ### 4. Windows 10 / 11 (`x86_64` & `ARM64` `Setup.exe` Installers + Portable `.zip`)

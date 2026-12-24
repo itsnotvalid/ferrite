@@ -28,14 +28,27 @@ android {
         }
     }
 
+    val releaseKeystorePath = System.getenv("FERRITE_RELEASE_KEYSTORE")?.trim().orEmpty()
+    val hasReleaseKeystore = releaseKeystorePath.isNotEmpty()
+    val allowDebugSign = System.getenv("FERRITE_ALLOW_DEBUG_RELEASE_SIGNING") == "true"
+
     signingConfigs {
         create("release") {
-            val ksPath = System.getenv("FERRITE_RELEASE_KEYSTORE")
-            if (!ksPath.isNullOrBlank()) {
-                storeFile = file(ksPath)
-                storePassword = System.getenv("FERRITE_RELEASE_STORE_PASSWORD") ?: ""
-                keyAlias = System.getenv("FERRITE_RELEASE_KEY_ALIAS") ?: ""
-                keyPassword = System.getenv("FERRITE_RELEASE_KEY_PASSWORD") ?: ""
+            if (hasReleaseKeystore) {
+                val ksFile = file(releaseKeystorePath)
+                require(ksFile.isFile) {
+                    "FERRITE_RELEASE_KEYSTORE does not point to an existing file: $releaseKeystorePath"
+                }
+                val ksStorePassword = System.getenv("FERRITE_RELEASE_STORE_PASSWORD").orEmpty()
+                val ksKeyAlias = System.getenv("FERRITE_RELEASE_KEY_ALIAS").orEmpty()
+                val ksKeyPassword = System.getenv("FERRITE_RELEASE_KEY_PASSWORD").orEmpty()
+                require(ksStorePassword.isNotBlank() && ksKeyAlias.isNotBlank() && ksKeyPassword.isNotBlank()) {
+                    "FERRITE_RELEASE_KEYSTORE requires non-blank FERRITE_RELEASE_STORE_PASSWORD, FERRITE_RELEASE_KEY_ALIAS, and FERRITE_RELEASE_KEY_PASSWORD"
+                }
+                storeFile = ksFile
+                storePassword = ksStorePassword
+                keyAlias = ksKeyAlias
+                keyPassword = ksKeyPassword
             }
         }
     }
@@ -44,8 +57,6 @@ android {
         release {
             isMinifyEnabled = true
             isShrinkResources = true
-            val hasReleaseKeystore = !System.getenv("FERRITE_RELEASE_KEYSTORE").isNullOrBlank()
-            val allowDebugSign = System.getenv("FERRITE_ALLOW_DEBUG_RELEASE_SIGNING") == "true"
             signingConfig = when {
                 hasReleaseKeystore -> signingConfigs.getByName("release")
                 allowDebugSign -> signingConfigs.getByName("debug")
