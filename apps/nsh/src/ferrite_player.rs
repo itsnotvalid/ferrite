@@ -1794,6 +1794,14 @@ fn hls_tracker(archive: bool) -> HlsLiveTracker {
     HlsLiveTracker::new(if archive { usize::MAX } else { 3 })
 }
 
+// A fresh tracker normally starts a finished playlist at the beginning. On live
+// resume both renditions must stay at the edge even if the stream just ended.
+fn keep_final_segment(tracker: &mut HlsLiveTracker) {
+    while tracker.queued_count() > 1 {
+        tracker.pop_next_segment();
+    }
+}
+
 fn subtitle_segments(url: &str, text: &str, interval: Option<(f64, f64)>) -> Vec<String> {
     let HlsManifest::Media(list) = parse_hls_manifest(url, text) else {
         return Vec::new();
@@ -2428,7 +2436,8 @@ fn run_rust_pipeline_session(
             };
 
             'poll: while !controls.stop.load(Ordering::Acquire) {
-                if reload_hls.get() {
+                let resuming_live = reload_hls.get();
+                if resuming_live {
                     while controls.paused.load(Ordering::Acquire)
                         && !controls.stop.load(Ordering::Acquire)
                     {
@@ -2501,7 +2510,7 @@ fn run_rust_pipeline_session(
                     HlsManifest::Media(media) => {
                         // ENDLIST can arrive with the last live segments. Keep their original
                         // timeline and rendition queues through the final poll.
-                        if replay_time == 0.0 {
+                        if replay_time == 0.0 && !resuming_live {
                             live_hls.set(!media.is_endlist && !controls.archive);
                         }
                         if let Err(reason) = tracker.ingest_playlist(&media) {
@@ -2529,6 +2538,7 @@ fn run_rust_pipeline_session(
                             }
                         }
                         if media.is_endlist
+                            && !live_hls.get()
                             && replay_time == 0.0
                             && playbin_blocked_reason(url, user_agent, referer, policy, router)
                                 .is_none()
@@ -2583,6 +2593,10 @@ fn run_rust_pipeline_session(
                                     fallback_reason = Some("hls_external_audio".into());
                                     break;
                                 }
+                            }
+                            if resuming_live && media.is_endlist {
+                                keep_final_segment(&mut tracker);
+                                keep_final_segment(&mut audio_tracker);
                             }
                             let next_vid = tracker.pop_next_segment();
                             let next_aud = if live_hls.get() {
@@ -2924,6 +2938,21 @@ mod tests {
         session.push_udp_datagram(&pkt);
         assert_eq!(session.rtp_stats().rtp_packets, 2);
         assert_eq!(session.rtp_stats().duplicate_or_late, 0);
+    }
+
+    #[test]
+    fn resume_when_live_broadcast_ends_keeps_only_the_last_segment() {
+        let text = "#EXTM3U\n#EXTINF:2,\na\n#EXTINF:2,\nb\n#EXTINF:2,\nc\n#EXT-X-ENDLIST";
+        let HlsManifest::Media(list) = parse_hls_manifest("https://example.test/list.m3u8", text)
+        else {
+            panic!()
+        };
+        let mut tracker = hls_tracker(false);
+        tracker.ingest_playlist(&list).unwrap();
+        assert_eq!(tracker.queued_count(), 3);
+        keep_final_segment(&mut tracker);
+        assert_eq!(tracker.pop_next_segment().unwrap().uri, "https://example.test/c");
+        assert!(tracker.pop_next_segment().is_none());
     }
 
     #[test]
