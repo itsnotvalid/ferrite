@@ -97,6 +97,32 @@ pub(super) fn stage(s: Session, source: Source, generation: u64) -> impl IntoEle
             );
             (req, format!("{}   ·   {}", c.name, c.group), title)
         }),
+        Source::Stream(channel) => s.stream.get_untracked().map(|(title, route)| {
+            let mut req = build_request_json(
+                generation,
+                &[route],
+                0,
+                initial_paused,
+                initial_muted,
+                1.0,
+                &data.decode_mode,
+                &data.network_policy,
+                data.raw_proxy_url.as_deref(),
+            );
+            if let Some(request) = &mut req {
+                request["archive"] = json!(channel.is_some());
+            }
+            (
+                req,
+                if channel.is_some() {
+                    "Catch-up"
+                } else {
+                    "Plugin stream"
+                }
+                .to_string(),
+                title,
+            )
+        }),
         Source::Movie(id) => data.media.iter().find(|m| m.id == id).map(|m| {
             let routes = vec![StreamRoute {
                 url: m.path.clone(),
@@ -125,6 +151,8 @@ pub(super) fn stage(s: Session, source: Source, generation: u64) -> impl IntoEle
     let height = signal(0u32);
     let engine = signal(String::new());
     let subtitle = signal(String::new());
+    let audio_track = signal((0u64, 0u64));
+    let sub_track = signal((0u64, 0u64));
     let error_detail = signal(String::new());
     let phase = signal(Phase::Opening);
     let handle = element_ref();
@@ -151,7 +179,18 @@ pub(super) fn stage(s: Session, source: Source, generation: u64) -> impl IntoEle
                     if ev.data.get("generation").and_then(JsonValue::as_u64) != Some(generation) {
                         return;
                     }
+                    if s.source.get() != Some(source) || s.generation.get() != generation {
+                        return;
+                    }
                     match ev.name.as_ref() {
+                        "tracks" => {
+                            let n = |key: &str| {
+                                ev.data.get(key).and_then(JsonValue::as_u64).unwrap_or(0)
+                            };
+                            audio_track.set((n("audio"), n("audioCount")));
+                            sub_track.set((n("subtitle"), n("subtitleCount")));
+                            subtitle.set(String::new());
+                        }
                         "load" => {
                             if let Some(d) = ev.data.get("duration").and_then(JsonValue::as_f64) {
                                 if d.is_finite() && d > 0.0 {
@@ -176,6 +215,16 @@ pub(super) fn stage(s: Session, source: Source, generation: u64) -> impl IntoEle
                                 {
                                     if t.is_finite() && t >= 0.0 {
                                         seconds.set(t as u32);
+                                        if let Source::Movie(id) = source {
+                                            if duration.get() > 0 {
+                                                s.progress.set(Some((
+                                                    id,
+                                                    generation,
+                                                    (t * 100. / f64::from(duration.get())).min(100.)
+                                                        as u8,
+                                                )));
+                                            }
+                                        }
                                     }
                                 }
                                 if let Some(d) = ev.data.get("duration").and_then(JsonValue::as_f64)
@@ -189,8 +238,7 @@ pub(super) fn stage(s: Session, source: Source, generation: u64) -> impl IntoEle
                                         height.set(h as u32);
                                     }
                                 }
-                                if let Some(eng) =
-                                    ev.data.get("engine").and_then(JsonValue::as_str)
+                                if let Some(eng) = ev.data.get("engine").and_then(JsonValue::as_str)
                                 {
                                     if !eng.is_empty() {
                                         engine.set(eng.to_owned());
@@ -204,11 +252,13 @@ pub(super) fn stage(s: Session, source: Source, generation: u64) -> impl IntoEle
                             }
                         }
                         "end" => {
+                            s.progress.set(None);
                             seconds.set(duration.get());
                             subtitle.set(String::new());
                             phase.set(Phase::Ended);
                         }
                         "error" => {
+                            s.progress.set(None);
                             subtitle.set(String::new());
                             if let Some(msg) = ev.data.get("message").and_then(JsonValue::as_str) {
                                 error_detail.set(msg.to_owned());
@@ -302,6 +352,58 @@ pub(super) fn stage(s: Session, source: Source, generation: u64) -> impl IntoEle
                     .text_color(rgb(INK))
                 },
             ))
+            .child(when(
+                move || !retry() && (audio_track.get().1 > 1 || sub_track.get().1 > 0),
+                move || {
+                    view()
+                        .flex_row()
+                        .gap_2()
+                        .child(when(
+                            move || audio_track.get().1 > 1,
+                            move || {
+                                button()
+                                    .accessibility_label("Next audio track")
+                                    .px_3()
+                                    .py_1()
+                                    .rounded_md()
+                                    .bg(rgb(CARD))
+                                    .focus_visible(|v| v.bg(rgb(FOCUS)))
+                                    .on_press(move || handle.command("nextAudio", json!({})))
+                                    .child(
+                                        text(move || {
+                                            let (i, n) = audio_track.get();
+                                            format!("Audio {i}/{n}")
+                                        })
+                                        .text_color(rgb(INK)),
+                                    )
+                            },
+                        ))
+                        .child(when(
+                            move || sub_track.get().1 > 0,
+                            move || {
+                                button()
+                                    .accessibility_label("Next subtitle track or off")
+                                    .px_3()
+                                    .py_1()
+                                    .rounded_md()
+                                    .bg(rgb(CARD))
+                                    .focus_visible(|v| v.bg(rgb(FOCUS)))
+                                    .on_press(move || handle.command("nextSubtitle", json!({})))
+                                    .child(
+                                        text(move || {
+                                            let (i, n) = sub_track.get();
+                                            if i == 0 {
+                                                "Subtitles off".to_string()
+                                            } else {
+                                                format!("Subtitles {i}/{n}")
+                                            }
+                                        })
+                                        .text_color(rgb(INK)),
+                                    )
+                            },
+                        ))
+                },
+            ))
             .child(text(detail).text_color(rgb(INK)).text_sm())
             .child(
                 text(move || match source {
@@ -319,7 +421,7 @@ pub(super) fn stage(s: Session, source: Source, generation: u64) -> impl IntoEle
                             }
                         })
                         .unwrap_or_default(),
-                    Source::Movie(_) => title.clone(),
+                    Source::Movie(_) | Source::Stream(_) => title.clone(),
                 })
                 .text_4xl()
                 .font_weight(FontWeight::SEMIBOLD)

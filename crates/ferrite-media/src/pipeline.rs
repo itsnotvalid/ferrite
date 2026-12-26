@@ -682,6 +682,8 @@ impl TsMediaSession {
             fmp4.notify_segment_boundary(discontinuity);
         }
         if discontinuity {
+            // The first packet after a pause can be more than half a sequence space ahead.
+            drop(self.rtp_reorder.flush());
             if let Some(ref mut vn) = self.video_norm {
                 vn.reset_on_discontinuity();
             }
@@ -715,6 +717,12 @@ impl TsMediaSession {
     /// Notifies the external audio rendition demuxer of a new HLS audio segment boundary.
     pub fn notify_external_audio_segment(&mut self, discontinuity: bool) {
         self.external_audio.notify_segment_boundary(discontinuity);
+    }
+
+    /// A newly selected rendition can have a different container, format and clock.
+    pub fn reset_external_audio(&mut self) {
+        self.external_audio = ExternalAudioState::new();
+        self.last_audio_format = None;
     }
 
     /// Feeds bytes from an external HLS `#EXT-X-MEDIA:TYPE=AUDIO` segment (fMP4, MPEG-TS, or RFC 8216 packed audio).

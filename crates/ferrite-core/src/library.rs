@@ -924,10 +924,30 @@ impl CatalogStore {
         favorites_only: bool,
         limit: usize,
     ) -> Result<Vec<MediaItemRecord>> {
-        let settings = self.get_settings().unwrap_or_default();
+        self.list_media_items_page(
+            media_kind,
+            share_id,
+            continue_watching_only,
+            favorites_only,
+            limit,
+            0,
+        )
+        .map(|(items, _)| items)
+    }
+
+    /// Offset and page size refer to rows before parental filtering, even on empty pages.
+    pub fn list_media_items_page(
+        &self,
+        media_kind: Option<&str>,
+        share_id: Option<i64>,
+        continue_watching_only: bool,
+        favorites_only: bool,
+        limit: usize,
+        offset: usize,
+    ) -> Result<(Vec<MediaItemRecord>, bool)> {
+        let settings = self.get_settings()?;
         let locked_shares: Vec<i64> = if settings.parental_controls_enabled {
-            self.list_media_shares()
-                .unwrap_or_default()
+            self.list_media_shares()?
                 .into_iter()
                 .filter(|s| s.is_locked)
                 .map(|s| s.id)
@@ -943,7 +963,7 @@ impl CatalogStore {
                AND (?3 = 0 OR (position_ms > 1000 AND is_watched = 0))
                AND (?4 = 0 OR is_favorite = 1)
              ORDER BY CASE WHEN ?3 = 1 THEN last_played_at ELSE updated_at END DESC, id DESC
-             LIMIT ?5;",
+             LIMIT ?5 OFFSET ?6;",
             MEDIA_ITEM_COLS
         ))?;
         st.bind_opt_text(1, media_kind.filter(|s| !s.is_empty() && *s != "all"))?;
@@ -952,10 +972,17 @@ impl CatalogStore {
         }
         st.bind_int64(3, if continue_watching_only { 1 } else { 0 })?;
         st.bind_int64(4, if favorites_only { 1 } else { 0 })?;
-        st.bind_int64(5, limit.clamp(1, 1000) as i64)?;
+        let limit = limit.clamp(1, 1000);
+        st.bind_int64(5, (limit + 1) as i64)?;
+        st.bind_int64(6, offset.min(i64::MAX as usize) as i64)?;
+        let mut scanned = 0;
 
         let mut out = Vec::new();
         while st.step()? {
+            if scanned == limit {
+                return Ok((out, true));
+            }
+            scanned += 1;
             let item = row_to_media_item(&mut st);
             if settings.parental_controls_enabled {
                 if let Some(sid) = item.share_id {
@@ -969,7 +996,7 @@ impl CatalogStore {
             }
             out.push(item);
         }
-        Ok(out)
+        Ok((out, false))
     }
 
     pub fn search_media_items(&self, query: &str, limit: usize) -> Result<Vec<MediaItemRecord>> {

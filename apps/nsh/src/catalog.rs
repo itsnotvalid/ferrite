@@ -1,7 +1,7 @@
 //! Read and update the desktop catalog off the UI thread.
 use ferrite_core::{
-    CatalogStore, IpStackMode, NetworkPolicy, ProxyConfig, ProxyRoutingMode, StreamRoute,
-    parse_playlist, scan_local_directory, vfs::is_supported_media_filename,
+    CatalogStore, NetworkPolicy, PluginRecord, StreamRoute, parse_playlist, scan_local_directory,
+    vfs::is_supported_media_filename,
 };
 use std::{
     collections::HashMap,
@@ -16,8 +16,10 @@ pub type Result<T> = std::result::Result<T, &'static str>;
 pub struct Library {
     pub channels: Vec<Station>,
     pub media: Vec<Movie>,
+    pub more_media: bool,
+    pub pages: usize,
     pub folders: Vec<(i64, String, usize)>,
-    pub plugins: Vec<(String, String, String, bool)>,
+    pub plugins: Vec<PluginRecord>,
     pub background: bool,
     pub diagnostics: bool,
     pub previews: bool,
@@ -32,6 +34,7 @@ pub struct Station {
     pub group: String,
     pub title: String,
     pub next: String,
+    pub has_catchup: bool,
     pub preferred_route: usize,
     pub routes: Vec<StreamRoute>,
 }
@@ -45,16 +48,26 @@ pub struct Movie {
 
 pub enum Job {
     Refresh,
+    More,
+    Replay(i64, Option<(i64, i64, i64)>),
     Open(PathBuf),
     Folder(PathBuf),
     Scan(i64),
     Plugin(String, bool),
+    Install(PathBuf),
+    Action(
+        String,
+        ferrite_core::PluginMenuItem,
+        Option<i64>,
+        Option<u8>,
+    ),
     Preference(&'static str, bool),
 }
 #[derive(Default)]
 pub struct Outcome {
     pub message: String,
     pub movie: Option<i64>,
+    pub stream: Option<(String, StreamRoute)>,
     pub imported: bool,
 }
 fn now() -> i64 {
@@ -97,16 +110,21 @@ fn lock_profile(path: &Path) -> Result<fs::File> {
         .map_err(|_| "Another Ferrite window is updating the catalog. Try again.")?;
     Ok(lock)
 }
-pub fn run(job: Job) -> Result<(Library, Result<Outcome>)> {
+pub fn run(job: Job, pages: usize) -> Result<(Library, Result<Outcome>)> {
     let path = catalog_path()?;
     let _lock = lock_profile(&path)?;
     let mut db = CatalogStore::open(&path).map_err(|_| "Cannot open the Ferrite catalog.")?;
     let outcome = apply(&mut db, job);
-    let state = snapshot(&db)
+    let state = load_pages(&db, pages)
         .map_err(|_| "Cannot refresh the catalog. Reopen Ferrite before retrying changes.")?;
     Ok((state, outcome))
 }
-pub fn snapshot(db: &CatalogStore) -> Result<Library> {
+#[cfg(test)]
+fn snapshot(db: &CatalogStore) -> Result<Library> {
+    load_pages(db, 1)
+}
+
+fn load_pages(db: &CatalogStore, pages: usize) -> Result<Library> {
     let settings = db
         .get_settings()
         .map_err(|_| "Cannot read playback preferences.")?;
@@ -141,22 +159,28 @@ pub fn snapshot(db: &CatalogStore) -> Result<Library> {
                 group: c.group_name,
                 title: show.map(|s| s.title.clone()).unwrap_or_default(),
                 next: show.and_then(|s| s.next_title.clone()).unwrap_or_default(),
+                has_catchup: c.has_catchup,
                 preferred_route: c.preferred_stream_idx,
                 routes,
             }
         })
         .collect();
-    let media = db
-        .list_media_items(None, None, false, false, 1000)
-        .map_err(|_| "Cannot read the library.")?
-        .into_iter()
-        .map(|item| Movie {
+    let mut media = Vec::new();
+    let mut more_media = true;
+    let mut loaded = 0;
+    while more_media && loaded < pages.max(1) {
+        let (items, more) = db
+            .list_media_items_page(None, None, false, false, 1000, loaded * 1000)
+            .map_err(|_| "Cannot read the library.")?;
+        media.extend(items.into_iter().map(|item| Movie {
             id: item.id,
             title: item.clean_title,
             kind: item.media_kind,
             path: item.stream_url,
-        })
-        .collect();
+        }));
+        more_media = more;
+        loaded += 1;
+    }
     let folders = db
         .list_media_shares()
         .map_err(|_| "Cannot read folders.")?
@@ -164,31 +188,13 @@ pub fn snapshot(db: &CatalogStore) -> Result<Library> {
         .filter(|s| s.protocol == "local" && !s.is_locked)
         .map(|s| (s.id, s.name, s.item_count))
         .collect();
-    let plugins = db
-        .list_plugins()
-        .map_err(|_| "Cannot read plugins.")?
-        .into_iter()
-        .map(|p| (p.identifier, p.name, p.description, p.enabled))
-        .collect();
-    let proxy = settings
-        .proxy_url
-        .as_deref()
-        .and_then(|u| ProxyConfig::parse(u).ok());
-    let network_policy = NetworkPolicy {
-        ip_stack: IpStackMode::from_code(&settings.ip_stack_mode),
-        smart_routing: settings.smart_routing_enabled,
-        proxy_mode: ProxyRoutingMode::from_code(&settings.proxy_mode),
-        proxy,
-        no_proxy_list: settings
-            .no_proxy
-            .split(',')
-            .map(|s| s.trim().to_ascii_lowercase())
-            .filter(|s| !s.is_empty())
-            .collect(),
-    };
+    let plugins = db.list_plugins().map_err(|_| "Cannot read plugins.")?;
+    let network_policy = settings.network_policy();
     Ok(Library {
         channels,
         media,
+        more_media,
+        pages: loaded,
         folders,
         plugins,
         background: settings.background_play_offscreen,
@@ -203,7 +209,11 @@ pub fn snapshot(db: &CatalogStore) -> Result<Library> {
 pub fn apply(db: &mut CatalogStore, job: Job) -> Result<Outcome> {
     let mut result = Outcome::default();
     result.message = match job {
-        Job::Refresh => String::new(),
+        Job::Refresh | Job::More => String::new(),
+        Job::Replay(id, programme) => {
+            result.stream = Some(replay(db, id, programme, now())?);
+            String::new()
+        }
         Job::Open(path) => {
             let path = path
                 .canonicalize()
@@ -296,6 +306,31 @@ pub fn apply(db: &mut CatalogStore, job: Job) -> Result<Outcome> {
             };
             scan(db, id, &path)?
         }
+        Job::Install(path) => {
+            let invalid = "Choose a valid plugin manifest up to 1 MiB.";
+            let meta = fs::metadata(&path).map_err(|_| invalid)?;
+            if !meta.is_file() || meta.len() > 1_048_576 {
+                return Err(invalid);
+            }
+            let raw = fs::read_to_string(path).map_err(|_| invalid)?;
+            let mut plugin =
+                ferrite_core::parse_plugin_manifest(&raw, false).map_err(|_| invalid)?;
+            if db
+                .list_plugins()
+                .map_err(|_| invalid)?
+                .iter()
+                .any(|p| p.identifier == plugin.identifier)
+            {
+                return Err("A plugin with this identifier is already installed.");
+            }
+            plugin.enabled = false;
+            db.upsert_plugin(&plugin, &raw)
+                .map_err(|_| "Cannot install plugin.")?;
+            "Plugin installed. Enable it to see its actions.".into()
+        }
+        Job::Action(id, item, movie, progress) => {
+            return plugin_action(db, &id, &item, movie, progress);
+        }
         Job::Plugin(id, enabled) => {
             db.set_plugin_enabled(&id, enabled)
                 .map_err(|_| "Cannot save plugin state.")?;
@@ -309,6 +344,190 @@ pub fn apply(db: &mut CatalogStore, job: Job) -> Result<Outcome> {
     };
     Ok(result)
 }
+fn plugin_action(
+    db: &CatalogStore,
+    id: &str,
+    item: &ferrite_core::PluginMenuItem,
+    movie: Option<i64>,
+    progress: Option<u8>,
+) -> Result<Outcome> {
+    let stale = "Plugin disabled or changed. Check its actions and try again.";
+    let plugin = db
+        .list_plugins()
+        .map_err(|_| stale)?
+        .into_iter()
+        .find(|p| p.identifier == id && p.enabled)
+        .ok_or(stale)?;
+    // The core dispatcher falls back to the first item for unknown IDs.
+    if plugin.menu_items.iter().find(|m| m.id == item.id) != Some(item) {
+        return Err(stale);
+    }
+    let failed = "Plugin action failed. Check service settings before retrying.";
+    let effect = ferrite_core::trigger_plugin_action(db, id, &item.id, "{}").map_err(|_| failed)?;
+    let mut out = Outcome::default();
+    out.message = match effect.kind.as_str() {
+        "webhook-result" => effect
+            .message
+            .split(':')
+            .next()
+            .unwrap_or_default()
+            .to_string(),
+        "osd" => effect.message.chars().take(240).collect(),
+        "open-stream" => {
+            let url = effect.message;
+            if !plugin.permissions.iter().any(|p| p == "network")
+                || ferrite_core::ParsedHttpUrl::parse(&url).is_err()
+            {
+                return Err("Plugin streams require network permission and an HTTP or HTTPS URL.");
+            }
+            out.stream = Some((
+                item.title.clone(),
+                StreamRoute {
+                    url,
+                    label: None,
+                    user_agent: None,
+                    referer: None,
+                },
+            ));
+            String::new()
+        }
+        "builtin" if plugin.is_builtin && plugin.permissions.iter().any(|p| p == "network") => {
+            let id = movie.ok_or("Select a library video first.")?;
+            let mut offset = 0;
+            let media = loop {
+                let (page, more) = db
+                    .list_media_items_page(None, None, false, false, 1000, offset)
+                    .map_err(|_| failed)?;
+                if let Some(m) = page.into_iter().find(|m| m.id == id) {
+                    break m;
+                }
+                if !more {
+                    return Err("Video unavailable.");
+                }
+                offset += 1000;
+            };
+            match effect.message.as_str() {
+                "opensubtitles.search" => {
+                    let list = ferrite_core::search_opensubtitles(
+                        db,
+                        &media.clean_title,
+                        media.imdb_id.as_deref(),
+                        "en",
+                    )
+                    .map_err(|_| failed)?;
+                    let names = list
+                        .iter()
+                        .take(3)
+                        .map(|v| v.release.as_str())
+                        .collect::<Vec<_>>()
+                        .join(" · ");
+                    format!(
+                        "{} subtitle matches · {}",
+                        list.len(),
+                        names.chars().take(180).collect::<String>()
+                    )
+                }
+                "introdb.resolve" => {
+                    let marks = ferrite_core::resolve_skip_segments(db, id).map_err(|_| failed)?;
+                    let stamp = |ms: Option<i64>| {
+                        ms.map(|n| format!("{}s", n / 1000))
+                            .unwrap_or_else(|| "unavailable".into())
+                    };
+                    format!(
+                        "Intro {} – {} · Credits {}",
+                        stamp(marks.intro_start_ms),
+                        stamp(marks.intro_end_ms),
+                        stamp(marks.credits_start_ms)
+                    )
+                }
+                "trakt.sync" => {
+                    let settings = db.get_settings().map_err(|_| failed)?;
+                    if [settings.trakt_client_id, settings.trakt_access_token]
+                        .iter()
+                        .any(|v| v.as_deref().unwrap_or_default().trim().is_empty())
+                    {
+                        return Err(
+                            "Trakt requires a client ID and access token in this desktop catalog.",
+                        );
+                    }
+                    let pct = progress.ok_or("Wait for video progress before syncing.")?;
+                    ferrite_core::trakt_scrobble(db, id, "pause", f32::from(pct))
+                        .map_err(|_| failed)?;
+                    format!("Sent {pct}% progress to Trakt.")
+                }
+                "metadata.enrich_all" => {
+                    ferrite_core::enrich_media_item(db, id).map_err(|_| failed)?;
+                    "Metadata lookup finished. Some titles may have no match.".into()
+                }
+                _ => return Err("Unknown built-in action."),
+            }
+        }
+        _ => return Err("Unsupported plugin action."),
+    };
+    Ok(out)
+}
+
+pub fn schedule(
+    id: i64,
+    start: i64,
+    end: i64,
+) -> Result<Vec<ferrite_core::ChannelProgrammeRecord>> {
+    let db =
+        CatalogStore::open(&catalog_path()?).map_err(|_| "Cannot open the Ferrite catalog.")?;
+    db.list_channel_programmes(id, start, end, now())
+        .map_err(|_| "Cannot load the schedule.")
+}
+
+fn replay(
+    db: &CatalogStore,
+    id: i64,
+    programme: Option<(i64, i64, i64)>,
+    now: i64,
+) -> Result<(String, StreamRoute)> {
+    let unavailable = "This archive is unavailable. Refresh the guide and try again.";
+    let channel = db
+        .list_channels(None, None, false)
+        .map_err(|_| unavailable)?
+        .into_iter()
+        .find(|c| c.id == id && c.has_catchup)
+        .ok_or(unavailable)?;
+    let (title, url) = if let Some((pid, start, stop)) = programme {
+        let p = db
+            .list_channel_programmes(id, start, stop, now)
+            .map_err(|_| unavailable)?
+            .into_iter()
+            .find(|p| (p.id, p.start_ts, p.stop_ts) == (pid, start, stop))
+            .ok_or(unavailable)?;
+        (p.title, p.catchup_url.ok_or(unavailable)?)
+    } else {
+        (
+            format!("{} · Last 5 minutes", channel.name),
+            db.resolve_channel_catchup_url(id, now - 300, now, now)
+                .map_err(|_| unavailable)?
+                .ok_or(unavailable)?,
+        )
+    };
+    let target = ferrite_core::ParsedHttpUrl::parse(&url).map_err(|_| unavailable)?;
+    let same_origin = ferrite_core::ParsedHttpUrl::parse(&channel.active_url).is_ok_and(|live| {
+        live.is_https == target.is_https
+            && live.port == target.port
+            && live.host.eq_ignore_ascii_case(&target.host)
+    });
+    Ok((
+        title,
+        StreamRoute {
+            url,
+            label: None,
+            user_agent: channel.active_user_agent,
+            referer: if same_origin {
+                channel.active_referer
+            } else {
+                None
+            },
+        },
+    ))
+}
+
 fn scan(db: &CatalogStore, id: i64, path: &Path) -> Result<String> {
     if !path.is_dir() {
         return Err("Folder unavailable. Reconnect it and try again.");
@@ -368,12 +587,30 @@ mod tests {
         assert!(snapshot(&db).unwrap() == before);
     }
     #[test]
+    fn empty_proxy_bypass_uses_local_defaults() {
+        let db = CatalogStore::open_in_memory().unwrap();
+        db.set_setting("no_proxy", " , ").unwrap();
+        let policy = snapshot(&db).unwrap().network_policy;
+        assert!(policy.should_bypass_proxy("tv.local"));
+        assert!(policy.should_bypass_proxy("tv.lan"));
+        db.set_setting("no_proxy", " .HOME ").unwrap();
+        assert_eq!(
+            snapshot(&db).unwrap().network_policy.no_proxy_list,
+            [".home"]
+        );
+    }
+
+    #[test]
     fn toggles_round_trip_across_restarts() {
         let tmp = Fixture::new();
         let path = tmp.0.join("test.db");
         let mut db = CatalogStore::open(&path).unwrap();
         let before = snapshot(&db).unwrap();
-        let (id, _, _, enabled) = &before.plugins[0];
+        let PluginRecord {
+            identifier: id,
+            enabled,
+            ..
+        } = &before.plugins[0];
         apply(&mut db, Job::Plugin(id.clone(), !*enabled)).unwrap();
         apply(
             &mut db,
@@ -385,7 +622,12 @@ mod tests {
         assert_ne!(after.diagnostics, before.diagnostics);
         assert_eq!(after.background, before.background);
         assert_ne!(
-            after.plugins.iter().find(|p| &p.0 == id).unwrap().3,
+            after
+                .plugins
+                .iter()
+                .find(|p| &p.identifier == id)
+                .unwrap()
+                .enabled,
             *enabled
         );
     }
@@ -423,12 +665,84 @@ mod tests {
     }
 
     #[test]
+    fn actions_require_enabled_unchanged_manifests() {
+        let tmp = Fixture::new();
+        let mut db = CatalogStore::open_in_memory().unwrap();
+        let path=tmp.write("Info.json",r#"{"identifier":"fixture","menuItems":[{"id":"a","title":"Hello","actionType":"osd","actionTarget":"Ready"},{"id":"b","title":"Media","actionType":"open-stream","actionTarget":"file:///private"}]}"#);
+        apply(&mut db, Job::Install(path.clone())).unwrap();
+        assert!(apply(&mut db, Job::Install(path)).is_err());
+        let p = db
+            .list_plugins()
+            .unwrap()
+            .into_iter()
+            .find(|p| p.identifier == "fixture")
+            .unwrap();
+        let mut item = p.menu_items[0].clone();
+        assert!(plugin_action(&db, "fixture", &item, None, None).is_err());
+        apply(&mut db, Job::Plugin("fixture".into(), true)).unwrap();
+        assert_eq!(
+            plugin_action(&db, "fixture", &item, None, None)
+                .unwrap()
+                .message,
+            "Ready"
+        );
+        item.id = "stale".into();
+        assert!(plugin_action(&db, "fixture", &item, None, None).is_err());
+        assert!(plugin_action(&db, "fixture", &p.menu_items[1], None, None).is_err());
+    }
+
+    #[test]
+    fn locked_first_page_does_not_hide_later_allowed_items() {
+        let db = CatalogStore::open_in_memory().unwrap();
+        db.set_setting("parental_controls_enabled", "true").unwrap();
+        let allowed = db
+            .import_local_media_path("/test/visible.mkv", None)
+            .unwrap();
+        let locked = db
+            .upsert_media_share(None, "Private", "local", "/locked", None, None, None, true)
+            .unwrap();
+        db.upsert_media_item(&ferrite_core::build_item_from_path(
+            Some(locked.id),
+            "/locked/private.mkv",
+            None,
+        ))
+        .unwrap();
+        let (first, more) = db
+            .list_media_items_page(None, None, false, false, 1, 0)
+            .unwrap();
+        assert!(first.is_empty() && more);
+        let (last, more) = db
+            .list_media_items_page(None, None, false, false, 1, 1)
+            .unwrap();
+        assert!(!more);
+        assert_eq!(last.len(), 1);
+        assert_eq!(last[0].id, allowed.id);
+    }
+
+    #[test]
+    fn later_pages_keep_order_and_do_not_repeat_titles() {
+        let db = CatalogStore::open_in_memory().unwrap();
+        for i in 0..1001 {
+            db.import_local_media_path(&format!("/test/Film {i}.mkv"), None)
+                .unwrap();
+        }
+        let first = snapshot(&db).unwrap();
+        assert!(first.more_media);
+        assert_eq!(first.media.len(), 1000);
+        let all = load_pages(&db, 2).unwrap();
+        assert!(!all.more_media);
+        assert_eq!(all.media.len(), 1001);
+        assert!(all.media[..1000] == first.media);
+        assert!(first.media.iter().all(|m| m.id != all.media[1000].id));
+    }
+
+    #[test]
     fn xmltv_matches_imported_channel() {
         let tmp = Fixture::new();
         let mut db = CatalogStore::open_in_memory().unwrap();
         let playlist = tmp.write(
             "tv.m3u",
-            "#EXTM3U\n#EXTINF:-1 tvg-id=\"fixture\",Vista\nhttps://example.invalid/movie\n",
+            "#EXTM3U\n#EXTINF:-1 tvg-id=\"fixture\" catchup=\"shift\",Vista\nhttps://example.invalid/movie\n",
         );
         apply(&mut db, Job::Open(playlist)).unwrap();
         let guide=tmp.write("shows.xml",r#"<tv><channel id="fixture"><display-name>Vista</display-name></channel><programme start="20200101000000 +0000" stop="20980101000000 +0000" channel="fixture"><title>Today</title></programme><programme start="20980101000000 +0000" stop="20980101010000 +0000" channel="fixture"><title>Tomorrow</title></programme></tv>"#);
@@ -436,6 +750,26 @@ mod tests {
         let list = snapshot(&db).unwrap();
         assert_eq!(list.channels[0].title, "Today");
         assert_eq!(list.channels[0].next, "Tomorrow");
+        let id = list.channels[0].id;
+        let at = now();
+        let p = db
+            .list_channel_programmes(id, at, at + 1, at)
+            .unwrap()
+            .remove(0);
+        assert_eq!(
+            replay(&db, id, Some((p.id, p.start_ts, p.stop_ts)), at)
+                .unwrap()
+                .0,
+            "Today"
+        );
+        assert!(replay(&db, id, Some((p.id + 1, p.start_ts, p.stop_ts)), at).is_err());
+        assert!(
+            replay(&db, id, None, at)
+                .unwrap()
+                .1
+                .url
+                .contains(&format!("utc={}", at - 300))
+        );
     }
 
     #[test]

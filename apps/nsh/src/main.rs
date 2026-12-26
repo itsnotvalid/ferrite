@@ -5,9 +5,9 @@ mod catalog;
 mod curl_net;
 #[path = "../../linux/src/dl.rs"]
 mod dl;
+mod ferrite_player;
 #[path = "../../linux/src/gst_common.rs"]
 mod gst_common;
-mod ferrite_player;
 mod player;
 mod ui;
 
@@ -57,11 +57,15 @@ impl Page {
 enum Source {
     Station(i64),
     Movie(i64),
+    Stream(Option<i64>),
 }
 #[derive(Clone, Copy)]
 struct Session {
     owner: nsh_core::element::Owner,
     source: Signal<Option<Source>>,
+    stream: Signal<Option<(String, ferrite_core::StreamRoute)>>,
+    guide_day: Signal<i32>,
+    progress: Signal<Option<(i64, u64, u8)>>,
     data: Signal<Rc<Library>>,
     page: Signal<Page>,
     tuned: Signal<Option<i64>>,
@@ -79,7 +83,8 @@ impl Session {
     fn select(self, source: Source) {
         self.source.set(Some(source));
         match source {
-            Source::Station(id) => {
+            Source::Stream(None) => self.page.set(Page::Video),
+            Source::Station(id) | Source::Stream(Some(id)) => {
                 self.tuned.set(Some(id));
                 if !self.page.get().tv() {
                     self.page.set(Page::Live)
@@ -94,6 +99,7 @@ impl Session {
         self.restart();
     }
     fn restart(self) {
+        self.progress.set(None);
         self.paused.set(false);
         self.generation.set(self.generation.get().wrapping_add(1));
     }
@@ -110,10 +116,18 @@ impl Session {
             return;
         }
         self.notice.set(String::new());
+        let previous = self.source.get();
         if page.tv() {
-            self.source.set(self.tuned.get().map(Source::Station));
+            if !matches!(self.source.get(), Some(Source::Stream(Some(_)))) || page == Page::Live {
+                self.source.set(self.tuned.get().map(Source::Station));
+            }
         } else if page == Page::Video {
-            self.source.set(self.movie.get().map(Source::Movie));
+            if self.source.get() != Some(Source::Stream(None)) {
+                self.source.set(self.movie.get().map(Source::Movie));
+            }
+        }
+        if previous != self.source.get() {
+            self.restart();
         }
         self.page.set(page);
     }
@@ -127,7 +141,8 @@ impl Session {
             }
         };
         match source {
-            Source::Station(id) => {
+            Source::Stream(None) => {}
+            Source::Station(id) | Source::Stream(Some(id)) => {
                 if let Some(i) = data.channels.iter().position(|c| c.id == id) {
                     self.select(Source::Station(
                         data.channels[index(i, data.channels.len())].id,
@@ -146,13 +161,21 @@ impl Session {
     }
 
     fn choose(self, folder: bool) {
+        self.pick(folder, false)
+    }
+    fn pick(self, folder: bool, plugin: bool) {
         if self.unavailable() {
             return;
         }
         self.picking.set(true);
         self.owner.run(|| {
             spawn(async move {
-                let choice = if folder {
+                let choice = if plugin {
+                    file_dialog()
+                        .title("Install a trusted plugin manifest")
+                        .open_file()
+                        .await
+                } else if folder {
                     file_dialog().title("Add media folder").open_folder().await
                 } else {
                     file_dialog()
@@ -162,7 +185,9 @@ impl Session {
                 };
                 self.picking.set(false);
                 match choice {
-                    Ok(Some(path)) => self.request(if folder {
+                    Ok(Some(path)) => self.request(if plugin {
+                        Job::Install(path)
+                    } else if folder {
                         Job::Folder(path)
                     } else {
                         Job::Open(path)
@@ -183,13 +208,19 @@ impl Session {
         }
         self.busy.set(true);
         let refresh = matches!(job, Job::Refresh);
+        let pages = self.data.get().pages.max(1) + usize::from(matches!(job, Job::More));
+        let archive = match job {
+            Job::Replay(id, _) => Some(id),
+            _ => None,
+        };
+        let generation = self.generation.get();
         let page = self.page.get();
         if !refresh {
             self.notice.set("Updating catalog…".into())
         }
         self.owner.run(|| {
             spawn(async move {
-                let result = gtk4::gio::spawn_blocking(move || catalog::run(job))
+                let result = gtk4::gio::spawn_blocking(move || catalog::run(job, pages))
                     .await
                     .unwrap_or(Err("Catalog operation interrupted."));
                 self.busy.set(false);
@@ -200,7 +231,10 @@ impl Session {
                         .is_some_and(|id| !data.channels.iter().any(|c| c.id == id))
                     {
                         self.tuned.set(None);
-                        if matches!(self.source.get(), Some(Source::Station(_))) {
+                        if matches!(
+                            self.source.get(),
+                            Some(Source::Station(_) | Source::Stream(Some(_)))
+                        ) {
                             self.source.set(None)
                         }
                     }
@@ -226,7 +260,14 @@ impl Session {
                             self.notice.set(r.message.clone())
                         }
                         if self.page.get() == page {
-                            if let Some(id) = r.movie {
+                            if let Some(stream) = r.stream {
+                                if self.generation.get() == generation
+                                    && archive.is_none_or(|id| self.tuned.get() == Some(id))
+                                {
+                                    self.stream.set(Some(stream));
+                                    self.select(Source::Stream(archive));
+                                }
+                            } else if let Some(id) = r.movie {
                                 if self.data.get().media.iter().any(|m| m.id == id) {
                                     self.select(Source::Movie(id))
                                 } else {
@@ -516,39 +557,99 @@ fn sidebar(s: Session) -> impl IntoElement {
 }
 
 fn guide(s: Session) -> impl IntoElement {
+    use gtk4::glib::DateTime;
     let data = s.data.get();
-    let mut row = view().flex_row().gap_3().p_4();
-    if let Some(c) = data.channels.iter().find(|c| Some(c.id) == s.tuned.get()) {
-        for (label, title) in [("Now", &c.title), ("Next", &c.next)] {
-            row = row.child(
-                view()
-                    .flex_1()
-                    .rounded_lg()
-                    .p_4()
-                    .gap_2()
-                    .bg(rgb(if label == "Now" { 0x352d20 } else { CARD }))
-                    .child(text(label).text_xs().text_color(rgb(if label == "Now" {
-                        AMBER
-                    } else {
-                        MUTED
-                    })))
-                    .child(
-                        text(if title.is_empty() {
-                            "No programme listed".into()
-                        } else {
-                            title.clone()
-                        })
-                        .text_color(rgb(INK))
-                        .font_weight(FontWeight::SEMIBOLD),
-                    ),
-            )
-        }
-    } else {
-        row = row.child(hint(
-            "Select a channel for its schedule. Open an XMLTV file to import programmes.",
-        ))
+    let mut panel = view().h(px(220.)).gap_2().p_3();
+    let Some(c) = data.channels.iter().find(|c| Some(c.id) == s.tuned.get()) else {
+        return panel.child(hint(
+            "Choose a channel and import an XMLTV file for its schedule.",
+        ));
+    };
+    let id = c.id;
+    let offset = s.guide_day.get();
+    let day = DateTime::now_local()
+        .and_then(|now| now.add_days(offset))
+        .and_then(|d| DateTime::from_local(d.year(), d.month(), d.day_of_month(), 0, 0, 0.));
+    let Ok(day) = day else {
+        return panel.child(hint("Date unavailable."));
+    };
+    let Ok(end) = day.add_days(1) else {
+        return panel.child(hint("Date unavailable."));
+    };
+    let label = day.format("%a %d %b %Y").unwrap_or_default().to_string();
+    let mut bar = view()
+        .flex_row()
+        .items_center()
+        .gap_2()
+        .child(action("Previous day", icon(PREV, 18., INK), move || {
+            s.guide_day.set(offset - 1)
+        }))
+        .child(text(label).text_color(rgb(INK)))
+        .child(action("Next day", icon(NEXT, 18., INK), move || {
+            s.guide_day.set(offset + 1)
+        }))
+        .child(primary(s, "Today", move || s.guide_day.set(0)));
+    if c.has_catchup {
+        bar = bar.child(primary(s, "−5 min", move || {
+            s.request(Job::Replay(id, None))
+        }));
     }
-    row
+    bar = bar.child(primary(s, "Live", move || s.select(Source::Station(id))));
+    let range = (day.to_unix(), end.to_unix());
+    let shows = signal(None);
+    spawn(async move {
+        let result = gtk4::gio::spawn_blocking(move || catalog::schedule(id, range.0, range.1))
+            .await
+            .unwrap_or(Err("Guide interrupted."));
+        shows.set(Some(Rc::new(result)));
+    });
+    panel = panel.child(bar);
+    panel.child(scroll().flex_1().child(dynamic(move || {
+        let mut rows = view().gap_1();
+        let Some(result) = shows.get() else {
+            return rows.child(hint("Loading schedule…"));
+        };
+        let programmes = match result.as_ref() {
+            Err(e) => return rows.child(hint(*e)),
+            Ok(list) if list.is_empty() => return rows.child(hint("No programmes for this day.")),
+            Ok(list) => list,
+        };
+        let time = |ts| {
+            DateTime::from_unix_local(ts)
+                .and_then(|d| d.format("%H:%M"))
+                .unwrap_or_default()
+        };
+        for p in programmes {
+            let slot = (p.id, p.start_ts, p.stop_ts);
+            let mut line = view()
+                .flex_row()
+                .items_center()
+                .gap_2()
+                .p_2()
+                .bg(rgb(if p.is_live { 0x352d20 } else { CARD }))
+                .child(hint(format!("{}–{}", time(p.start_ts), time(p.stop_ts))))
+                .child(
+                    view()
+                        .flex_1()
+                        .child(text(p.title.clone()).text_color(rgb(INK)))
+                        .child(hint(
+                            p.description
+                                .clone()
+                                .or_else(|| p.subtitle.clone())
+                                .unwrap_or_default(),
+                        )),
+                );
+            if p.catchup_url.is_some() {
+                line = line.child(primary(
+                    s,
+                    if p.is_live { "Start over" } else { "Replay" },
+                    move || s.request(Job::Replay(id, Some(slot))),
+                ));
+            }
+            rows = rows.child(line);
+        }
+        rows
+    })))
 }
 
 fn row(
@@ -611,7 +712,7 @@ fn collection(s: Session, page: Page) -> impl IntoElement {
         ),
         Page::Plugins => (
             "Plugins",
-            "Enable or disable catalog plugins. This client does not run plugin actions.",
+            "Install trusted manifests only. Run sends requests for network actions. Built-ins use the selected video.",
         ),
         _ => ("Playback", "Changes are saved in this desktop catalog."),
     };
@@ -626,6 +727,9 @@ fn collection(s: Session, page: Page) -> impl IntoElement {
                 .text_color(rgb(INK)),
         )
         .child(hint(subtitle));
+    if page == Page::Plugins {
+        content = content.child(primary(s, "Install manifest", move || s.pick(false, true)));
+    }
     if page == Page::Shares {
         content = content.child(
             view()
@@ -650,7 +754,7 @@ fn collection(s: Session, page: Page) -> impl IntoElement {
                     if n >= count.get() {
                         rows = rows
                             .child(primary(s, "Show more", move || count.set(count.get() + 40)));
-                        break;
+                        return rows;
                     }
                     n += 1;
                     let id = item.id;
@@ -662,7 +766,12 @@ fn collection(s: Session, page: Page) -> impl IntoElement {
                         move || s.select(Source::Movie(id)),
                     ));
                 }
-                if n == 0 {
+                if data.more_media {
+                    rows = rows.child(primary(s, "Load more titles", move || {
+                        count.set(count.get() + 40);
+                        s.request(Job::More)
+                    }));
+                } else if n == 0 {
                     rows = rows.child(hint(if q.is_empty() {
                         "Your library is empty."
                     } else {
@@ -689,16 +798,61 @@ fn collection(s: Session, page: Page) -> impl IntoElement {
                     }
                 }
                 Page::Plugins => {
-                    for (id, name, description, enabled) in &data.plugins {
-                        let id = id.clone();
-                        let on = *enabled;
+                    for plugin in &data.plugins {
+                        let id = plugin.identifier.clone();
+                        let on = plugin.enabled;
                         rows = rows.child(toggle(
                             s,
-                            name.clone(),
-                            description.clone(),
+                            plugin.name.clone(),
+                            plugin.description.clone(),
                             on,
                             move || s.request(Job::Plugin(id.clone(), !on)),
                         ));
+                        if on {
+                            for item in &plugin.menu_items {
+                                let item = item.clone();
+                                let id = plugin.identifier.clone();
+                                let label = if item.action_target == "metadata.enrich_all"
+                                    && plugin.is_builtin
+                                {
+                                    "Refresh selected video metadata".to_string()
+                                } else {
+                                    item.title.clone()
+                                };
+                                let detail = if matches!(
+                                    item.action_type.as_str(),
+                                    "webhook" | "open-stream"
+                                ) {
+                                    let host =
+                                        ferrite_core::ParsedHttpUrl::parse(&item.action_target)
+                                            .map(|u| u.host)
+                                            .unwrap_or_default();
+                                    format!("{} · {host}", item.action_type)
+                                } else if plugin.is_builtin {
+                                    s.movie
+                                        .get()
+                                        .and_then(|mid| data.media.iter().find(|m| m.id == mid))
+                                        .map(|m| m.title.clone())
+                                        .unwrap_or_else(|| "Select a library video first".into())
+                                } else {
+                                    item.action_type.clone()
+                                };
+                                rows = rows.child(row(s, label, detail, hint("Run"), move || {
+                                    let progress = s.progress.get().and_then(|(id, g, pct)| {
+                                        (s.source.get() == Some(Source::Movie(id))
+                                            && s.movie.get() == Some(id)
+                                            && g == s.generation.get())
+                                        .then_some(pct)
+                                    });
+                                    s.request(Job::Action(
+                                        id.clone(),
+                                        item.clone(),
+                                        s.movie.get(),
+                                        progress,
+                                    ))
+                                }));
+                            }
+                        }
                     }
                 }
                 _ => {
@@ -750,6 +904,9 @@ fn Desktop() -> impl IntoElement {
             tuned: signal(None),
             movie: signal(None),
             source: signal(None),
+            stream: signal(None),
+            guide_day: signal(0),
+            progress: signal(None),
             full: signal(false),
             compact: signal(false),
             muted: signal(false),

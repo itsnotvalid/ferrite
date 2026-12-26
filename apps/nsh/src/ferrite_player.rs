@@ -35,7 +35,7 @@ use ferrite_media::{
     AudioCodec, ContainerFormat, EngineRoute, HdrPreference, HlsLiveTracker, HlsManifest,
     IpFamilyPreference, PipelineEvent, SubtitleCue, SubtitleFormat, TsMediaSession, UdpEndpoint,
     VideoCodec, parse_hls_manifest, parse_hls_subtitle_renditions, probe_stream,
-    resolve_relative_url, select_best_variant_with_options,
+    select_best_variant_with_options,
 };
 use gtk4::{
     self as gtk, gdk,
@@ -417,6 +417,7 @@ fn shared_router() -> SmartRouter {
 }
 
 struct PlaybackControls {
+    archive: bool,
     stop: AtomicBool,
     paused: AtomicBool,
     muted: AtomicBool,
@@ -424,11 +425,14 @@ struct PlaybackControls {
     video_width: AtomicU32,
     video_height: AtomicU32,
     pending_seek_ms: Mutex<Option<u64>>,
+    next_audio: AtomicBool,
+    next_subtitle: AtomicBool,
 }
 
 impl PlaybackControls {
-    fn new(paused: bool, muted: bool, volume: f64) -> Self {
+    fn new(paused: bool, muted: bool, volume: f64, archive: bool) -> Self {
         Self {
+            archive,
             stop: AtomicBool::new(false),
             paused: AtomicBool::new(paused),
             muted: AtomicBool::new(muted),
@@ -436,6 +440,8 @@ impl PlaybackControls {
             video_width: AtomicU32::new(0),
             video_height: AtomicU32::new(0),
             pending_seek_ms: Mutex::new(None),
+            next_audio: AtomicBool::new(false),
+            next_subtitle: AtomicBool::new(false),
         }
     }
 
@@ -567,7 +573,14 @@ impl FerriteVideoComponent {
             }
         };
 
-        let controls = Arc::new(PlaybackControls::new(self.paused, self.muted, self.volume));
+        let controls = Arc::new(PlaybackControls::new(
+            self.paused,
+            self.muted,
+            self.volume,
+            req.get("archive")
+                .and_then(JsonValue::as_bool)
+                .unwrap_or(false),
+        ));
         let ctrl_size = Arc::clone(&controls);
         let gen_ref = Arc::clone(&self.active_generation);
         let size_handler = paintable.connect_invalidate_size(move |p| {
@@ -677,7 +690,14 @@ impl NativeComponent for FerriteVideoComponent {
         let Some(session) = &self.active else {
             return;
         };
-        if name == "seek" {
+        if name == "nextAudio" {
+            session.controls.next_audio.store(true, Ordering::Release);
+        } else if name == "nextSubtitle" {
+            session
+                .controls
+                .next_subtitle
+                .store(true, Ordering::Release);
+        } else if name == "seek" {
             if let Some(secs) = args.get("seconds").and_then(JsonValue::as_f64) {
                 if secs.is_finite() && secs >= 0.0 {
                     if let Ok(mut slot) = session.controls.pending_seek_ms.lock() {
@@ -778,7 +798,7 @@ fn parse_network_policy(val: Option<&JsonValue>) -> NetworkPolicy {
         .get("proxyUrl")
         .and_then(JsonValue::as_str)
         .and_then(|u| ProxyConfig::parse(u).ok());
-    let no_proxy = obj
+    let no_proxy: Vec<String> = obj
         .get("noProxy")
         .and_then(JsonValue::as_array)
         .map(|arr| {
@@ -794,7 +814,11 @@ fn parse_network_policy(val: Option<&JsonValue>) -> NetworkPolicy {
         smart_routing,
         proxy_mode,
         proxy,
-        no_proxy_list: no_proxy,
+        no_proxy_list: if no_proxy.is_empty() {
+            NetworkPolicy::default().no_proxy_list
+        } else {
+            no_proxy
+        },
     }
 }
 
@@ -973,6 +997,14 @@ fn run_single_route(
     }
 
     let probe = probe_stream(url, None, &[]);
+    // Inspect HLS first. Only a finished playlist can safely use the seekable fallback.
+    if controls.archive
+        && !matches!(probe, EngineRoute::RustPipeline(ContainerFormat::HlsManifest))
+        && playbin_blocked_reason(url, user_agent, referer, policy, router).is_none()
+    {
+        return run_playbin_session(api, generation, active_gen, url, sink, controls, ctx, None);
+    }
+
     let fallback_reason: Option<String> =
         if matches!(probe, EngineRoute::NativePlayerFallback(_)) && is_direct_container_url_path(url)
         {
@@ -1016,6 +1048,100 @@ fn run_single_route(
     Ok(())
 }
 
+#[derive(Clone, Copy, PartialEq, Debug, Default)]
+struct Tracks {
+    audio: usize,
+    audio_count: usize,
+    subtitle: Option<usize>,
+    subtitle_count: usize,
+}
+impl Tracks {
+    fn next_subtitle(self) -> Option<usize> {
+        let next = self.subtitle.map_or(0, |n| n + 1);
+        (next < self.subtitle_count).then_some(next)
+    }
+
+    fn json(self, generation: u64) -> JsonValue {
+        json!({"generation":generation,"audio":self.audio+1,"audioCount":self.audio_count,
+            "subtitle":self.subtitle.map_or(0,|n|n+1),"subtitleCount":self.subtitle_count})
+    }
+
+    fn session(session: &TsMediaSession) -> Self {
+        let subtitle_count = session.subtitle_tracks().len();
+        Self {
+            audio: session.selected_audio_track(),
+            audio_count: session.audio_tracks().len(),
+            subtitle: session
+                .selected_subtitle_track()
+                .filter(|i| *i < subtitle_count),
+            subtitle_count,
+        }
+    }
+}
+
+unsafe fn playbin_tracks(api: &GstApi, pb: *mut GstElement, controls: &PlaybackControls) -> Tracks {
+    let mut na: c_int = 0;
+    let mut nt: c_int = 0;
+    let mut audio: c_int = -1;
+    let mut text: c_int = -1;
+    let mut flags: c_uint = 0;
+    const TEXT: c_uint = 1 << 2;
+    unsafe {
+        (api.g_object_get)(
+            pb.cast(),
+            c"n-audio".as_ptr(),
+            &mut na,
+            c"n-text".as_ptr(),
+            &mut nt,
+            c"current-audio".as_ptr(),
+            &mut audio,
+            c"current-text".as_ptr(),
+            &mut text,
+            c"flags".as_ptr(),
+            &mut flags,
+            ptr::null::<c_char>(),
+        );
+    }
+    let tracks = Tracks {
+        audio: audio.max(0) as usize,
+        audio_count: na.max(0) as usize,
+        subtitle: (flags & TEXT != 0 && text >= 0 && text < nt).then_some(text as usize),
+        subtitle_count: nt.max(0) as usize,
+    };
+    if controls.next_audio.swap(false, Ordering::AcqRel) && na > 1 {
+        unsafe {
+            (api.g_object_set)(
+                pb.cast(),
+                c"current-audio".as_ptr(),
+                (audio + 1) % na,
+                ptr::null::<c_char>(),
+            )
+        };
+    }
+    if controls.next_subtitle.swap(false, Ordering::AcqRel) && nt > 0 {
+        unsafe {
+            if let Some(next) = tracks.next_subtitle() {
+                (api.g_object_set)(
+                    pb.cast(),
+                    c"flags".as_ptr(),
+                    flags | TEXT,
+                    c"current-text".as_ptr(),
+                    next as c_int,
+                    ptr::null::<c_char>(),
+                );
+            } else {
+                (api.g_object_set)(
+                    pb.cast(),
+                    c"flags".as_ptr(),
+                    flags & !TEXT,
+                    ptr::null::<c_char>(),
+                );
+            }
+        }
+    }
+    tracks
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_playbin_session(
     api: &'static GstApi,
@@ -1027,7 +1153,12 @@ fn run_playbin_session(
     ctx: &ComponentContext,
     fallback_reason: Option<&str>,
 ) -> Result<(), String> {
-    let bin_name = playbin_for_uri(uri, |name| api.has_factory(name));
+    // Only classic playbin exposes the current-audio and current-text properties.
+    let bin_name = if api.has_factory("playbin") {
+        "playbin"
+    } else {
+        playbin_for_uri(uri, |name| api.has_factory(name))
+    };
     let mut engine_label = format!("GSTREAMER {}", bin_name.to_uppercase());
     if let Some(reason) = fallback_reason {
         engine_label.push_str(&format!(" ({reason})"));
@@ -1103,6 +1234,7 @@ fn run_playbin_session(
     let bus = unsafe { (api.gst_element_get_bus)(pb.as_ptr()) };
     let start_time = Instant::now();
     let mut loaded_emitted = false;
+    let mut last_tracks = None;
     let mut ended = false;
     let mut last_progress = Instant::now() - Duration::from_secs(1);
     let mut result: Result<(), String> = Ok(());
@@ -1201,6 +1333,20 @@ fn run_playbin_session(
             .lock()
             .ok()
             .and_then(|mut s| s.take());
+        if loaded_emitted && bin_name == "playbin" {
+            let tracks = unsafe { playbin_tracks(api, pb.as_ptr(), controls) };
+            if last_tracks != Some(tracks) {
+                last_tracks = Some(tracks);
+                emit_if_current(
+                    ctx,
+                    active_gen,
+                    controls,
+                    generation,
+                    "tracks",
+                    tracks.json(generation),
+                );
+            }
+        }
         if loaded_emitted {
             if let Some(seek_ms) = pending_seek {
                 let target_ns = (seek_ms as i64).saturating_mul(1_000_000);
@@ -1519,7 +1665,10 @@ unsafe fn build_appsrc_graph(
 
     let mut last_err = String::from("Failed to construct appsrc pipeline.");
     for (dec_elem, is_hw) in candidates {
-        let video_tail = if is_hw {
+        // Frame threading loses reference frames when live H.264 arrives in bursts.
+        let video_tail = if dec_elem == "avdec_h264" {
+            "avdec_h264 thread-type=slice ! videoconvert name=vtail".to_string()
+        } else if is_hw {
             format!("{dec_elem} name=vtail")
         } else {
             format!("{dec_elem} ! videoconvert name=vtail")
@@ -1640,6 +1789,38 @@ unsafe fn build_appsrc_graph(
     Err(last_err)
 }
 
+fn hls_tracker(archive: bool) -> HlsLiveTracker {
+    // An EVENT archive can still be growing while we replay it from the start.
+    HlsLiveTracker::new(if archive { usize::MAX } else { 3 })
+}
+
+fn subtitle_segments(url: &str, text: &str, interval: Option<(f64, f64)>) -> Vec<String> {
+    let HlsManifest::Media(list) = parse_hls_manifest(url, text) else {
+        return Vec::new();
+    };
+    let mut offset = 0.0;
+    let live_start = list.segments.len().saturating_sub(3);
+    let mut urls = Vec::new();
+    for (i, seg) in list.segments.into_iter().enumerate() {
+        let end = offset + seg.duration_secs;
+        if interval.map_or(i >= live_start, |(from, to)| offset < to && end > from) {
+            urls.push(seg.uri);
+        }
+        offset = end;
+    }
+    urls
+}
+
+fn audio_choices(url: &str, manifest: &str, group: Option<&str>, preferred: &str) -> Vec<String> {
+    let mut choices = vec![preferred.to_string()];
+    for rendition in ferrite_media::parse_hls_audio_renditions(url, manifest) {
+        if Some(rendition.group_id.as_str()) == group && !choices.contains(&rendition.uri) {
+            choices.push(rendition.uri);
+        }
+    }
+    choices
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_rust_pipeline_session(
     api: &'static GstApi,
@@ -1684,10 +1865,67 @@ fn run_rust_pipeline_session(
     let mute_c = CString::new("mute").unwrap();
     let vol_c = CString::new("volume").unwrap();
 
-    let mut handle_events = |events: &[PipelineEvent], sess: &mut TsMediaSession| -> Option<String> {
+    let udp = matches!(probe, EngineRoute::RustPipeline(ContainerFormat::UdpRtp));
+    let live_hls = std::cell::Cell::new(false);
+    let external_audio = std::cell::Cell::new((0usize, 0usize));
+    let reload_hls = std::cell::Cell::new(false);
+    let playing_segment = std::cell::Cell::new(false);
+    let mut archive_origin = None;
+    let mut archive_clock = None;
+    let mut archive_pause = None;
+    let mut waiting_for_keyframe = false;
+    let mut last_tracks = None;
+    let mut handle_events = |events: &[PipelineEvent],
+                             sess: &mut TsMediaSession|
+     -> Option<String> {
         let now_paused = controls.paused.load(Ordering::Relaxed);
         let now_muted = controls.muted.load(Ordering::Relaxed);
         let now_vol = controls.volume();
+
+        // Already demuxed archive frames still belong to the old audio track.
+        let audio_change = !playing_segment.get() && controls.next_audio.swap(false, Ordering::AcqRel);
+        let mut switched_audio = false;
+        let sub_change = controls.next_subtitle.swap(false, Ordering::AcqRel);
+        if last_tracks.is_none()
+            || audio_change
+            || sub_change
+            || last_tick.elapsed() >= Duration::from_millis(250)
+        {
+            let mut tracks = Tracks::session(sess);
+            let (audio_index, audio_count) = external_audio.get();
+            let external = audio_count > 1;
+            if audio_change && external {
+                external_audio.set(((audio_index + 1) % audio_count, audio_count));
+                switched_audio = true;
+                if live_hls.get() {
+                    reload_hls.set(true);
+                }
+            } else if audio_change && tracks.audio_count > 1 {
+                switched_audio = sess.select_audio_track((tracks.audio + 1) % tracks.audio_count);
+            }
+            if sub_change {
+                sess.drain_subtitles();
+                subtitle_cues.clear();
+                sess.select_subtitle_track(tracks.next_subtitle());
+            }
+            if audio_change || sub_change {
+                tracks = Tracks::session(sess)
+            }
+            if external {
+                (tracks.audio, tracks.audio_count) = external_audio.get();
+            }
+            if last_tracks != Some(tracks) {
+                last_tracks = Some(tracks);
+                emit_if_current(
+                    ctx,
+                    active_gen,
+                    controls,
+                    generation,
+                    "tracks",
+                    tracks.json(generation),
+                );
+            }
+        }
 
         if let Some(err) = graph.poll_bus_error() {
             // If an auto-selected hardware decoder failed negotiation at runtime, fall back to SW immediately.
@@ -1734,8 +1972,43 @@ fn run_rust_pipeline_session(
             }
         }
 
-        if now_paused != was_paused && !graph.pipeline.is_null() {
+        // A new graph starts at time zero. Drop queued frames from the old
+        // track or UDP timeline and anchor both streams to the next keyframe.
+        if live_hls.get() && now_paused {
+            reload_hls.set(true);
+        }
+        if switched_audio || (udp && now_paused) || reload_hls.get() {
+            if switched_audio {
+                active_acodec = None;
+                aac_asc.clear();
+            }
+            if !waiting_for_keyframe {
+                // Keep the last picture until a replacement keyframe arrives.
+                if !graph.pipeline.is_null() {
+                    unsafe {
+                        (api.gst_element_set_state)(graph.pipeline, GST_STATE_PAUSED);
+                    }
+                }
+                active_vcodec = None;
+                last_keyframe = None;
+                first_pts_90k = None;
+                latest_pts_90k = None;
+                archive_clock = None;
+                archive_pause = None;
+                if udp || live_hls.get() {
+                    subtitle_cues.clear();
+                }
+                waiting_for_keyframe = true;
+            }
+            return None;
+        }
+        if !waiting_for_keyframe && now_paused != was_paused && !graph.pipeline.is_null() {
             was_paused = now_paused;
+            if now_paused {
+                archive_pause = Some(Instant::now());
+            } else if let (Some(start), Some(pause)) = (&mut archive_clock, archive_pause.take()) {
+                *start += pause.elapsed();
+            }
             unsafe {
                 (api.gst_element_set_state)(
                     graph.pipeline,
@@ -1765,6 +2038,15 @@ fn run_rust_pipeline_session(
         for ev in events {
             match ev {
                 PipelineEvent::VideoFrame(vf) => {
+                    if waiting_for_keyframe {
+                        if !vf.is_keyframe {
+                            if let Some(fmt) = &vf.new_format {
+                                param_sets = fmt.parameter_sets.clone();
+                            }
+                            continue;
+                        }
+                        waiting_for_keyframe = false;
+                    }
                     // Only re-anchor on first frame or large discontinuity (> 5s backward jump), not B-frame reorder.
                     if first_pts_90k.is_none_or(|base| base.saturating_sub(vf.pts_90k) > 450_000) {
                         first_pts_90k = Some(vf.pts_90k);
@@ -1806,7 +2088,31 @@ fn run_rust_pipeline_session(
                             }
                         }
                     }
-                    let base = first_pts_90k.unwrap_or(vf.pts_90k);
+                    let mut base = first_pts_90k.unwrap_or(vf.pts_90k);
+                    // Limit download lead for finite archives even before the sink can report position.
+                    if controls.archive
+                        || (matches!(
+                            probe,
+                            EngineRoute::RustPipeline(ContainerFormat::HlsManifest)
+                        ) && !live_hls.get())
+                    {
+                        archive_origin.get_or_insert(base);
+                        let pts = Duration::from_nanos(pts_90k_to_gst_ns(vf.pts_90k, base));
+                        let start = archive_clock.get_or_insert_with(Instant::now);
+                        if pts.saturating_sub(start.elapsed()) > Duration::from_secs(5) {
+                            base = vf
+                                .pts_90k
+                                .saturating_sub((start.elapsed().as_secs_f64() * 90_000.) as i64);
+                            first_pts_90k = Some(base);
+                        } else {
+                            while pts.saturating_sub(start.elapsed()) > Duration::from_millis(250)
+                                && !controls.stop.load(Ordering::Acquire)
+                                && !controls.paused.load(Ordering::Acquire)
+                            {
+                                thread::sleep(Duration::from_millis(20));
+                            }
+                        }
+                    }
                     let pts_ns = Some(pts_90k_to_gst_ns(vf.pts_90k, base));
                     let dts_ns = Some(pts_90k_to_gst_ns(vf.dts_90k, base));
                     let payload = if vf.codec == VideoCodec::Av1 {
@@ -1870,6 +2176,12 @@ fn run_rust_pipeline_session(
                         aac_asc = fmt.magic_cookie.clone();
                         active_sample_rate = fmt.sample_rate;
                         active_channels = fmt.channels;
+                    }
+                    if waiting_for_keyframe {
+                        first_pts_90k = None;
+                        latest_pts_90k = None;
+                        active_acodec = Some(af.codec);
+                        continue;
                     }
                     if active_acodec != Some(af.codec) {
                         active_acodec = Some(af.codec);
@@ -1984,7 +2296,14 @@ fn run_rust_pipeline_session(
             }
         }
 
+        let selected = sess.selected_subtitle_track();
         for mut cue in sess.drain_subtitles() {
+            if !selected
+                .and_then(|idx| sess.subtitle_tracks().get(idx).map(|t| t.format))
+                .is_some_and(|format| format == cue.format)
+            {
+                continue;
+            }
             if cue.end_pts_90k <= cue.start_pts_90k {
                 cue.end_pts_90k = cue.start_pts_90k.saturating_add(3 * 90_000);
             }
@@ -1997,9 +2316,9 @@ fn run_rust_pipeline_session(
             }
         }
 
-        if load_emitted && !now_paused && last_tick.elapsed() >= Duration::from_millis(250) {
+        if load_emitted && !waiting_for_keyframe && !now_paused && last_tick.elapsed() >= Duration::from_millis(250) {
             last_tick = Instant::now();
-            let elapsed_secs = match (first_pts_90k, latest_pts_90k) {
+            let elapsed_secs = match (archive_origin.or(first_pts_90k), latest_pts_90k) {
                 (Some(f), Some(l)) if l >= f => (l - f) as f64 / 90_000.0,
                 _ => 0.0,
             };
@@ -2050,12 +2369,21 @@ fn run_rust_pipeline_session(
             let sock = UdpEndpoint::parse_with_family(url, fam)
                 .and_then(|ep| ep.bind_socket().map_err(|e| e.to_string()))?;
             let mut buf = [0u8; 65_536];
+            let mut skipped_packets = false;
             while !controls.stop.load(Ordering::Acquire) {
                 match sock.recv(&mut buf) {
                     Ok(n) if n > 0 => {
                         if controls.paused.load(Ordering::Relaxed) {
-                            let _ = handle_events(&[], &mut session);
+                            skipped_packets = true;
+                            if let Some(fb) = handle_events(&[], &mut session) {
+                                fallback_reason = Some(fb);
+                                break;
+                            }
                             continue;
+                        }
+                        if skipped_packets {
+                            session.notify_segment_boundary(true);
+                            skipped_packets = false;
                         }
                         let evs = session.push_udp_datagram(&buf[..n]);
                         if let Some(fb) = handle_events(&evs, &mut session) {
@@ -2081,16 +2409,43 @@ fn run_rust_pipeline_session(
             }
         }
         EngineRoute::RustPipeline(ContainerFormat::HlsManifest) => {
-            let mut tracker = HlsLiveTracker::new(3);
-            let mut audio_tracker = HlsLiveTracker::new(3);
+            let mut tracker = hls_tracker(controls.archive);
+            let mut audio_tracker = hls_tracker(controls.archive);
             let mut manifest_url = url.to_string();
-            let mut audio_manifest_url: Option<String> = None;
+            let mut audio_urls = Vec::new();
             let mut hls_sub_uris: Vec<(usize, String)> = Vec::new();
             let mut fetched_init_map: Option<String> = None;
             let mut fetched_vtt_segs: HashSet<String> = HashSet::new();
             let mut master_redirects = 0usize;
+            let mut consecutive_seg_errors = 0usize;
+            let mut last_sub_uri = None;
+            let mut audio_index = 0;
+            let mut replay_time = 0.0;
+            let mut audio_time = 0.0;
+            let mut pending_audio = std::collections::VecDeque::new();
+            let fetch = |uri: &str| {
+                http_get_bytes_with_policy(uri, user_agent, referer, 15_000, policy, Some(router))
+            };
 
-            while !controls.stop.load(Ordering::Acquire) {
+            'poll: while !controls.stop.load(Ordering::Acquire) {
+                if reload_hls.get() {
+                    while controls.paused.load(Ordering::Acquire)
+                        && !controls.stop.load(Ordering::Acquire)
+                    {
+                        thread::sleep(Duration::from_millis(40));
+                    }
+                    if controls.stop.load(Ordering::Acquire) {
+                        break;
+                    }
+                    tracker = hls_tracker(controls.archive);
+                    audio_tracker = hls_tracker(controls.archive);
+                    audio_index = external_audio.get().0;
+                    consecutive_seg_errors = 0;
+                    fetched_vtt_segs.clear();
+                    session.notify_segment_boundary(true);
+                    session.reset_external_audio();
+                    reload_hls.set(false);
+                }
                 let poll_start = Instant::now();
                 let bytes = http_get_bytes_with_policy(
                     &manifest_url,
@@ -2120,17 +2475,22 @@ fn run_rust_pipeline_session(
                         if master_redirects > MAX_HLS_MASTER_REDIRECTS {
                             return Err("Too many nested HLS master playlists.".to_string());
                         }
-                        if let Some(best) = select_best_variant_with_options(
-                            &vars,
-                            0,
-                            0,
-                            HdrPreference::Auto,
-                        ) {
+                        if let Some(best) =
+                            select_best_variant_with_options(&vars, 0, 0, HdrPreference::Auto)
+                        {
                             if best.requires_audio_fallback() {
                                 fallback_reason = Some("hls_external_audio".into());
                                 break;
                             }
-                            audio_manifest_url = best.audio_uri.clone();
+                            if let Some(preferred) = &best.audio_uri {
+                                audio_urls = audio_choices(
+                                    &manifest_url,
+                                    &text,
+                                    best.audio_group.as_deref(),
+                                    preferred,
+                                );
+                                external_audio.set((0, audio_urls.len()));
+                            }
                             manifest_url = best.uri.clone();
                             continue;
                         } else {
@@ -2139,6 +2499,11 @@ fn run_rust_pipeline_session(
                         }
                     }
                     HlsManifest::Media(media) => {
+                        // ENDLIST can arrive with the last live segments. Keep their original
+                        // timeline and rendition queues through the final poll.
+                        if replay_time == 0.0 {
+                            live_hls.set(!media.is_endlist && !controls.archive);
+                        }
                         if let Err(reason) = tracker.ingest_playlist(&media) {
                             fallback_reason = Some(reason.as_code_str().to_string());
                             break;
@@ -2163,30 +2528,8 @@ fn run_rust_pipeline_session(
                                 fetched_init_map = Some(map_uri.clone());
                             }
                         }
-                        if let Some(ref aud_url) = audio_manifest_url {
-                            if controls.stop.load(Ordering::Acquire) {
-                                break;
-                            }
-                            let res = audio_tracker.ingest_external_audio(
-                                aud_url,
-                                &mut session,
-                                |uri| {
-                                    http_get_bytes_with_policy(
-                                        uri,
-                                        user_agent,
-                                        referer,
-                                        12_000,
-                                        policy,
-                                        Some(router),
-                                    )
-                                },
-                            );
-                            if res.is_err() {
-                                fallback_reason = Some("hls_external_audio".into());
-                                break;
-                            }
-                        }
                         if media.is_endlist
+                            && replay_time == 0.0
                             && playbin_blocked_reason(url, user_agent, referer, policy, router)
                                 .is_none()
                         {
@@ -2194,7 +2537,7 @@ fn run_rust_pipeline_session(
                             break;
                         }
                         let mut downloaded_any = false;
-                        let mut consecutive_seg_errors = 0usize;
+                        let mut refresh_audio = true;
                         loop {
                             while controls.paused.load(Ordering::Relaxed)
                                 && !controls.stop.load(Ordering::Acquire)
@@ -2208,12 +2551,168 @@ fn run_rust_pipeline_session(
                             if fallback_reason.is_some() || controls.stop.load(Ordering::Acquire) {
                                 break;
                             }
+                            if reload_hls.get() {
+                                continue 'poll;
+                            }
+                            if !live_hls.get() && tracker.queued_count() == 0 {
+                                break;
+                            }
+                            // Apply archive audio changes at the next segment without seeking video.
+                            if !live_hls.get() && controls.next_audio.load(Ordering::Acquire)
+                                && let Some(fb) = handle_events(&[], &mut session)
+                            {
+                                fallback_reason = Some(fb);
+                                break;
+                            }
+                            let changed = audio_index != external_audio.get().0;
+                            if changed {
+                                audio_index = external_audio.get().0;
+                                audio_tracker = hls_tracker(controls.archive);
+                                session.reset_external_audio();
+                                audio_time = 0.0;
+                                pending_audio.clear();
+                            }
+                            if (refresh_audio || changed)
+                                && let Some(uri) = audio_urls.get(audio_index)
+                            {
+                                refresh_audio = false;
+                                if audio_tracker
+                                    .ingest_external_audio(uri, &mut session, fetch)
+                                    .is_err()
+                                {
+                                    fallback_reason = Some("hls_external_audio".into());
+                                    break;
+                                }
+                            }
                             let next_vid = tracker.pop_next_segment();
-                            let next_aud = audio_tracker.pop_next_segment();
+                            let next_aud = if live_hls.get() {
+                                audio_tracker.pop_next_segment()
+                            } else {
+                                None
+                            };
                             if (next_vid.is_none() && next_aud.is_none())
                                 || controls.stop.load(Ordering::Acquire)
                             {
                                 break;
+                            }
+                            let from = replay_time;
+                            if let Some(seg) = &next_vid {
+                                let interval = (!live_hls.get())
+                                    .then_some((replay_time, replay_time + seg.duration_secs));
+                                replay_time += seg.duration_secs;
+                                let base = session
+                                    .subtitle_tracks()
+                                    .len()
+                                    .saturating_sub(hls_sub_uris.len());
+                                let selected = session
+                                    .selected_subtitle_track()
+                                    .and_then(|i| i.checked_sub(base));
+                                if selected != last_sub_uri {
+                                    fetched_vtt_segs.clear();
+                                    last_sub_uri = selected;
+                                }
+                                if let Some((_, uri)) = selected.and_then(|i| hls_sub_uris.get(i))
+                                    && !fetched_vtt_segs.contains(uri)
+                                    && let Ok(bytes) = fetch(uri)
+                                {
+                                    let text = String::from_utf8_lossy(&bytes);
+                                    if text.trim_start().starts_with("WEBVTT") {
+                                        session.push_subtitle_text(&text, 0);
+                                        fetched_vtt_segs.insert(uri.clone());
+                                    } else {
+                                        for url in subtitle_segments(uri, &text, interval) {
+                                            if controls.stop.load(Ordering::Acquire) {
+                                                break;
+                                            }
+                                            if fetched_vtt_segs.len() > 240 {
+                                                fetched_vtt_segs.clear();
+                                            }
+                                            if !fetched_vtt_segs.contains(&url)
+                                                && let Ok(vtt) = fetch(&url)
+                                            {
+                                                session.push_subtitle_text(
+                                                    &String::from_utf8_lossy(&vtt),
+                                                    0,
+                                                );
+                                                fetched_vtt_segs.insert(url);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+
+                            if !live_hls.get() {
+                                // Pause and pace outside libcurl's transfer timeout. The GET helper
+                                // bounds each segment, and both tracks retain decoder order.
+                                let mut video = Vec::new();
+                                if let Some(seg) = next_vid {
+                                    let bytes = fetch(&seg.uri)?;
+                                    session.notify_segment_boundary(seg.discontinuity);
+                                    for chunk in bytes.chunks(16384) {
+                                        video.extend(session.push_chunk(chunk));
+                                    }
+                                    video.extend(session.flush());
+                                }
+                                // Renditions can use different segment lengths. Keep audio beyond
+                                // this video interval for the next pass instead of playing it early.
+                                while audio_time + 0.05 < replay_time
+                                    && !controls.stop.load(Ordering::Acquire)
+                                {
+                                    let Some(seg) = audio_tracker.pop_next_segment() else {
+                                        break;
+                                    };
+                                    audio_time += seg.duration_secs;
+                                    if audio_time <= from + 0.05 {
+                                        continue;
+                                    }
+                                    let bytes = fetch(&seg.uri)?;
+                                    session.notify_external_audio_segment(seg.discontinuity);
+                                    for chunk in bytes.chunks(16384) {
+                                        pending_audio
+                                            .extend(session.push_external_audio_chunk(chunk));
+                                    }
+                                    pending_audio.extend(session.flush_external_audio());
+                                    // Bound unmatched audio if the two playlists have unrelated timestamps.
+                                    if pending_audio.len() > 8192 {
+                                        return Err("HLS audio is out of sync.".into());
+                                    }
+                                }
+                                downloaded_any = true;
+                                playing_segment.set(true);
+                                let mut video = video.into_iter().peekable();
+                                while video.peek().is_some()
+                                    || (tracker.queued_count() == 0
+                                        && media.is_endlist
+                                        && !pending_audio.is_empty())
+                                {
+                                    if controls.stop.load(Ordering::Acquire) {
+                                        break;
+                                    }
+                                    let batch = if controls.paused.load(Ordering::Acquire) {
+                                        thread::sleep(Duration::from_millis(40));
+                                        None
+                                    } else if matches!(
+                                        pending_audio.front(),
+                                        Some(PipelineEvent::FallbackToNativePlayer(_))
+                                    ) || matches!((pending_audio.front(), video.peek()),
+                                        (Some(PipelineEvent::AudioFrame(a)), Some(PipelineEvent::VideoFrame(v)))
+                                            if a.pts_90k <= v.pts_90k)
+                                    {
+                                        pending_audio.pop_front()
+                                    } else {
+                                        video.next().or_else(|| pending_audio.pop_front())
+                                    };
+                                    if let Some(fb) = handle_events(batch.as_slice(), &mut session)
+                                    {
+                                        fallback_reason = Some(fb);
+                                        break;
+                                    }
+                                }
+                                playing_segment.set(false);
+                                if fallback_reason.is_some() || tracker.queued_count() == 0 {
+                                    break;
+                                }
+                                continue;
                             }
                             if let Some(seg) = next_vid {
                                 session.notify_segment_boundary(seg.discontinuity);
@@ -2257,6 +2756,9 @@ fn run_rust_pipeline_session(
                                     }
                                 }
                             }
+                            if reload_hls.get() {
+                                continue 'poll;
+                            }
                             if let Some(aseg) = next_aud {
                                 if controls.stop.load(Ordering::Acquire) {
                                     break;
@@ -2293,59 +2795,6 @@ fn run_rust_pipeline_session(
                                 if let Some(fb) = handle_events(&fl, &mut session) {
                                     fallback_reason = Some(fb);
                                     break;
-                                }
-                            }
-                        }
-
-                        if !controls.stop.load(Ordering::Acquire) && !hls_sub_uris.is_empty() {
-                            if let Some((_, sub_pl_url)) = hls_sub_uris.first() {
-                                if let Ok(sub_bytes) = http_get_bytes_with_policy(
-                                    sub_pl_url,
-                                    user_agent,
-                                    referer,
-                                    8_000,
-                                    policy,
-                                    Some(router),
-                                ) {
-                                    let sub_txt = String::from_utf8_lossy(&sub_bytes);
-                                    if sub_txt.trim_start().starts_with("WEBVTT") {
-                                        if fetched_vtt_segs.len() > 240 {
-                                            fetched_vtt_segs.clear();
-                                        }
-                                        if fetched_vtt_segs.insert(sub_pl_url.clone()) {
-                                            session.push_subtitle_text(&sub_txt, 0);
-                                        }
-                                    } else {
-                                        let seg_lines: Vec<String> = sub_txt
-                                            .lines()
-                                            .map(str::trim)
-                                            .filter(|l| !l.is_empty() && !l.starts_with('#'))
-                                            .map(|l| resolve_relative_url(sub_pl_url, l))
-                                            .collect();
-                                        for vtt_u in seg_lines.iter().rev().take(3).rev() {
-                                            if controls.stop.load(Ordering::Acquire) {
-                                                break;
-                                            }
-                                            if fetched_vtt_segs.len() > 240 {
-                                                fetched_vtt_segs.clear();
-                                            }
-                                            if fetched_vtt_segs.insert(vtt_u.clone()) {
-                                                if let Ok(vb) = http_get_bytes_with_policy(
-                                                    vtt_u,
-                                                    user_agent,
-                                                    referer,
-                                                    8_000,
-                                                    policy,
-                                                    Some(router),
-                                                ) {
-                                                    session.push_subtitle_text(
-                                                        &String::from_utf8_lossy(&vb),
-                                                        0,
-                                                    );
-                                                }
-                                            }
-                                        }
-                                    }
                                 }
                             }
                         }
@@ -2389,6 +2838,17 @@ fn run_rust_pipeline_session(
                 Some(router),
                 &controls.stop,
                 |chunk| {
+                    // Backpressure the HTTP reader instead of filling a paused appsrc.
+                    while controls.paused.load(Ordering::Acquire) {
+                        if controls.stop.load(Ordering::Acquire) {
+                            return false;
+                        }
+                        if let Some(fb) = handle_events(&[], &mut session) {
+                            fallback_reason = Some(fb);
+                            return false;
+                        }
+                        thread::sleep(Duration::from_millis(40));
+                    }
                     let evs = session.push_chunk(chunk);
                     if let Some(fb) = handle_events(&evs, &mut session) {
                         fallback_reason = Some(fb);
@@ -2450,6 +2910,76 @@ fn run_rust_pipeline_session(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rtp_resume_accepts_a_large_sequence_gap() {
+        let mut session = TsMediaSession::new("rtp://239.1.2.3:5000", 550.0);
+        let mut pkt = [0u8; 200];
+        pkt[0] = 0x80;
+        pkt[1] = 33;
+        pkt[12] = 0x47;
+        session.push_udp_datagram(&pkt);
+        session.notify_segment_boundary(true);
+        pkt[2..4].copy_from_slice(&40000u16.to_be_bytes());
+        session.push_udp_datagram(&pkt);
+        assert_eq!(session.rtp_stats().rtp_packets, 2);
+        assert_eq!(session.rtp_stats().duplicate_or_late, 0);
+    }
+
+    #[test]
+    fn growing_archive_starts_at_the_beginning_with_matching_subtitles() {
+        let url = "https://example.test/list.m3u8";
+        let text = "#EXTM3U\n#EXTINF:2,\na\n#EXTINF:2,\nb\n#EXTINF:2,\nc\n#EXTINF:2,\nd";
+        let HlsManifest::Media(list) = parse_hls_manifest(url, text) else {
+            panic!()
+        };
+        for (archive, expected) in [(true, 4), (false, 3)] {
+            let mut tracker = hls_tracker(archive);
+            tracker.ingest_playlist(&list).unwrap();
+            assert_eq!(tracker.queued_count(), expected);
+        }
+        assert_eq!(
+            subtitle_segments(url, text, Some((0., 3.))),
+            ["https://example.test/a", "https://example.test/b"]
+        );
+        assert_eq!(subtitle_segments(url, text, None).len(), 3);
+    }
+
+    #[test]
+    fn external_choices_stay_in_the_selected_group() {
+        let manifest = r#"#EXTM3U
+    #EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="main",NAME="one",URI="a.m3u8"
+    #EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="other",NAME="two",URI="b.m3u8"
+    #EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="main",NAME="three",URI="c.m3u8"
+    "#;
+        assert_eq!(
+            audio_choices(
+                "https://example.test/list.m3u8",
+                manifest,
+                Some("main"),
+                "https://example.test/c.m3u8"
+            ),
+            ["https://example.test/c.m3u8", "https://example.test/a.m3u8"]
+        );
+    }
+
+    #[test]
+    fn empty_native_bypass_keeps_private_suffixes() {
+        let policy = parse_network_policy(Some(&json!({"noProxy":["  "]})));
+        assert!(policy.should_bypass_proxy("stream.local"));
+        assert!(policy.should_bypass_proxy("stream.lan"));
+    }
+
+    #[test]
+    fn subtitle_selection_cycles_through_off_and_handles_no_tracks() {
+        let mut t = Tracks::default();
+        assert_eq!(t.next_subtitle(), None);
+        t.subtitle_count = 2;
+        for expected in [Some(0), Some(1), None, Some(0)] {
+            t.subtitle = t.next_subtitle();
+            assert_eq!(t.subtitle, expected);
+        }
+    }
 
     #[test]
     fn normalizes_local_http_and_multicast_sources_safely() {

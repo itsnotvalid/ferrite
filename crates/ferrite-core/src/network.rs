@@ -1275,10 +1275,15 @@ impl ParsedHttpUrl {
         if trimmed.contains(['\r', '\n', '\0', ' ', '\t']) {
             return Err("Invalid control or whitespace character in HTTP URL".to_string());
         }
-        let (is_https, rest) = if trimmed.len() >= 8 && trimmed[..8].eq_ignore_ascii_case("https://")
+        let (is_https, rest) = if trimmed
+            .get(..8)
+            .is_some_and(|s| s.eq_ignore_ascii_case("https://"))
         {
             (true, &trimmed[8..])
-        } else if trimmed.len() >= 7 && trimmed[..7].eq_ignore_ascii_case("http://") {
+        } else if trimmed
+            .get(..7)
+            .is_some_and(|s| s.eq_ignore_ascii_case("http://"))
+        {
             (false, &trimmed[7..])
         } else {
             return Err(format!("Unsupported HTTP URL: {}", raw));
@@ -1420,6 +1425,12 @@ pub fn base64_encode(data: &[u8]) -> String {
 mod tests {
     use super::*;
     use std::net::TcpListener;
+
+    #[test]
+    fn malformed_unicode_schemes_are_rejected() {
+        assert!(ParsedHttpUrl::parse("123456世界").is_err());
+        assert!(ParsedHttpUrl::parse("http://例子.tv/").is_ok());
+    }
 
     #[test]
     fn proxy_url_parsing_no_proxy_bypass_and_ipv6_brackets_work() {
