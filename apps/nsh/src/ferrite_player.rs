@@ -1794,12 +1794,26 @@ fn hls_tracker(archive: bool) -> HlsLiveTracker {
     HlsLiveTracker::new(if archive { usize::MAX } else { 3 })
 }
 
-fn subtitle_segments(url: &str, text: &str, interval: Option<(f64, f64)>) -> Vec<String> {
+enum SubtitleWindow {
+    Live,
+    Replay(f64, f64),
+    Final(f64),
+}
+
+fn subtitle_segments(url: &str, text: &str, window: SubtitleWindow) -> Vec<String> {
     let HlsManifest::Media(list) = parse_hls_manifest(url, text) else {
         return Vec::new();
     };
     let mut offset = 0.0;
     let live_start = list.segments.len().saturating_sub(3);
+    let interval = match window {
+        SubtitleWindow::Live => None,
+        SubtitleWindow::Replay(from, to) => Some((from, to)),
+        SubtitleWindow::Final(duration) => {
+            let end = list.segments.iter().map(|s| s.duration_secs).sum::<f64>();
+            Some((end - duration, end))
+        }
+    };
     let mut urls = Vec::new();
     for (i, seg) in list.segments.into_iter().enumerate() {
         let end = offset + seg.duration_secs;
@@ -2606,8 +2620,13 @@ fn run_rust_pipeline_session(
                             }
                             let from = replay_time;
                             if let Some(seg) = &next_vid {
-                                let interval = (!live_hls.get() && !resuming_live)
-                                    .then_some((replay_time, replay_time + seg.duration_secs));
+                                let interval = if resuming_live && media.is_endlist {
+                                    SubtitleWindow::Final(seg.duration_secs)
+                                } else if live_hls.get() {
+                                    SubtitleWindow::Live
+                                } else {
+                                    SubtitleWindow::Replay(replay_time, replay_time + seg.duration_secs)
+                                };
                                 replay_time += seg.duration_secs;
                                 let base = session
                                     .subtitle_tracks()
@@ -2969,10 +2988,15 @@ mod tests {
             assert_eq!(tracker.queued_count(), expected);
         }
         assert_eq!(
-            subtitle_segments(url, text, Some((0., 3.))),
+            subtitle_segments(url, text, SubtitleWindow::Replay(0., 3.)),
             ["https://example.test/a", "https://example.test/b"]
         );
-        assert_eq!(subtitle_segments(url, text, None).len(), 3);
+        assert_eq!(subtitle_segments(url, text, SubtitleWindow::Live).len(), 3);
+        assert_eq!(subtitle_segments(url, text, SubtitleWindow::Final(8.)).len(), 4);
+        assert_eq!(
+            subtitle_segments(url, text, SubtitleWindow::Final(2.)),
+            ["https://example.test/d"]
+        );
     }
 
     #[test]
