@@ -70,6 +70,11 @@ type FnMpvSetPropertyString =
 type FnMpvGetPropertyString = unsafe extern "C" fn(*mut c_void, *const c_char) -> *mut c_char;
 type FnMpvFree = unsafe extern "C" fn(*mut c_void);
 
+#[cfg(target_os = "linux")]
+mod software;
+#[cfg(target_os = "linux")]
+pub use software::SoftwareRenderer;
+
 pub struct MpvConfig {
     pub hwdec: bool,
     pub passthrough_audio: bool,

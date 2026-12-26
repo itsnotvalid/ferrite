@@ -77,7 +77,7 @@ pub(super) fn stage(s: Session, source: Source, generation: u64) -> impl IntoEle
         || s.page.get_untracked() == Page::Settings
         || (!s.page.get_untracked().player() && !data.background);
     let initial_muted = s.muted.get_untracked();
-    let (request, detail, title) = match source {
+    let (mut request, detail, title) = match source {
         Source::Station(id) => data.channels.iter().find(|c| c.id == id).map(|c| {
             let title = if c.title.is_empty() {
                 c.name.clone()
@@ -146,8 +146,13 @@ pub(super) fn stage(s: Session, source: Source, generation: u64) -> impl IntoEle
     }
     .unwrap_or_default();
 
+    if let Some(req) = &mut request {
+        req["preferMpv"] = json!(data.prefer_mpv);
+        req["live"] = json!(matches!(source, Source::Station(_)));
+    }
     let seconds = signal(0u32);
     let duration = signal(0u32);
+    let buffered = signal(false);
     let height = signal(0u32);
     let engine = signal(String::new());
     let subtitle = signal(String::new());
@@ -192,11 +197,14 @@ pub(super) fn stage(s: Session, source: Source, generation: u64) -> impl IntoEle
                             subtitle.set(String::new());
                         }
                         "load" => {
-                            if let Some(d) = ev.data.get("duration").and_then(JsonValue::as_f64) {
-                                if d.is_finite() && d > 0.0 {
-                                    duration.set(d as u32);
-                                }
-                            }
+                            buffered.set(false);
+                            duration.set(
+                                ev.data
+                                    .get("duration")
+                                    .and_then(JsonValue::as_f64)
+                                    .filter(|d| d.is_finite())
+                                    .unwrap_or_default() as u32,
+                            );
                             if let Some(h) = ev.data.get("height").and_then(JsonValue::as_u64) {
                                 if h > 0 {
                                     height.set(h as u32);
@@ -210,6 +218,19 @@ pub(super) fn stage(s: Session, source: Source, generation: u64) -> impl IntoEle
                         }
                         "progress" => {
                             if phase.get() == Phase::Playing {
+                                if let Some(live) =
+                                    ev.data.get("buffered").and_then(JsonValue::as_bool)
+                                {
+                                    buffered.set(live);
+                                }
+                                if let Some(d) = ev.data.get("duration").and_then(JsonValue::as_f64)
+                                {
+                                    if d.is_finite()
+                                        && (d > 0.0 || ev.data.get("buffered").is_some())
+                                    {
+                                        duration.set(d as u32);
+                                    }
+                                }
                                 if let Some(t) =
                                     ev.data.get("currentTime").and_then(JsonValue::as_f64)
                                 {
@@ -225,12 +246,6 @@ pub(super) fn stage(s: Session, source: Source, generation: u64) -> impl IntoEle
                                                 )));
                                             }
                                         }
-                                    }
-                                }
-                                if let Some(d) = ev.data.get("duration").and_then(JsonValue::as_f64)
-                                {
-                                    if d.is_finite() && d > 0.0 {
-                                        duration.set(d as u32);
                                     }
                                 }
                                 if let Some(h) = ev.data.get("height").and_then(JsonValue::as_u64) {
@@ -311,6 +326,8 @@ pub(super) fn stage(s: Session, source: Source, generation: u64) -> impl IntoEle
                             Phase::Ended => "ENDED",
                             Phase::Opening => "OPENING",
                             Phase::Playing if s.paused.get() => "PAUSED",
+                            Phase::Playing if buffered.get() => "TIMESHIFT",
+                            Phase::Playing if engine.get() == "RUST + AUDIO" => "RADIO",
                             Phase::Playing => {
                                 if matches!(source, Source::Station(_)) {
                                     "LIVE TV"

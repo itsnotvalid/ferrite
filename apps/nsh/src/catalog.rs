@@ -24,6 +24,7 @@ pub struct Library {
     pub diagnostics: bool,
     pub previews: bool,
     pub decode_mode: String,
+    pub prefer_mpv: bool,
     pub raw_proxy_url: Option<String>,
     pub network_policy: NetworkPolicy,
 }
@@ -201,6 +202,7 @@ fn load_pages(db: &CatalogStore, pages: usize) -> Result<Library> {
         diagnostics: settings.show_diagnostics_hud,
         previews: settings.preview_enabled,
         decode_mode: settings.decode_mode,
+        prefer_mpv: settings.engine_preference == "mpv",
         raw_proxy_url: settings.proxy_url,
         network_policy,
     })
@@ -337,7 +339,13 @@ pub fn apply(db: &mut CatalogStore, job: Job) -> Result<Outcome> {
             String::new()
         }
         Job::Preference(key, enabled) => {
-            db.set_setting(key, if enabled { "1" } else { "0" })
+            let value = match (key, enabled) {
+                ("engine_preference", true) => "mpv",
+                ("engine_preference", false) => "auto",
+                (_, true) => "1",
+                (_, false) => "0",
+            };
+            db.set_setting(key, value)
                 .map_err(|_| "Cannot save this preference.")?;
             String::new()
         }
@@ -612,6 +620,10 @@ mod tests {
             ..
         } = &before.plugins[0];
         apply(&mut db, Job::Plugin(id.clone(), !*enabled)).unwrap();
+        apply(&mut db, Job::Preference("engine_preference", true)).unwrap();
+        assert!(snapshot(&db).unwrap().prefer_mpv);
+        apply(&mut db, Job::Preference("engine_preference", false)).unwrap();
+        assert!(!snapshot(&db).unwrap().prefer_mpv);
         apply(
             &mut db,
             Job::Preference("show_diagnostics_hud", !before.diagnostics),

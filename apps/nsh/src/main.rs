@@ -858,6 +858,12 @@ fn collection(s: Session, page: Page) -> impl IntoElement {
                 _ => {
                     for (key, name, detail, enabled) in [
                         (
+                            "engine_preference",
+                            "Prefer libmpv and local timeshift",
+                            "Buffer live TV for rewind on the next tune. Requires libmpv. Some network settings require the default player.",
+                            data.prefer_mpv,
+                        ),
+                        (
                             "background_play_offscreen",
                             "Background playback",
                             "Keep playing while browsing the library, shares or plugins.",

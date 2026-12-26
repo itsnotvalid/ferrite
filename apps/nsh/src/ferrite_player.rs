@@ -9,6 +9,8 @@
 //! failover, network/proxy policy, and live MPEG-TS / HLS / UDP demuxing use
 //! Ferrite's own `ferrite-core`, `ferrite-media`, and `curl_net` modules.
 
+mod mpv;
+
 use std::{
     collections::HashSet,
     ffi::{CStr, CString, c_char, c_int, c_uint, c_void},
@@ -418,6 +420,10 @@ fn shared_router() -> SmartRouter {
 
 struct PlaybackControls {
     archive: bool,
+    live: bool,
+    prefer_mpv: bool,
+    mpv_active: AtomicBool,
+    frame: Mutex<Option<mpv::Frame>>,
     stop: AtomicBool,
     paused: AtomicBool,
     muted: AtomicBool,
@@ -433,6 +439,10 @@ impl PlaybackControls {
     fn new(paused: bool, muted: bool, volume: f64, archive: bool) -> Self {
         Self {
             archive,
+            live: false,
+            prefer_mpv: false,
+            mpv_active: AtomicBool::new(false),
+            frame: Mutex::new(None),
             stop: AtomicBool::new(false),
             paused: AtomicBool::new(paused),
             muted: AtomicBool::new(muted),
@@ -573,14 +583,20 @@ impl FerriteVideoComponent {
             }
         };
 
-        let controls = Arc::new(PlaybackControls::new(
+        let mut controls = PlaybackControls::new(
             self.paused,
             self.muted,
             self.volume,
             req.get("archive")
                 .and_then(JsonValue::as_bool)
                 .unwrap_or(false),
-        ));
+        );
+        controls.prefer_mpv = req.get("preferMpv").and_then(JsonValue::as_bool) == Some(true);
+        controls.live = req.get("live").and_then(JsonValue::as_bool) == Some(true);
+        let controls = Arc::new(controls);
+        if controls.prefer_mpv {
+            mpv::present(&self.picture, &controls, &paintable);
+        }
         let ctrl_size = Arc::clone(&controls);
         let gen_ref = Arc::clone(&self.active_generation);
         let size_handler = paintable.connect_invalidate_size(move |p| {
@@ -981,6 +997,23 @@ fn run_single_route(
     let url = route.url.as_str();
     let user_agent = route.user_agent.as_deref();
     let referer = route.referer.as_deref();
+
+    // Preserve all routing and header guarantees, including the archive start position.
+    if controls.prefer_mpv
+        && !controls.archive
+        && playbin_blocked_reason(url, user_agent, referer, policy, router).is_none()
+    {
+        let result = mpv::play(url, decode_mode, controls, generation, |name, data| {
+            emit_if_current(ctx, active_gen, controls, generation, name, data)
+        });
+        if result.is_ok() || controls.stop.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        controls.mpv_active.store(false, Ordering::Release);
+        if let Ok(mut slot) = controls.frame.lock() {
+            *slot = None;
+        }
+    }
 
     if is_local_media_uri(url) {
         let uri = path_to_file_uri(url);
@@ -1605,7 +1638,7 @@ unsafe fn push_slice_to_appsrc(
 #[allow(clippy::too_many_arguments)]
 unsafe fn build_appsrc_graph(
     api: &'static GstApi,
-    v_codec: VideoCodec,
+    v_codec: Option<VideoCodec>,
     decode_mode: &str,
     a_codec: Option<AudioCodec>,
     lpcm_rate: u32,
@@ -1615,18 +1648,19 @@ unsafe fn build_appsrc_graph(
     volume: f64,
     paused: bool,
 ) -> Result<(ActiveAppsrcGraph, String), String> {
-    let parser = match v_codec {
-        VideoCodec::H264 => "h264parse",
-        VideoCodec::Hevc => "h265parse",
-        VideoCodec::Av1 => "av1parse",
+    let (parser, candidates) = if let Some(codec) = v_codec {
+        let parser = match codec {
+            VideoCodec::H264 => "h264parse",
+            VideoCodec::Hevc => "h265parse",
+            VideoCodec::Av1 => "av1parse",
+        };
+        if !api.has_factory(parser) {
+            return Err(format!("Missing GStreamer parser `{parser}`."));
+        }
+        (parser, api.video_decoder_candidates(codec, decode_mode))
+    } else {
+        ("", vec![("audio", false)])
     };
-    if !api.has_factory(parser) {
-        return Err(format!("Missing GStreamer parser `{parser}`."));
-    }
-    let candidates = api.video_decoder_candidates(v_codec, decode_mode);
-    if candidates.is_empty() {
-        return Err("No matching GStreamer video decoder available.".to_string());
-    }
 
     let has_volume = api.has_factory("volume");
     let audio_tail = if has_volume {
@@ -1663,6 +1697,9 @@ unsafe fn build_appsrc_graph(
         Some(_) => format!("{asrc_head} ! decodebin {audio_tail}"),
     };
 
+    if v_codec.is_none() && audio_branch.is_empty() {
+        return Err("Unsupported radio codec.".into());
+    }
     let mut last_err = String::from("Failed to construct appsrc pipeline.");
     for (dec_elem, is_hw) in candidates {
         // Frame threading loses reference frames when live H.264 arrives in bursts.
@@ -1673,9 +1710,13 @@ unsafe fn build_appsrc_graph(
         } else {
             format!("{dec_elem} ! videoconvert name=vtail")
         };
-        let launch_desc = format!(
+        let launch_desc = if v_codec.is_none() {
+            audio_branch.clone()
+        } else {
+            format!(
             "appsrc name=vsrc is-live=false do-timestamp=false block=false max-bytes=16777216 format=time ! queue max-size-buffers=0 max-size-bytes=0 max-size-time=4000000000 leaky=downstream ! {parser} ! {video_tail}{audio_branch}"
-        );
+            )
+        };
         let launch_c = CString::new(launch_desc).unwrap();
         let mut err: *mut c_void = ptr::null_mut();
         let pipeline = unsafe { (api.gst_parse_launch)(launch_c.as_ptr(), &mut err) };
@@ -1692,33 +1733,37 @@ unsafe fn build_appsrc_graph(
             continue;
         }
 
-        let vtail_c = CString::new("vtail").unwrap();
-        let vtail = unsafe { (api.gst_bin_get_by_name)(pipeline, vtail_c.as_ptr()) };
-        if vtail.is_null() {
-            unsafe {
-                (api.gst_object_unref)(pipeline as *mut c_void);
-            }
-            last_err = "Missing video tail element in appsrc pipeline.".to_string();
-            continue;
-        }
-        let added = unsafe { (api.gst_bin_add)(pipeline, sink.as_ptr()) != 0 };
-        let linked = added && unsafe { (api.gst_element_link)(vtail, sink.as_ptr()) != 0 };
-        unsafe {
-            (api.gst_object_unref)(vtail as *mut c_void);
-        }
-        if !linked {
-            unsafe {
-                if added {
-                    let _ = (api.gst_bin_remove)(pipeline, sink.as_ptr());
+        let vsrc = if v_codec.is_some() {
+            let vtail_c = CString::new("vtail").unwrap();
+            let vtail = unsafe { (api.gst_bin_get_by_name)(pipeline, vtail_c.as_ptr()) };
+            if vtail.is_null() {
+                unsafe {
+                    (api.gst_object_unref)(pipeline as *mut c_void);
                 }
-                (api.gst_object_unref)(pipeline as *mut c_void);
+                last_err = "Missing video tail element in appsrc pipeline.".to_string();
+                continue;
             }
-            last_err = format!("Failed to link `{dec_elem}` to gtk4paintablesink.");
-            continue;
-        }
+            let added = unsafe { (api.gst_bin_add)(pipeline, sink.as_ptr()) != 0 };
+            let linked = added && unsafe { (api.gst_element_link)(vtail, sink.as_ptr()) != 0 };
+            unsafe {
+                (api.gst_object_unref)(vtail as *mut c_void);
+            }
+            if !linked {
+                unsafe {
+                    if added {
+                        let _ = (api.gst_bin_remove)(pipeline, sink.as_ptr());
+                    }
+                    (api.gst_object_unref)(pipeline as *mut c_void);
+                }
+                last_err = format!("Failed to link `{dec_elem}` to gtk4paintablesink.");
+                continue;
+            }
 
-        let vsrc_c = CString::new("vsrc").unwrap();
-        let vsrc = unsafe { (api.gst_bin_get_by_name)(pipeline, vsrc_c.as_ptr()) };
+            let vsrc_c = CString::new("vsrc").unwrap();
+            unsafe { (api.gst_bin_get_by_name)(pipeline, vsrc_c.as_ptr()) }
+        } else {
+            ptr::null_mut()
+        };
         let asrc = if !audio_branch.is_empty() {
             let asrc_c = CString::new("asrc").unwrap();
             unsafe { (api.gst_bin_get_by_name)(pipeline, asrc_c.as_ptr()) }
@@ -1755,7 +1800,7 @@ unsafe fn build_appsrc_graph(
             vsrc,
             asrc,
             avol,
-            attached_sink: sink.as_ptr(),
+            attached_sink: if v_codec.is_some() { sink.as_ptr() } else { ptr::null_mut() },
         };
 
         let rc = unsafe {
@@ -1778,7 +1823,9 @@ unsafe fn build_appsrc_graph(
             continue;
         }
 
-        let badge = if is_hw {
+        let badge = if v_codec.is_none() {
+            "RUST + AUDIO".into()
+        } else if is_hw {
             format!("RUST + {} (HW)", dec_elem.to_uppercase())
         } else {
             format!("RUST + {} (SW)", dec_elem.to_uppercase())
@@ -1787,6 +1834,14 @@ unsafe fn build_appsrc_graph(
     }
 
     Err(last_err)
+}
+
+fn is_ts_radio(stats: ferrite_media::TsDemuxStats, external_tracks: usize) -> bool {
+    stats.video_pid.is_none() && stats.audio_pid.is_some() && external_tracks == 0
+}
+
+fn radio_clock_reset(previous: Option<i64>, pts: i64) -> bool {
+    previous.is_some_and(|last| !(-45_000..=450_000).contains(&pts.saturating_sub(last)))
 }
 
 fn hls_tracker(archive: bool) -> HlsLiveTracker {
@@ -1951,7 +2006,7 @@ fn run_rust_pipeline_session(
                         graph.teardown();
                         if let Ok((g, badge)) = build_appsrc_graph(
                             api,
-                            vc,
+                            Some(vc),
                             &active_decode_mode,
                             active_acodec,
                             active_sample_rate,
@@ -2049,6 +2104,39 @@ fn run_rust_pipeline_session(
             }
         }
 
+        let radio = is_ts_radio(sess.demux_stats(), external_audio.get().1);
+        let mut pace = |pts90: i64, origin: &mut Option<i64>, restart: bool| {
+            if restart {
+                archive_clock = None;
+                archive_origin = None;
+                archive_pause = None;
+            }
+            let mut base = origin.unwrap_or(pts90);
+            // Limit download lead for finite archives even before the sink can report position.
+            if (radio && !udp) || controls.archive
+                || (matches!(
+                    probe,
+                    EngineRoute::RustPipeline(ContainerFormat::HlsManifest)
+                ) && !live_hls.get())
+            {
+                archive_origin.get_or_insert(base);
+                let pts = Duration::from_nanos(pts_90k_to_gst_ns(pts90, base));
+                let start = archive_clock.get_or_insert_with(Instant::now);
+                if pts.saturating_sub(start.elapsed()) > Duration::from_secs(5) {
+                    base = pts90
+                        .saturating_sub((start.elapsed().as_secs_f64() * 90_000.) as i64);
+                    *origin = Some(base);
+                } else {
+                    while pts.saturating_sub(start.elapsed()) > Duration::from_millis(250)
+                        && !controls.stop.load(Ordering::Acquire)
+                        && !controls.paused.load(Ordering::Acquire)
+                    {
+                        thread::sleep(Duration::from_millis(20));
+                    }
+                }
+            }
+            base
+        };
         for ev in events {
             match ev {
                 PipelineEvent::VideoFrame(vf) => {
@@ -2077,7 +2165,7 @@ fn run_rust_pipeline_session(
                             graph.teardown();
                             match build_appsrc_graph(
                                 api,
-                                vf.codec,
+                                Some(vf.codec),
                                 &active_decode_mode,
                                 active_acodec,
                                 active_sample_rate,
@@ -2102,31 +2190,7 @@ fn run_rust_pipeline_session(
                             }
                         }
                     }
-                    let mut base = first_pts_90k.unwrap_or(vf.pts_90k);
-                    // Limit download lead for finite archives even before the sink can report position.
-                    if controls.archive
-                        || (matches!(
-                            probe,
-                            EngineRoute::RustPipeline(ContainerFormat::HlsManifest)
-                        ) && !live_hls.get())
-                    {
-                        archive_origin.get_or_insert(base);
-                        let pts = Duration::from_nanos(pts_90k_to_gst_ns(vf.pts_90k, base));
-                        let start = archive_clock.get_or_insert_with(Instant::now);
-                        if pts.saturating_sub(start.elapsed()) > Duration::from_secs(5) {
-                            base = vf
-                                .pts_90k
-                                .saturating_sub((start.elapsed().as_secs_f64() * 90_000.) as i64);
-                            first_pts_90k = Some(base);
-                        } else {
-                            while pts.saturating_sub(start.elapsed()) > Duration::from_millis(250)
-                                && !controls.stop.load(Ordering::Acquire)
-                                && !controls.paused.load(Ordering::Acquire)
-                            {
-                                thread::sleep(Duration::from_millis(20));
-                            }
-                        }
-                    }
+                    let base = pace(vf.pts_90k, &mut first_pts_90k, false);
                     let pts_ns = Some(pts_90k_to_gst_ns(vf.pts_90k, base));
                     let dts_ns = Some(pts_90k_to_gst_ns(vf.dts_90k, base));
                     let payload = if vf.codec == VideoCodec::Av1 {
@@ -2180,6 +2244,17 @@ fn run_rust_pipeline_session(
                     }
                 }
                 PipelineEvent::AudioFrame(af) => {
+                    let restart = radio && (waiting_for_keyframe
+                        || active_acodec != Some(af.codec)
+                        || radio_clock_reset(latest_pts_90k, af.pts_90k));
+                    if radio {
+                        latest_pts_90k = Some(af.pts_90k);
+                        if restart {
+                            waiting_for_keyframe = false;
+                            active_acodec = None;
+                            first_pts_90k = None;
+                        }
+                    }
                     if first_pts_90k.is_none() {
                         first_pts_90k = Some(af.pts_90k);
                     }
@@ -2199,12 +2274,47 @@ fn run_rust_pipeline_session(
                     }
                     if active_acodec != Some(af.codec) {
                         active_acodec = Some(af.codec);
-                        if let Some(vc) = active_vcodec {
+                        if radio {
+                            if !af.codec.supports_software_decode() {
+                                return Some("unsupported_radio_codec".into());
+                            }
+                            active_vcodec = None;
+                            active_is_hw = false;
+                            unsafe {
+                                graph.teardown();
+                                let (g, label) = match build_appsrc_graph(
+                                    api, None, &active_decode_mode, active_acodec, active_sample_rate,
+                                    active_channels, sink, now_muted, now_vol, now_paused,
+                                ) {
+                                    Ok(pair) => pair,
+                                    Err(reason) => {
+                                        pipeline_error = Some(reason);
+                                        return Some("gst_radio_build".into());
+                                    }
+                                };
+                                graph = g;
+                                engine_label = label;
+                            }
+                            was_paused = now_paused;
+                            was_muted = now_muted;
+                            was_vol = now_vol;
+                            if !load_emitted {
+                                load_emitted = true;
+                                router.record_route_result(
+                                    url, true, start_time.elapsed().as_millis() as u64,
+                                    policy.effective_proxy_for_url(url, Some(router)).is_some(),
+                                    policy.ip_stack.as_code(),
+                                );
+                                emit_if_current(ctx, active_gen, controls, generation, "load",
+                                    json!({"generation": generation, "duration": 0.0,
+                                        "width": 0, "height": 0, "engine": engine_label}));
+                            }
+                        } else if let Some(vc) = active_vcodec {
                             unsafe {
                                 graph.teardown();
                                 match build_appsrc_graph(
                                     api,
-                                    vc,
+                                    Some(vc),
                                     &active_decode_mode,
                                     active_acodec,
                                     active_sample_rate,
@@ -2233,7 +2343,7 @@ fn run_rust_pipeline_session(
                                         // Keep video playing if the audio branch fails to build.
                                         if let Ok((g, badge)) = build_appsrc_graph(
                                             api,
-                                            vc,
+                                            Some(vc),
                                             &active_decode_mode,
                                             None,
                                             active_sample_rate,
@@ -2269,7 +2379,11 @@ fn run_rust_pipeline_session(
                             }
                         }
                     }
-                    let base = first_pts_90k.unwrap_or(af.pts_90k);
+                    let base = if radio {
+                        pace(af.pts_90k, &mut first_pts_90k, restart)
+                    } else {
+                        first_pts_90k.unwrap_or(af.pts_90k)
+                    };
                     let a_pts_ns = Some(pts_90k_to_gst_ns(af.pts_90k, base));
                     unsafe {
                         if af.codec.supports_software_decode() {
@@ -2573,8 +2687,9 @@ fn run_rust_pipeline_session(
                             if !live_hls.get() && tracker.queued_count() == 0 {
                                 break;
                             }
-                            // Apply archive audio changes at the next segment without seeking video.
-                            if !live_hls.get() && controls.next_audio.load(Ordering::Acquire)
+                            // Buffered segments contain the old track. Switch before demuxing the next one.
+                            if controls.next_audio.load(Ordering::Acquire)
+                                && (!live_hls.get() || is_ts_radio(session.demux_stats(), external_audio.get().1))
                                 && let Some(fb) = handle_events(&[], &mut session)
                             {
                                 fallback_reason = Some(fb);
@@ -2743,6 +2858,9 @@ fn run_rust_pipeline_session(
                                 continue;
                             }
                             if let Some(seg) = next_vid {
+                                // Pace radio after download, outside the transfer timeout. A whole
+                                // segment can exceed the sink's four-second audio queue.
+                                let mut radio_frames = Vec::new();
                                 session.notify_segment_boundary(seg.discontinuity);
                                 let seg_res = http_stream_chunks_with_policy(
                                     &seg.uri,
@@ -2754,6 +2872,14 @@ fn run_rust_pipeline_session(
                                     &controls.stop,
                                     |chunk| {
                                         let evs = session.push_chunk(chunk);
+                                        if is_ts_radio(session.demux_stats(), external_audio.get().1) {
+                                            radio_frames.extend(evs);
+                                            if radio_frames.len() > 8192 {
+                                                fallback_reason = Some("oversized_radio_segment".into());
+                                                return false;
+                                            }
+                                            return true;
+                                        }
                                         if let Some(fb) = handle_events(&evs, &mut session) {
                                             fallback_reason = Some(fb);
                                             return false;
@@ -2771,9 +2897,26 @@ fn run_rust_pipeline_session(
                                         downloaded_any = true;
                                         consecutive_seg_errors = 0;
                                         let fl = session.flush();
-                                        if let Some(fb) = handle_events(&fl, &mut session) {
-                                            fallback_reason = Some(fb);
-                                            break;
+                                        if radio_frames.is_empty() {
+                                            if let Some(fb) = handle_events(&fl, &mut session) {
+                                                fallback_reason = Some(fb);
+                                                break;
+                                            }
+                                        } else {
+                                            playing_segment.set(true);
+                                            for frame in radio_frames.into_iter().chain(fl) {
+                                                if reload_hls.get() || controls.stop.load(Ordering::Acquire) {
+                                                    break;
+                                                }
+                                                if let Some(fb) = handle_events(&[frame], &mut session) {
+                                                    fallback_reason = Some(fb);
+                                                    break;
+                                                }
+                                            }
+                                            playing_segment.set(false);
+                                            if fallback_reason.is_some() {
+                                                break;
+                                            }
                                         }
                                     }
                                     Err(err) => {
@@ -2938,6 +3081,25 @@ fn run_rust_pipeline_session(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_standalone_ts_audio_can_start_without_a_video_keyframe() {
+        let mut stats = ferrite_media::TsDemuxStats::default();
+        assert!(!is_ts_radio(stats, 0));
+        stats.audio_pid = Some(258);
+        assert!(is_ts_radio(stats, 0));
+        assert!(!is_ts_radio(stats, 1));
+        stats.video_pid = Some(257);
+        assert!(!is_ts_radio(stats, 0));
+    }
+
+    #[test]
+    fn radio_reanchors_after_timestamp_discontinuities() {
+        assert!(radio_clock_reset(Some(900_000), 0));
+        assert!(radio_clock_reset(Some(0), 900_000));
+        assert!(!radio_clock_reset(Some(45_000), 46_920));
+        assert!(!radio_clock_reset(None, 900_000));
+    }
 
     #[test]
     fn rtp_resume_accepts_a_large_sequence_gap() {

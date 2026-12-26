@@ -38,6 +38,8 @@ pub use hls::{
     HlsAudioRendition, HlsLiveTracker, HlsManifest, HlsMediaPlaylist, HlsResolutionOption,
     HlsSegment, HlsSubtitleRendition, HlsVariant,
 };
+#[cfg(target_os = "linux")]
+pub use mpv_backend::SoftwareRenderer;
 pub use mpv_backend::{
     requires_ffmpeg_fallback_for_path, MpvConfig, MpvRuntimeEngine, MpvTelemetrySnapshot,
 };
