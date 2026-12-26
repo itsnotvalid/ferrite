@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: LicenseRef-MITNC-1.0
 // Copyright (c) 2026 James Ng
 
-#if canImport(Ferrite)
+#if SWIFT_PACKAGE
 import Ferrite
 #endif
 import Foundation
