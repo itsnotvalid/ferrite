@@ -1794,14 +1794,6 @@ fn hls_tracker(archive: bool) -> HlsLiveTracker {
     HlsLiveTracker::new(if archive { usize::MAX } else { 3 })
 }
 
-// A fresh tracker normally starts a finished playlist at the beginning. On live
-// resume both renditions must stay at the edge even if the stream just ended.
-fn keep_final_segment(tracker: &mut HlsLiveTracker) {
-    while tracker.queued_count() > 1 {
-        tracker.pop_next_segment();
-    }
-}
-
 fn subtitle_segments(url: &str, text: &str, interval: Option<(f64, f64)>) -> Vec<String> {
     let HlsManifest::Media(list) = parse_hls_manifest(url, text) else {
         return Vec::new();
@@ -2595,8 +2587,11 @@ fn run_rust_pipeline_session(
                                 }
                             }
                             if resuming_live && media.is_endlist {
-                                keep_final_segment(&mut tracker);
-                                keep_final_segment(&mut audio_tracker);
+                                // Pace the last video segment and all overlapping audio together.
+                                live_hls.set(false);
+                                let duration = tracker.retain_tail(0.0);
+                                replay_time = media.segments.iter().map(|s| s.duration_secs).sum::<f64>() - duration;
+                                audio_time = replay_time + duration - audio_tracker.retain_tail(duration);
                             }
                             let next_vid = tracker.pop_next_segment();
                             let next_aud = if live_hls.get() {
@@ -2611,7 +2606,7 @@ fn run_rust_pipeline_session(
                             }
                             let from = replay_time;
                             if let Some(seg) = &next_vid {
-                                let interval = (!live_hls.get())
+                                let interval = (!live_hls.get() && !resuming_live)
                                     .then_some((replay_time, replay_time + seg.duration_secs));
                                 replay_time += seg.duration_secs;
                                 let base = session
@@ -2947,10 +2942,16 @@ mod tests {
         else {
             panic!()
         };
+        let mut audio = hls_tracker(false);
+        audio.ingest_playlist(&list).unwrap();
+        let mut video = list.clone();
+        video.segments[2].duration_secs = 3.5;
         let mut tracker = hls_tracker(false);
-        tracker.ingest_playlist(&list).unwrap();
-        assert_eq!(tracker.queued_count(), 3);
-        keep_final_segment(&mut tracker);
+        tracker.ingest_playlist(&video).unwrap();
+        let duration = tracker.retain_tail(0.0);
+        assert_eq!(duration, 3.5);
+        assert_eq!(audio.retain_tail(duration), 4.0);
+        assert_eq!(audio.queued_count(), 2);
         assert_eq!(tracker.pop_next_segment().unwrap().uri, "https://example.test/c");
         assert!(tracker.pop_next_segment().is_none());
     }

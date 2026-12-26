@@ -713,6 +713,22 @@ impl HlsLiveTracker {
         self.pending.pop_front()
     }
 
+    /// Keep the shortest suffix covering the requested time at the live edge.
+    /// A zero duration selects just the final segment. Return the retained duration.
+    pub fn retain_tail(&mut self, seconds: f64) -> f64 {
+        let mut duration = 0.0;
+        let mut count = 0;
+        for segment in self.pending.iter().rev() {
+            duration += segment.duration_secs;
+            count += 1;
+            if duration + 0.001 >= seconds {
+                break;
+            }
+        }
+        self.pending.drain(..self.pending.len() - count);
+        duration
+    }
+
     pub fn queued_count(&self) -> usize {
         self.pending.len()
     }
