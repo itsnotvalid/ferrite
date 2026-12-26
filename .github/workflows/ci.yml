@@ -142,6 +142,10 @@ jobs:
         run: |
           chmod +x ./scripts/build-linux.sh
           ./scripts/build-linux.sh --package
+          ./scripts/build-linux.sh --nsh --package
+          for pattern in 'ferrite-nsh_*.deb' 'ferrite-nsh-*.rpm' 'Ferrite-NSH-*.AppImage' 'Ferrite-NSH-*.tar.gz'; do
+            compgen -G "dist/$pattern" >/dev/null || { echo "Missing $pattern"; exit 1; }
+          done
           ls -lh dist/
       - name: Upload Linux ${{ matrix.arch_label }} Packages
         uses: actions/upload-artifact@v6

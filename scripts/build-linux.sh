@@ -12,6 +12,7 @@
 # Usage:
 #   ./scripts/build-linux.sh
 #   ./scripts/build-linux.sh --package
+#   ./scripts/build-linux.sh --nsh --package
 
 set -euo pipefail
 
@@ -20,15 +21,17 @@ cd "$ROOT_DIR"
 
 VERSION="${FERRITE_VERSION:-0.3.0}"
 DO_PACKAGE=0
+CLIENT=linux
 ENABLE_VVC=0
 ENABLE_PATENT_HDR=0
 for arg in "$@"; do
     case "$arg" in
         --package) DO_PACKAGE=1 ;;
+        --nsh) CLIENT=nsh ;;
         --enable-vvc) ENABLE_VVC=1 ;;
         --enable-patent-hdr) ENABLE_PATENT_HDR=1 ;;
         *)
-            echo "Unknown option: $arg (supported: --package --enable-vvc --enable-patent-hdr)" >&2
+            echo "Unknown option: $arg (supported: --nsh --package --enable-vvc --enable-patent-hdr)" >&2
             exit 1
             ;;
     esac
@@ -66,19 +69,43 @@ case "$UNAME_M" in
 esac
 
 echo "==> Building Ferrite Linux desktop client ($ARCH_STD, release${FEATURES:+ , features: ${FEATURES[*]}})..."
-cargo build --release -p ferrite-linux "${CARGO_FEATURE_ARGS[@]}"
-strip "$ROOT_DIR/target/release/ferrite" || true
+BIN=ferrite
+APP_ID=io.ngjames.ferrite
+NAME=Ferrite
+README="$ROOT_DIR/README.md"
+GTK_DEP=libgtk-4-1
+RPM_GTK=gtk4
+RPM_SUMMARY="Fast universal media & IPTV player with Rust demuxer, HDR, passthrough audio, subtitles, cast, and VA-API decode"
+RECOMMENDS=gstreamer1.0-vaapi
+if [[ "$CLIENT" == nsh ]]; then
+    if (( ENABLE_VVC || ENABLE_PATENT_HDR )); then
+        echo "Optional codec flags are not supported by the Native Shell client" >&2
+        exit 1
+    fi
+    BIN=ferrite-nsh
+    APP_ID=io.ngjames.ferrite.nsh
+    NAME=Ferrite-NSH
+    README="$ROOT_DIR/apps/nsh/README.md"
+    GTK_DEP="libgtk-4-1 (>= 4.14), gstreamer1.0-gtk4"
+    RPM_SUMMARY="Ferrite Native Shell media and IPTV player for Linux"
+    RPM_GTK="gtk4 >= 4.14, gstreamer1-plugin-gtk4"
+    RECOMMENDS="libmpv2"
+    cargo build --locked --release --manifest-path apps/nsh/Cargo.toml --target-dir target --bin "$BIN"
+else
+    cargo build --release -p ferrite-linux "${CARGO_FEATURE_ARGS[@]}"
+fi
+strip "$ROOT_DIR/target/release/$BIN" || true
 
-OUT_DIR="$ROOT_DIR/build/linux-$ARCH_STD"
+OUT_DIR="$ROOT_DIR/build/$CLIENT-$ARCH_STD"
 DIST_DIR="$ROOT_DIR/dist"
 mkdir -p "$OUT_DIR" "$DIST_DIR"
 
-cp "$ROOT_DIR/target/release/ferrite" "$OUT_DIR/ferrite"
-cp "$ROOT_DIR/apps/linux/io.ngjames.ferrite.desktop" "$OUT_DIR/io.ngjames.ferrite.desktop"
-cp "$ROOT_DIR/assets/icon/ferrite.svg" "$OUT_DIR/io.ngjames.ferrite.svg"
+cp "$ROOT_DIR/target/release/$BIN" "$OUT_DIR/$BIN"
+cp "$ROOT_DIR/apps/$CLIENT/${APP_ID}.desktop" "$OUT_DIR/${APP_ID}.desktop"
+cp "$ROOT_DIR/assets/icon/ferrite.svg" "$OUT_DIR/${APP_ID}.svg"
 
 # Generate 256x256 PNG icon using Python stdlib (zlib + struct)
-python3 - "$OUT_DIR/io.ngjames.ferrite.png" <<'PY'
+python3 - "$OUT_DIR/${APP_ID}.png" <<'PY'
 import struct, sys, zlib
 
 W, H = 256, 256
@@ -120,21 +147,27 @@ with open(sys.argv[1], "wb") as f:
 PY
 
 echo "==> Verifying runtime GTK4 / GStreamer / libcurl linkage..."
-"$OUT_DIR/ferrite" --check-runtime
+if [[ "$CLIENT" == nsh ]]; then
+    linkage="$(ldd "$OUT_DIR/$BIN")"
+    echo "$linkage"
+    if [[ "$linkage" == *"not found"* ]]; then exit 1; fi
+else
+    "$OUT_DIR/$BIN" --check-runtime
+fi
 
 if [[ "$DO_PACKAGE" -eq 1 ]]; then
     # 1. Portable .tar.gz archive
-    TAR_STAGE="$ROOT_DIR/build/tar-stage-$ARCH_STD/Ferrite-${VERSION}-linux-${ARCH_STD}"
+    TAR_STAGE="$ROOT_DIR/build/tar-stage-$ARCH_STD/${NAME}-${VERSION}-linux-${ARCH_STD}"
     rm -rf "$ROOT_DIR/build/tar-stage-$ARCH_STD"
     mkdir -p "$TAR_STAGE"
-    cp "$OUT_DIR/ferrite" "$TAR_STAGE/ferrite"
-    cp "$OUT_DIR/io.ngjames.ferrite.desktop" "$TAR_STAGE/"
-    cp "$OUT_DIR/io.ngjames.ferrite.svg" "$TAR_STAGE/"
-    cp "$OUT_DIR/io.ngjames.ferrite.png" "$TAR_STAGE/"
+    cp "$OUT_DIR/$BIN" "$TAR_STAGE/$BIN"
+    cp "$OUT_DIR/${APP_ID}.desktop" "$TAR_STAGE/"
+    cp "$OUT_DIR/${APP_ID}.svg" "$TAR_STAGE/"
+    cp "$OUT_DIR/${APP_ID}.png" "$TAR_STAGE/"
     cp "$ROOT_DIR/LICENSE" "$TAR_STAGE/LICENSE"
-    cp "$ROOT_DIR/README.md" "$TAR_STAGE/README.md"
-    TAR_OUT="$DIST_DIR/Ferrite-${VERSION}-linux-${ARCH_STD}.tar.gz"
-    tar -C "$ROOT_DIR/build/tar-stage-$ARCH_STD" -czf "$TAR_OUT" "Ferrite-${VERSION}-linux-${ARCH_STD}"
+    cp "$README" "$TAR_STAGE/README.md"
+    TAR_OUT="$DIST_DIR/${NAME}-${VERSION}-linux-${ARCH_STD}.tar.gz"
+    tar -C "$ROOT_DIR/build/tar-stage-$ARCH_STD" -czf "$TAR_OUT" "${NAME}-${VERSION}-linux-${ARCH_STD}"
     echo "==> Built Portable Tarball: $TAR_OUT"
 
     # 2. Debian / Ubuntu .deb package
@@ -148,28 +181,37 @@ if [[ "$DO_PACKAGE" -eq 1 ]]; then
             "$DEB_ROOT/usr/share/icons/hicolor/scalable/apps" \
             "$DEB_ROOT/usr/share/icons/hicolor/256x256/apps" \
             "$DEB_ROOT/usr/share/metainfo" \
-            "$DEB_ROOT/usr/share/doc/ferrite"
+            "$DEB_ROOT/usr/share/doc/$BIN"
 
-        cp "$OUT_DIR/ferrite" "$DEB_ROOT/usr/bin/ferrite"
-        chmod 0755 "$DEB_ROOT/usr/bin/ferrite"
-        cp "$OUT_DIR/io.ngjames.ferrite.desktop" "$DEB_ROOT/usr/share/applications/"
-        cp "$OUT_DIR/io.ngjames.ferrite.svg" "$DEB_ROOT/usr/share/icons/hicolor/scalable/apps/"
-        cp "$OUT_DIR/io.ngjames.ferrite.png" "$DEB_ROOT/usr/share/icons/hicolor/256x256/apps/"
-        cp "$ROOT_DIR/apps/linux/io.ngjames.ferrite.metainfo.xml" "$DEB_ROOT/usr/share/metainfo/"
-        cp "$ROOT_DIR/LICENSE" "$DEB_ROOT/usr/share/doc/ferrite/copyright"
+        cp "$OUT_DIR/$BIN" "$DEB_ROOT/usr/bin/$BIN"
+        chmod 0755 "$DEB_ROOT/usr/bin/$BIN"
+        cp "$OUT_DIR/${APP_ID}.desktop" "$DEB_ROOT/usr/share/applications/"
+        cp "$OUT_DIR/${APP_ID}.svg" "$DEB_ROOT/usr/share/icons/hicolor/scalable/apps/"
+        cp "$OUT_DIR/${APP_ID}.png" "$DEB_ROOT/usr/share/icons/hicolor/256x256/apps/"
+        cp "$ROOT_DIR/apps/$CLIENT/${APP_ID}.metainfo.xml" "$DEB_ROOT/usr/share/metainfo/"
+        cp "$ROOT_DIR/LICENSE" "$DEB_ROOT/usr/share/doc/$BIN/copyright"
 
         INSTALLED_KB="$(du -sk "$DEB_ROOT/usr" | awk '{print $1}')"
         cat > "$DEB_ROOT/DEBIAN/control" <<EOF
-Package: ferrite
+Package: $BIN
 Version: ${VERSION}
 Section: video
 Priority: optional
 Architecture: ${DEB_ARCH}
 Installed-Size: ${INSTALLED_KB}
-Depends: libc6, libsqlite3-0, zlib1g, libgtk-4-1, libgstreamer1.0-0, libgstreamer-plugins-base1.0-0, libcurl4 | libcurl3t64-gnutls
-Recommends: gstreamer1.0-plugins-good, gstreamer1.0-plugins-bad, gstreamer1.0-libav, gstreamer1.0-vaapi
+Depends: libc6, libsqlite3-0, zlib1g, $GTK_DEP, libgstreamer1.0-0, libgstreamer-plugins-base1.0-0, libcurl4 | libcurl3t64-gnutls
+Recommends: gstreamer1.0-plugins-good, gstreamer1.0-plugins-bad, gstreamer1.0-libav, $RECOMMENDS
 Maintainer: James Ng <ngjames@users.noreply.github.com>
 Homepage: https://github.com/ngjames/ferrite
+EOF
+        if [[ "$CLIENT" == nsh ]]; then
+            cat >> "$DEB_ROOT/DEBIAN/control" <<EOF
+Description: Ferrite Native Shell media and IPTV player for Linux
+ Desktop media player with M3U, XMLTV, catch-up, video library,
+ GStreamer playback and optional libmpv support.
+EOF
+        else
+            cat >> "$DEB_ROOT/DEBIAN/control" <<EOF
 Description: Fast cross-platform universal media & IPTV player with Rust demuxer, HDR, IEC 61937 passthrough, subtitles, cast, and MCP server
  Ferrite is a fast, open-source universal media & IPTV player featuring SQLite FTS5 instant search,
  Xtream Codes and XMLTV EPG 6-mode catch-up support, MPEG-TS/HLS/FLV/RTP demuxing,
@@ -178,7 +220,8 @@ Description: Fast cross-platform universal media & IPTV player with Rust demuxer
  15 subtitle formats, AirPlay/DLNA/Google Cast, Dual-Stack IPv4/IPv6 + HTTP/SOCKS5 Smart
  Routing, an embedded 30-tool MCP server, and GStreamer/optional libmpv FFmpeg playback.
 EOF
-        DEB_OUT="$DIST_DIR/ferrite_${VERSION}_${DEB_ARCH}.deb"
+        fi
+        DEB_OUT="$DIST_DIR/${BIN}_${VERSION}_${DEB_ARCH}.deb"
         dpkg-deb --build --root-owner-group "$DEB_ROOT" "$DEB_OUT"
         echo "==> Built Debian Package: $DEB_OUT"
     fi
@@ -189,22 +232,27 @@ EOF
         rm -rf "$RPM_TOP"
         mkdir -p "$RPM_TOP"/{BUILD,RPMS,SOURCES,SPECS,SRPMS}
         cat > "$RPM_TOP/SPECS/ferrite.spec" <<EOF
-Name:           ferrite
+Name:           $BIN
 Version:        ${VERSION}
 Release:        1%{?dist}
-Summary:        Fast universal media & IPTV player with Rust demuxer, HDR, passthrough audio, subtitles, cast, and VA-API decode
+Summary:        $RPM_SUMMARY
 License:        LicenseRef-MITNC-1.0
 URL:            https://github.com/ngjames/ferrite
 BuildArch:      ${RPM_ARCH}
 AutoReqProv:    no
-Requires:       gtk4, gstreamer1, gstreamer1-plugins-base, sqlite-libs, zlib, libcurl
+Requires:       $RPM_GTK, gstreamer1, gstreamer1-plugins-base, sqlite-libs, zlib, libcurl
 
 %description
+%if "%{name}" == "ferrite-nsh"
+Ferrite Native Shell is a desktop media player with M3U, XMLTV, catch-up,
+video library, GStreamer playback and optional libmpv support.
+%else
 Ferrite is a fast, open-source universal media & IPTV player featuring SQLite FTS5 instant search,
 Xtream Codes and XMLTV EPG catch-up support, H.264/HEVC/AV1 + HDR10/HDR10+/HLG/DV P5/P8
 (VVC & SL-HDR/HDR Vivid opt-in via build flags), bed audio decoding + HDMI IEC 61937
 bitstream passthrough, 15 subtitle formats, DLNA/AirPlay/Google Cast, Dual-Stack IPv4/IPv6
 + SOCKS5 Smart Routing, an embedded 30-tool MCP server, and GStreamer/libmpv playback.
+%endif
 
 %install
 mkdir -p %{buildroot}/usr/bin
@@ -212,18 +260,18 @@ mkdir -p %{buildroot}/usr/share/applications
 mkdir -p %{buildroot}/usr/share/icons/hicolor/scalable/apps
 mkdir -p %{buildroot}/usr/share/icons/hicolor/256x256/apps
 mkdir -p %{buildroot}/usr/share/metainfo
-install -m 0755 "$OUT_DIR/ferrite" %{buildroot}/usr/bin/ferrite
-install -m 0644 "$OUT_DIR/io.ngjames.ferrite.desktop" %{buildroot}/usr/share/applications/io.ngjames.ferrite.desktop
-install -m 0644 "$OUT_DIR/io.ngjames.ferrite.svg" %{buildroot}/usr/share/icons/hicolor/scalable/apps/io.ngjames.ferrite.svg
-install -m 0644 "$OUT_DIR/io.ngjames.ferrite.png" %{buildroot}/usr/share/icons/hicolor/256x256/apps/io.ngjames.ferrite.png
-install -m 0644 "$ROOT_DIR/apps/linux/io.ngjames.ferrite.metainfo.xml" %{buildroot}/usr/share/metainfo/io.ngjames.ferrite.metainfo.xml
+install -m 0755 "$OUT_DIR/$BIN" %{buildroot}/usr/bin/$BIN
+install -m 0644 "$OUT_DIR/${APP_ID}.desktop" %{buildroot}/usr/share/applications/${APP_ID}.desktop
+install -m 0644 "$OUT_DIR/${APP_ID}.svg" %{buildroot}/usr/share/icons/hicolor/scalable/apps/${APP_ID}.svg
+install -m 0644 "$OUT_DIR/${APP_ID}.png" %{buildroot}/usr/share/icons/hicolor/256x256/apps/${APP_ID}.png
+install -m 0644 "$ROOT_DIR/apps/$CLIENT/${APP_ID}.metainfo.xml" %{buildroot}/usr/share/metainfo/${APP_ID}.metainfo.xml
 
 %files
-/usr/bin/ferrite
-/usr/share/applications/io.ngjames.ferrite.desktop
-/usr/share/icons/hicolor/scalable/apps/io.ngjames.ferrite.svg
-/usr/share/icons/hicolor/256x256/apps/io.ngjames.ferrite.png
-/usr/share/metainfo/io.ngjames.ferrite.metainfo.xml
+/usr/bin/$BIN
+/usr/share/applications/${APP_ID}.desktop
+/usr/share/icons/hicolor/scalable/apps/${APP_ID}.svg
+/usr/share/icons/hicolor/256x256/apps/${APP_ID}.png
+/usr/share/metainfo/${APP_ID}.metainfo.xml
 EOF
         rpmbuild --define "_topdir $RPM_TOP" -bb "$RPM_TOP/SPECS/ferrite.spec"
         find "$RPM_TOP/RPMS" -name "*.rpm" -exec cp {} "$DIST_DIR/" \;
@@ -240,23 +288,23 @@ EOF
             "$APPDIR/usr/share/icons/hicolor/256x256/apps" \
             "$APPDIR/usr/share/metainfo"
 
-        cp "$OUT_DIR/ferrite" "$APPDIR/usr/bin/ferrite"
-        cp "$OUT_DIR/io.ngjames.ferrite.desktop" "$APPDIR/io.ngjames.ferrite.desktop"
-        cp "$OUT_DIR/io.ngjames.ferrite.desktop" "$APPDIR/usr/share/applications/"
-        cp "$OUT_DIR/io.ngjames.ferrite.png" "$APPDIR/io.ngjames.ferrite.png"
-        cp "$OUT_DIR/io.ngjames.ferrite.png" "$APPDIR/.DirIcon"
-        cp "$OUT_DIR/io.ngjames.ferrite.png" "$APPDIR/usr/share/icons/hicolor/256x256/apps/"
-        cp "$ROOT_DIR/apps/linux/io.ngjames.ferrite.metainfo.xml" "$APPDIR/usr/share/metainfo/"
-        cp "$ROOT_DIR/apps/linux/io.ngjames.ferrite.metainfo.xml" "$APPDIR/usr/share/metainfo/io.ngjames.ferrite.appdata.xml"
+        cp "$OUT_DIR/$BIN" "$APPDIR/usr/bin/$BIN"
+        cp "$OUT_DIR/${APP_ID}.desktop" "$APPDIR/${APP_ID}.desktop"
+        cp "$OUT_DIR/${APP_ID}.desktop" "$APPDIR/usr/share/applications/"
+        cp "$OUT_DIR/${APP_ID}.png" "$APPDIR/${APP_ID}.png"
+        cp "$OUT_DIR/${APP_ID}.png" "$APPDIR/.DirIcon"
+        cp "$OUT_DIR/${APP_ID}.png" "$APPDIR/usr/share/icons/hicolor/256x256/apps/"
+        cp "$ROOT_DIR/apps/$CLIENT/${APP_ID}.metainfo.xml" "$APPDIR/usr/share/metainfo/"
+        cp "$ROOT_DIR/apps/$CLIENT/${APP_ID}.metainfo.xml" "$APPDIR/usr/share/metainfo/${APP_ID}.appdata.xml"
 
-        cat > "$APPDIR/AppRun" <<'EOF'
+        cat > "$APPDIR/AppRun" <<EOF
 #!/usr/bin/env bash
-HERE="$(dirname "$(readlink -f "${0}")")"
-exec "$HERE/usr/bin/ferrite" "$@"
+HERE="\$(dirname "\$(readlink -f "\$0")")"
+exec "\$HERE/usr/bin/$BIN" "\$@"
 EOF
         chmod +x "$APPDIR/AppRun"
 
-        APPIMAGE_OUT="$DIST_DIR/Ferrite-${VERSION}-linux-${APPIMAGE_ARCH}.AppImage"
+        APPIMAGE_OUT="$DIST_DIR/${NAME}-${VERSION}-linux-${APPIMAGE_ARCH}.AppImage"
         ARCH="$APPIMAGE_ARCH" APPIMAGE_EXTRACT_AND_RUN=1 appimagetool --no-appstream "$APPDIR" "$APPIMAGE_OUT"
         chmod +x "$APPIMAGE_OUT"
         echo "==> Built AppImage: $APPIMAGE_OUT"

@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Ferrite NSH
+GenericName=Media & IPTV Player
+Comment=Browse channels, programme guides and local media
+Exec=ferrite-nsh
+Icon=io.ngjames.ferrite.nsh
+Terminal=false
+Categories=AudioVideo;Video;Player;TV;
+StartupWMClass=io.ngjames.ferrite.nsh
