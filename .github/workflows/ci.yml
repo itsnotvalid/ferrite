@@ -124,6 +124,10 @@ jobs:
             linux-${{ matrix.arch_label }}-
       - name: 1. Run Linux native unit tests
         run: cargo test -p ferrite-linux --bins
+      - name: Test the Native Shell desktop client
+        run: |
+          sudo apt-get install -y -qq libgtk-4-dev
+          cargo test --locked --manifest-path apps/nsh/Cargo.toml --target-dir target --bins
       - name: 2. Run Linux ${{ matrix.arch_label }} C-ABI functional test
         run: |
           cargo build --release -p ferrite-ffi
