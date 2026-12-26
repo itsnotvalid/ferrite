@@ -77,6 +77,8 @@ targets:
           - UIInterfaceOrientationLandscapeRight
     settings:
       base:
+        # Re-enable extraction when this target adopts App Intents.
+        LM_SKIP_METADATA_EXTRACTION: YES
         PRODUCT_NAME: Ferrite
         PRODUCT_BUNDLE_IDENTIFIER: io.ngjames.ferrite
         MARKETING_VERSION: "0.3.0"
@@ -109,6 +111,8 @@ targets:
           NSAllowsArbitraryLoads: true
     settings:
       base:
+        # Re-enable extraction when this target adopts App Intents.
+        LM_SKIP_METADATA_EXTRACTION: YES
         PRODUCT_NAME: Ferrite
         PRODUCT_BUNDLE_IDENTIFIER: io.ngjames.ferrite
         MARKETING_VERSION: "0.3.0"

@@ -275,6 +275,7 @@ if [[ "$BUILD_XCFRAMEWORK" -eq 1 ]]; then
         xcodebuild -project "$ROOT_DIR/apps/apple/Ferrite.xcodeproj" \
             -scheme Ferrite-iOS \
             -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
             -configuration Release \
             -derivedDataPath "$ROOT_DIR/build/DerivedData-iOS" \
             ARCHS=arm64 ONLY_ACTIVE_ARCH=NO \
@@ -291,6 +292,7 @@ if [[ "$BUILD_XCFRAMEWORK" -eq 1 ]]; then
             xcodebuild -project "$ROOT_DIR/apps/apple/Ferrite.xcodeproj" \
                 -scheme Ferrite-tvOS \
                 -sdk appletvos \
+                -destination 'generic/platform=tvOS' \
                 -configuration Release \
                 -derivedDataPath "$ROOT_DIR/build/DerivedData-tvOS" \
                 ARCHS=arm64 ONLY_ACTIVE_ARCH=NO \
